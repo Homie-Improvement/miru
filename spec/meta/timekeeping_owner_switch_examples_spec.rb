@@ -68,6 +68,24 @@ RSpec.describe TimekeepingOwnerSwitchExamples do
     expect(violations.map(&:line)).to contain_exactly(3, 8, 13, 17)
   end
 
+  it "flags owner writes made through update_attribute, assign_attributes, update_all and create!" do
+    source = <<~RUBY
+      RSpec.describe "entries" do
+        it "writes through other ActiveRecord methods" do
+          TimekeepingOwnership.current.update_attribute(:owner, "timekeeping")
+          TimekeepingOwnership.current.assign_attributes(monolith_store: "prepared")
+          TimekeepingOwnership.update_all(owner: "monolith")
+          TimekeepingOwnership.create!(owner: "timekeeping", generation: 1)
+          TimekeepingOwnership.current.update_attribute(:generation, 2)
+        end
+      end
+    RUBY
+
+    violations = described_class.untagged_switches("spec/example_spec.rb", source)
+
+    expect(violations.map(&:line)).to eq([3, 4, 5, 6])
+  end
+
   # A read of owner must not hide a later write in the same example, and must not be reported itself.
   it "flags an owner write that follows a read-only owner match in the same untagged example" do
     source = <<~RUBY

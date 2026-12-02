@@ -12,7 +12,9 @@ require "prism"
 # Timekeeping::EntryOwner.for reads (owner, monolith_store) or applies an
 # ownership state. Shared hooks, let blocks and helper methods are setup, not
 # the example's own subject, and generation or handoff_step writes leave the
-# entry owner as it was, so none of them counts.
+# entry owner as it was, so none of them counts. The scan reads source only:
+# a switch made inside a method or service the example calls is not seen,
+# so such an example needs the tag added by hand.
 module TimekeepingOwnerSwitchExamples
   Violation = Data.define(:path, :line, :detail)
 
@@ -39,8 +41,8 @@ module TimekeepingOwnerSwitchExamples
   OWNER_COLUMNS = %w[owner monolith_store].freeze
   # Calls that write the columns named in their arguments. Matchers such as
   # include or have_attributes only read them, so they are not listed.
-  COLUMN_WRITE_METHODS = %i[update update! update_columns].freeze
-  SINGLE_COLUMN_WRITE_METHOD = :update_column
+  COLUMN_WRITE_METHODS = %i[update update! update_columns update_all assign_attributes create create!].freeze
+  SINGLE_COLUMN_WRITE_METHODS = %i[update_column update_attribute].freeze
   OWNER_SETTERS = %i[owner= monolith_store=].freeze
   OWNER_STATE_CONSTANT = "TimekeepingOwnerState"
   APPLY_STATE_METHOD = :apply!
@@ -95,7 +97,7 @@ module TimekeepingOwnerSwitchExamples
       node.receiver&.slice&.delete_prefix("::") == OWNER_STATE_CONSTANT
     when *OWNER_SETTERS
       !node.receiver.nil?
-    when SINGLE_COLUMN_WRITE_METHOD
+    when *SINGLE_COLUMN_WRITE_METHODS
       owner_column?(arguments(node).first)
     when *COLUMN_WRITE_METHODS
       arguments(node).any? { |argument| hash_node?(argument) && argument.elements.any? { |element| owner_key?(element) } }
