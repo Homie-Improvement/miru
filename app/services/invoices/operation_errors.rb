@@ -25,7 +25,9 @@ module Invoices
 
     # The adapter answered `retryable` to prepare.
     class PrepareRetryable < Retryable
-      def initialize(message = "prepare_retryable")
+      DEFAULT_REASON = "prepare_retryable"
+
+      def initialize(message = DEFAULT_REASON)
         super
       end
     end

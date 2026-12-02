@@ -18,6 +18,7 @@ module ErrorHandler
     rescue_from Timekeeping::EntryWriteClient::Rejected, with: :render_entry_write_rejected
     rescue_from Timekeeping::EntryWriteClient::KeyReused, with: :render_idempotency_key_reused
     rescue_from Invoices::OperationErrors::Refused, with: :reservation_refused
+    rescue_from Invoices::OperationErrors::PrepareRetryable, with: :render_prepare_retryable
   end
 
   STALE_GENERATION_REASON = "stale_generation"
@@ -31,6 +32,13 @@ module ErrorHandler
     "not_found" => "entry not found"
   }.freeze
   DEFAULT_RESERVATION_REFUSAL_MESSAGE = "entry cannot be added to this invoice"
+
+  # The retryable prepare reasons a caller may be told. Any other reason is
+  # internal (it can name operations or another company's records), so it is
+  # reported as the generic PrepareRetryable reason instead.
+  RENDERABLE_PREPARE_RETRY_REASONS = [
+    Timekeeping::ReservationClient::CLAIM_LOCK_BUSY_REASON
+  ].freeze
 
   private
 
@@ -108,6 +116,19 @@ module ErrorHandler
     # it changed nothing. The client reloads and retries against the new owner.
     def render_stale_generation(_exception)
       render json: { errors: I18n.t("errors.stale_generation"), reason: STALE_GENERATION_REASON }, status: 409
+    end
+
+    # The reservation could not be prepared right now, for example because
+    # another save holds the entry's claim lock. Rails runs this handler only
+    # after the exception has left the invoice transaction, so the save has
+    # already rolled back and its abort cleanup has run.
+    def render_prepare_retryable(exception)
+      reason = exception.message
+      reason = Invoices::OperationErrors::PrepareRetryable::DEFAULT_REASON unless
+        RENDERABLE_PREPARE_RETRY_REASONS.include?(reason)
+
+      response.headers["Retry-After"] = Timekeeping::BillingFence::RETRY_AFTER_SECONDS.to_s
+      render json: { errors: I18n.t("errors.prepare_retryable"), reason: }, status: 503
     end
 
     # The answers below come from a forwarded Timekeeping entry write. Each
