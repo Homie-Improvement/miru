@@ -73,12 +73,19 @@ RSpec.describe "FakeTimekeeping guard during a live regression run" do
     end.to raise_error(StandardError)
   end
 
+  # FakeEntryApiClient has no guard of its own: it answers through the FakeTimekeeping it is given, and the
+  # adapter starts before any example runs, so every fake such a client could wrap is built while the adapter
+  # runs and hits the guard. This example pins that path and the guard's own error class.
   it "a fake entry API client cannot be built to answer Timekeeping calls while the live regression adapter runs" do
     live = instance_double(TimekeepingLiveInstance, base_url: "http://127.0.0.1:45992")
     allow(TimekeepingRegressionAdapter).to receive(:current).and_return(live)
 
     expect do
-      TimekeepingContract::FakeEntryApiClient.new(timekeeping: TimekeepingContract::FakeTimekeeping.new)
-    end.to raise_error(StandardError) { |error| expect(error.message).not_to include("45992") }
+      TimekeepingContract::FakeEntryApiClient.new(
+        timekeeping: TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key)
+      )
+    end.to raise_error(TimekeepingRegressionAdapterFakeGuard::FakeDuringLiveRunError) { |error|
+      expect(error.message).not_to include("45992")
+    }
   end
 end
