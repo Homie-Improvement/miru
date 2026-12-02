@@ -137,25 +137,39 @@ module Timekeeping
     # http: answers call(method, path, headers:, body:) with an object that
     # has status and a string-keyed parsed body (Timekeeping::ReservationHttp
     # in production). credential: answers call(company_id:, operation:) with
-    # the bearer token for one request.
-    def initialize(http:, credential: SERVICE_CREDENTIAL)
+    # the bearer token for one request. claim_check: answers
+    # conflicts(request) with the entries another kept invoice claims
+    # (Invoices::OtherInvoiceClaimCheck in production).
+    def initialize(http:, credential: SERVICE_CREDENTIAL, claim_check: Invoices::OtherInvoiceClaimCheck.new)
       @http = http
       @credential = credential
+      @claim_check = claim_check
     end
 
-    # Prepares, then checks the company of every entry in the answer (rule L8
-    # of docs/architecture/timekeeping-soa.md section 6.3): a 200 that does
-    # not list exactly the requested entries, each under the request's
-    # company, is refused with a not_found conflict for each entry it gets
-    # wrong, so the save rolls back and its abort drops what the service held.
+    # Prepares, then checks the answer, and refuses with the conflicts found
+    # so the save rolls back and its abort drops what the service held:
+    # - the company of every entry in an accepted answer (rule L8 of
+    #   docs/architecture/timekeeping-soa.md section 6.3): a 200 that does not
+    #   list exactly the requested entries, each under the request's company,
+    #   gets a not_found conflict for each entry it gets wrong;
+    # - the monolith's own claims: an entry another kept invoice claims
+    #   through its lines or an active holding gets an on_another_invoice
+    #   conflict. A live sent invoice sends no reservation, so the service
+    #   cannot see those claims. This check also turns a retryable answer into
+    #   a refusal, because no retry can clear another invoice's claim, unless
+    #   another transaction holds the claim lock of one of its entries.
+    # A refusal from the service itself is answered as it is. The claim check
+    # runs after the service answers, so this prepare takes no claim lock
+    # before it waits on the service. A save of several invoices still holds
+    # the locks an earlier invoice's check took until its transaction ends.
     def prepare(request)
       outcome = prepare_answer(request)
-      return outcome unless OPERATION_STATES.include?(outcome.state)
+      return outcome if outcome.state == REFUSED
 
-      mismatches = self.class.company_mismatches(request, outcome.entries)
-      return outcome if mismatches.empty?
+      conflicts = local_conflicts(request, outcome)
+      return outcome if conflicts.empty?
 
-      Invoices::ReservationOutcome.new(state: REFUSED, conflicts: mismatches, counts: {})
+      Invoices::ReservationOutcome.new(state: REFUSED, conflicts:, counts: {})
     end
 
     # Posts commit, then replays prepare and answers the state it reports. A
@@ -171,8 +185,9 @@ module Timekeeping
     # Replays prepare, posts abort and replays prepare again. A replay refused
     # by a conflict stored nothing, so a delayed copy of the original prepare
     # could still reserve later; the abort stays retryable until it makes the
-    # operation terminal. The replays skip the company check: an operation
-    # that failed it must still be aborted, or it would stay retryable for ever.
+    # operation terminal. The replays skip the company and claim checks: an
+    # operation that failed one must still be aborted, or it would stay
+    # retryable for ever.
     def abort(request)
       first_replay = prepare_answer(request)
       answer = send_route("abort", request)
@@ -189,13 +204,39 @@ module Timekeeping
 
     # The contract has no admit route. A live sent invoice changes no
     # reservations, so the local claim check, which writes nothing, answers.
+    # It first takes the per-entry claim lock that a draft's prepare takes, so
+    # a draft and a sent invoice saving the same entry at once cannot both
+    # miss each other's claim. The lock lasts until the invoice transaction
+    # ends.
     def admit(request)
-      Invoices::LegacyReservations.new.admit(request)
+      ApplicationRecord.transaction do
+        Invoices::OtherInvoiceClaimCheck.lock_entries(request.company_id, request.entries)
+        Invoices::LegacyReservations.new.admit(request)
+      end
     end
 
     private
 
-      # The prepare answer as the service gave it, without the company check.
+      # The company conflicts of an accepted answer (a retryable answer lists
+      # no entries to check), then the claim conflicts of the entries the
+      # company check did not already refuse.
+      #
+      # A retryable answer does not wait for a claim lock: when another
+      # transaction holds one, the answer stays retryable. A save of several
+      # invoices keeps each check's locks until it ends, so two such saves
+      # over the same entries in opposite order would otherwise each wait for
+      # the other's lock. An accepted answer must wait, because the service
+      # now holds a provisional reservation that only this check can refuse.
+      def local_conflicts(request, outcome)
+        accepted = OPERATION_STATES.include?(outcome.state)
+        mismatches = accepted ? self.class.company_mismatches(request, outcome.entries) : []
+        mismatched_ids = mismatches.pluck(:entry_id)
+        claims = @claim_check.conflicts(request, wait: accepted) || []
+        mismatches + claims.reject { |conflict| mismatched_ids.include?(conflict[:entry_id]) }
+      end
+
+      # The prepare answer as the service gave it, without the company and
+      # claim checks.
       def prepare_answer(request)
         outcome_for(:prepare, send_route("prepare", request))
       end

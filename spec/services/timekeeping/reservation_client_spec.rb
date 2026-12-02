@@ -323,6 +323,278 @@ RSpec.describe Timekeeping::ReservationClient do
       expect(states).to all(eq("retryable"))
     end
   end
+
+  context "more tests 2" do
+    it "a draft prepare for an entry only a kept sent invoice's line claims is refused on_another_invoice, and its abort leaves nothing reserved for any requested entry" do
+      with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV => timekeeping_key_pair.to_pem) do
+        company = create(:company)
+        invoice_client = create(:client, company:)
+        user = create(:user, current_workspace_id: company.id)
+        project = create(:project, client: invoice_client, billable: true)
+        claimed = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+        unclaimed = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+        fake = TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key)
+        fake.generation = TimekeepingOwnership.current.generation
+        fake_user_id = fake.add_user(company_id: company.id, role: "admin")
+        fake_project_id = fake.add_project(company_id: company.id)
+        [claimed, unclaimed].each do |entry|
+          fake.add_entry(company_id: company.id, user_id: fake_user_id, project_id: fake_project_id, id: entry.id)
+        end
+        sent = create(:invoice, company:, client: invoice_client, status: :sent)
+        create(:invoice_line_item, invoice: sent, timesheet_entry_id: claimed.id, rate: 100, quantity: 60)
+        draft = create(:invoice, company:, client: invoice_client)
+        request = Invoices::ReservationRequest.new(
+          company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+          generation: fake.generation, disposition: "active",
+          entries: Invoices::ReservationRequest.canonical_entries([claimed.id, unclaimed.id])
+        )
+        client = described_class.new(http: TimekeepingContract::FakeClient.new(timekeeping: fake, relay: nil))
+
+        # "In the timekeeping owner state, a draft prepare for an entry claimed only by a kept (sent after cutover) invoice's lines or holdings is refused, and the KTD9 example passes in the timekeeping state."
+        outcome = client.prepare(request)
+        expect(outcome.state).to eq("refused")
+        expect(outcome.conflicts).to eq([{ entry_id: claimed.id, reason: "on_another_invoice" }])
+
+        # The refusal must end in a terminal abort that drops whatever the service held for the draft,
+        # including the entry nobody else claims, and a second delivery of that abort changes nothing.
+        expect(client.abort(request).state).to eq("aborted")
+        expect(client.abort(request).state).to eq("aborted")
+        expect(fake.reservations_for(claimed.id)).to eq([])
+        expect(fake.reservations_for(unclaimed.id)).to eq([])
+        expect(fake.entry_locked?(unclaimed.id)).to be(false)
+      end
+    end
+  end
+
+  context "more tests 3" do
+    it "a retried draft prepare refused for a kept sent invoice's holding-only claim is refused again and a repeated abort leaves nothing reserved" do
+      with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV => timekeeping_key_pair.to_pem) do
+        company = create(:company)
+        invoice_client = create(:client, company:)
+        user = create(:user, current_workspace_id: company.id)
+        project = create(:project, client: invoice_client, billable: true)
+        entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+        fake = TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key)
+        fake.generation = TimekeepingOwnership.current.generation
+        fake_user_id = fake.add_user(company_id: company.id, role: "admin")
+        fake_project_id = fake.add_project(company_id: company.id)
+        fake.add_entry(company_id: company.id, user_id: fake_user_id, project_id: fake_project_id, id: entry.id)
+        sent = create(:invoice, company:, client: invoice_client, status: :sent)
+        InvoiceEntryHolding.create!(
+          company_id: company.id, invoice_id: sent.id, entry_ids: [entry.id], disposition: "active"
+        )
+        draft = create(:invoice, company:, client: invoice_client)
+        request = Invoices::ReservationRequest.new(
+          company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+          generation: fake.generation, disposition: "active", entries: [entry.id]
+        )
+        client = described_class.new(http: TimekeepingContract::FakeClient.new(timekeeping: fake, relay: nil))
+        expected_conflicts = [{ entry_id: entry.id, reason: "on_another_invoice" }]
+
+        # "In the timekeeping owner state, a draft prepare for an entry claimed only by a kept (sent after cutover) invoice's lines or holdings is refused, and the KTD9 example passes in the timekeeping state."
+        first = client.prepare(request)
+        expect(first.state).to eq("refused")
+        expect(first.conflicts).to eq(expected_conflicts)
+        expect(client.abort(request).state).to eq("aborted")
+
+        # A retry of the same operation while the other invoice's claim stands gets the same refusal,
+        # and repeating the abort adds no reservation and stays terminal.
+        retried = client.prepare(request)
+        expect(retried.state).to eq("refused")
+        expect(retried.conflicts).to eq(expected_conflicts)
+        expect(client.abort(request).state).to eq("aborted")
+        expect(fake.reservations_for(entry.id)).to eq([])
+        expect(InvoiceEntryHolding.where(company_id: company.id, invoice_id: draft.id)).to be_empty
+      end
+    end
+  end
+
+  context "more tests 4" do
+    it "a draft prepare for an entry only a kept sent invoice's grouped line claims is refused on_another_invoice while the draft's own holding does not refuse" do
+      with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV => timekeeping_key_pair.to_pem) do
+        company = create(:company)
+        invoice_client = create(:client, company:)
+        user = create(:user, current_workspace_id: company.id)
+        project = create(:project, client: invoice_client, billable: true)
+        grouped = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+        own = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+        fake = TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key)
+        fake.generation = TimekeepingOwnership.current.generation
+        fake_user_id = fake.add_user(company_id: company.id, role: "admin")
+        fake_project_id = fake.add_project(company_id: company.id)
+        [grouped, own].each do |entry|
+          fake.add_entry(company_id: company.id, user_id: fake_user_id, project_id: fake_project_id, id: entry.id)
+        end
+        sent = create(:invoice, company:, client: invoice_client, status: :sent)
+        aggregate = create(:invoice_line_item, invoice: sent, timesheet_entry: nil, rate: 100, quantity: 60)
+        create(:invoice_line_item_time_entry, invoice_line_item: aggregate, timesheet_entry_id: grouped.id)
+        InvoiceEntryHolding.where(company_id: company.id, invoice_id: sent.id).delete_all
+        draft = create(:invoice, company:, client: invoice_client)
+        InvoiceEntryHolding.where(company_id: company.id, invoice_id: draft.id).delete_all
+        InvoiceEntryHolding.create!(
+          company_id: company.id, invoice_id: draft.id, entry_ids: [own.id], disposition: "active"
+        )
+        client = described_class.new(http: TimekeepingContract::FakeClient.new(timekeeping: fake, relay: nil))
+        build_request = lambda do |entries|
+          Invoices::ReservationRequest.new(
+            company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+            generation: fake.generation, disposition: "active", entries:
+          )
+        end
+
+        # The draft's own holding is not another invoice's claim, so its re-prepare is accepted.
+        expect(client.prepare(build_request.call([own.id])).state).to eq("prepared")
+
+        # "In the timekeeping owner state, a draft prepare for an entry claimed only by a kept (sent after cutover) invoice's lines or holdings is refused, and the KTD9 example passes in the timekeeping state."
+        refused = client.prepare(build_request.call([grouped.id]))
+        expect(refused.state).to eq("refused")
+        expect(refused.conflicts).to eq([{ entry_id: grouped.id, reason: "on_another_invoice" }])
+      end
+    end
+  end
+
+  context "more tests 5" do
+    # "In the timekeeping owner state, a draft prepare for an entry claimed only by a kept (sent after cutover) invoice's lines or holdings is refused, and the KTD9 example passes in the timekeeping state."
+    it "prepare refuses on_another_invoice an entry that only a kept sent invoice's direct line claims, though the service answers prepared" do
+      company = create(:company)
+      client_row = create(:client, company:)
+      project = create(:project, client: client_row, billable: true)
+      user = create(:user, current_workspace_id: company.id)
+      create(:employment, company:, user:)
+      entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+      sent = create(:invoice, company:, client: client_row, status: :sent)
+      create(:invoice_line_item, invoice: sent, timesheet_entry_id: entry.id, rate: 100, quantity: 60)
+      InvoiceEntryHolding.where(company_id: company.id, invoice_id: sent.id).delete_all
+      draft = create(:invoice, company:, client: client_row)
+
+      answer = Struct.new(:status, :body)
+      http = lambda do |_method, _path, headers:, body:|
+        answer.new(200, { "state" => "prepared",
+                          "entries" => [{ described_class::ENTRY_ID_FIELD => entry.id,
+                                          described_class::ENTRY_COMPANY_FIELD => company.id }] })
+      end
+      request = Invoices::ReservationRequest.new(
+        company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+        generation: 2, disposition: "active", entries: [entry.id]
+      )
+
+      outcome = described_class.new(http:, credential: ->(**) { "token" }).prepare(request)
+
+      expect(outcome.state).to eq("refused")
+      expect(outcome.conflicts).to eq([{ entry_id: entry.id, reason: "on_another_invoice" }])
+    end
+  end
+
+  context "service answers other than prepared beside a local claim" do
+    def tk_claim_answer_request
+      company = create(:company)
+      client_row = create(:client, company:)
+      project = create(:project, client: client_row, billable: true)
+      user = create(:user, current_workspace_id: company.id)
+      entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+      sent = create(:invoice, company:, client: client_row, status: :sent)
+      create(:invoice_line_item, invoice: sent, timesheet_entry_id: entry.id, rate: 100, quantity: 60)
+      InvoiceEntryHolding.where(company_id: company.id, invoice_id: sent.id).delete_all
+      draft = create(:invoice, company:, client: client_row)
+      Invoices::ReservationRequest.new(
+        company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+        generation: 2, disposition: "active", entries: [entry.id]
+      )
+    end
+
+    def tk_claim_answer_client(status, body)
+      answer = Struct.new(:status, :body)
+      described_class.new(http: ->(*, **) { answer.new(status, body) }, credential: ->(**) { "token" })
+    end
+
+    it "a retryable unresolved_operation answer becomes an on_another_invoice refusal, because no retry clears another invoice's claim" do
+      request = tk_claim_answer_request
+      error = described_class::ERRORS.fetch("unresolved_operation")
+      reason = error["reason"] || error.dig("body", "reason")
+
+      outcome = tk_claim_answer_client(error.fetch("status"), { "reason" => reason }).prepare(request)
+
+      expect(outcome.state).to eq("refused")
+      expect(outcome.conflicts).to eq([{ entry_id: request.entries.first, reason: "on_another_invoice" }])
+    end
+
+    it "a retryable answer stays retryable without waiting when another transaction holds the entry's claim lock" do
+      request = tk_claim_answer_request
+      error = described_class::ERRORS.fetch("unresolved_operation")
+      reason = error["reason"] || error.dig("body", "reason")
+      key = Invoices::OtherInvoiceClaimCheck.lock_key(request.company_id, request.entries.first)
+      lock_sql = ->(function) { ApplicationRecord.sanitize_sql_array(["SELECT #{function}(hashtextextended(?, 0))", key]) }
+
+      # A second connection stands for another save that took this entry's
+      # lock earlier in its transaction and now waits on a lock this save
+      # holds. Waiting here would close that cycle; lock_timeout turns such a
+      # wait into an error instead of a hung example.
+      outcome = InvoiceOperationsRecord.with_connection do |other_connection|
+        other_connection.select_value(lock_sql.call("pg_advisory_lock"))
+        ApplicationRecord.transaction do
+          ApplicationRecord.connection.execute("SET LOCAL lock_timeout = '2s'")
+          tk_claim_answer_client(error.fetch("status"), { "reason" => reason }).prepare(request)
+        end
+      ensure
+        other_connection.select_value(lock_sql.call("pg_advisory_unlock"))
+      end
+
+      expect(outcome.state).to eq("retryable")
+      expect(outcome.conflicts).to eq([])
+    end
+
+    it "a conflict refusal from the service passes through with its own conflicts" do
+      request = tk_claim_answer_request
+      body = { "reason" => described_class::CONFLICT_REASON,
+               "conflicts" => [{ "entry_id" => request.entries.first, "reason" => "provisional_elsewhere" }] }
+
+      outcome = tk_claim_answer_client(described_class::CONFLICT_STATUS, body).prepare(request)
+
+      expect(outcome.state).to eq("refused")
+      expect(outcome.conflicts).to eq([{ entry_id: request.entries.first, reason: "provisional_elsewhere" }])
+    end
+  end
+
+  context "more tests 9" do
+    it "a draft prepare over an entry the service holds only as retained is refused when another kept invoice's line claims that entry" do
+      with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV => timekeeping_key_pair.to_pem) do
+        company = create(:company)
+        invoice_client = create(:client, company:)
+        user = create(:user, current_workspace_id: company.id)
+        create(:employment, company:, user:)
+        project = create(:project, client: invoice_client, billable: true)
+        entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+        fake = TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key)
+        fake.add_entry(company_id: company.id, user_id: fake.add_user(company_id: company.id, role: "admin"),
+                       project_id: fake.add_project(company_id: company.id), id: entry.id)
+        client = described_class.new(http: TimekeepingContract::FakeClient.new(timekeeping: fake, relay: nil))
+        # A discarded invoice left the entry retained at the service, which any
+        # later invoice may take over.
+        retainer = Invoices::ReservationRequest.new(
+          company_id: company.id, invoice_id: 900_001, operation_id: SecureRandom.uuid,
+          generation: fake.generation, disposition: "retained", entries: [entry.id]
+        )
+        expect(client.prepare(retainer).state).to eq("prepared")
+        expect(client.commit(retainer).state).to eq("committed")
+        # A live sent invoice then billed the entry through a line; it sent no reservation.
+        sent = create(:invoice, company:, client: invoice_client, status: :sent)
+        create(:invoice_line_item, invoice: sent, timesheet_entry_id: entry.id, rate: 100, quantity: 60)
+        InvoiceEntryHolding.where(company_id: company.id, invoice_id: sent.id).delete_all
+        draft = create(:invoice, company:, client: invoice_client)
+        request = Invoices::ReservationRequest.new(
+          company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+          generation: fake.generation, disposition: "active", entries: [entry.id]
+        )
+
+        # "In the timekeeping owner state, a draft prepare for an entry claimed only by a kept (sent after cutover) invoice's lines or holdings is refused, and the KTD9 example passes in the timekeeping state."
+        # The retained row must not hide the sent invoice's line claim.
+        outcome = client.prepare(request)
+
+        expect(outcome.state).to eq("refused")
+        expect(outcome.conflicts).to eq([{ entry_id: entry.id, reason: "on_another_invoice" }])
+      end
+    end
+  end
 end
 
 RSpec.describe Timekeeping::ReservationClient do
@@ -717,6 +989,61 @@ RSpec.describe Timekeeping::ReservationClient, "admit" do
 
     expect(outcome.state).to eq("prepared")
     expect(sent).to eq([])
+  end
+end
+
+RSpec.describe Timekeeping::ReservationClient, "admit beside a draft's claim check", committed_data: true do
+  it "admit waits on the claim lock a draft's claim check holds, and refuses on_another_invoice once the draft commits its claim" do
+    company = create(:company)
+    invoice_client = create(:client, company:)
+    user = create(:user, current_workspace_id: company.id)
+    project = create(:project, client: invoice_client, billable: true)
+    entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+    draft = create(:invoice, company:, client: invoice_client)
+    sent = create(:invoice, company:, client: invoice_client, status: :sent)
+    InvoiceEntryHolding.where(company_id: company.id, invoice_id: [draft.id, sent.id]).delete_all
+    request_for = lambda do |invoice|
+      Invoices::ReservationRequest.new(
+        company_id: company.id, invoice_id: invoice.id, operation_id: SecureRandom.uuid,
+        generation: TimekeepingOwnership.current.generation, disposition: "active", entries: [entry.id]
+      )
+    end
+    unused_http = ->(*, **) { raise "admit must send no request" }
+    client = described_class.new(http: unused_http, credential: ->(**) { "unused" })
+    draft_pids = Queue.new
+    admit_pids = Queue.new
+    draft_checked = Queue.new
+    release_draft = Queue.new
+
+    # The draft's save: it writes its claim, runs the claim check (which takes
+    # the entry's claim lock), and holds its transaction open until released.
+    draft_thread = committed_data_thread(draft_pids) do
+      ApplicationRecord.transaction do
+        InvoiceEntryHolding.create!(company_id: company.id, invoice_id: draft.id, entry_ids: [entry.id],
+                                    disposition: "active")
+        draft_checked << Invoices::OtherInvoiceClaimCheck.new.conflicts(request_for.call(draft))
+        raise "the draft was never released" if release_draft.pop(timeout: 30).nil?
+      end
+    end
+    expect(draft_checked.pop(timeout: 30)).to eq([])
+
+    admit_thread = committed_data_thread(admit_pids) { client.admit(request_for.call(sent)) }
+    draft_pid = draft_pids.pop(timeout: 5)
+    admit_pid = admit_pids.pop(timeout: 5)
+
+    begin
+      expect(blocked_by?(admit_pid, draft_pid)).to be(true)
+      expect(committed_data_session_statement(admit_pid)).to include("pg_advisory_xact_lock")
+    ensure
+      release_draft << true
+    end
+    draft_thread.join(30)
+    outcome = admit_thread.value
+
+    expect(outcome.state).to eq("refused")
+    expect(outcome.conflicts).to eq([{ entry_id: entry.id, reason: "on_another_invoice" }])
+  ensure
+    stop_committed_data_threads(draft_thread, admit_thread)
   end
 end
 
