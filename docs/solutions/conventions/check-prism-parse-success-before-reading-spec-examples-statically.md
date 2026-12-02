@@ -41,6 +41,8 @@ example_names_in(result.value, false).freeze
 
 Put the check in the reader whose output counts as proof. In this change, the existing `violations` check was left as it was.
 
+The check now lives in `TimekeepingRspecSource.parse!` (`spec/support/timekeeping/rspec_source.rb`), which raises the same `ArgumentError` and returns the parsed program. `example_names`, `missing_integrated_runtime` and `TimekeepingOwnerSwitchExamples.untagged_switches` call it; a new static reader should call it too rather than repeat the block above.
+
 ## Why it matters
 
 A reader whose output proves coverage must never report more than RSpec would run. With a recovered tree, the reader reports examples from a file that runs nothing. A full rspec run would show the load error, but only if the full suite runs. A focused traceability spec would still pass. Raising at the parse step fixes this where it starts, and the error gives the line of the broken code.

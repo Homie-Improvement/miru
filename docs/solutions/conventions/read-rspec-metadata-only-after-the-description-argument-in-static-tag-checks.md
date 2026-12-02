@@ -29,7 +29,7 @@ Two other forms also look tagged but are not. RSpec reads the first argument of 
 
 ## Solution
 
-Parse the spec source and walk group and example calls. Read the tag only from arguments after the first one: a bare symbol, or a key in a hash. `TimekeepingIntegrationTags.runtime_tag_setting` does this with `(node.arguments&.arguments || []).drop(1)`.
+Parse the spec source and walk group and example calls. Read the tag only from arguments after the first one: a bare symbol, or a key in a hash. `TimekeepingRspecSource.tag_setting(node, tag)` in `spec/support/timekeeping/rspec_source.rb` does this with `(node.arguments&.arguments || []).drop(1)`. `TimekeepingIntegrationTags.runtime_tag_setting` and the `:switches_owner` check in `TimekeepingOwnerSwitchExamples` both call it; use it for a new tag.
 
 Pass the tag down from groups to the examples inside them. Do not treat `it` or `context` calls inside an example body or a hook as declarations.
 

@@ -2,6 +2,7 @@
 
 require "prism"
 require "set"
+require_relative "rspec_source"
 
 # Reads the source of the Timekeeping integration specs and reports examples
 # that would run without the committed_data tag, or that load the handoff
@@ -19,15 +20,6 @@ module TimekeepingIntegrationTags
   TAG = :committed_data
   RUNTIME_TAG = :integrated_runtime
 
-  # RSpec core's group and example methods, aliases included, so an example
-  # written with fit or xit is checked like one written with it.
-  GROUP_METHODS = %i[describe context example_group fdescribe xdescribe fcontext xcontext].freeze
-  EXAMPLE_METHODS = %i[it specify example focus pending skip fit fspecify fexample xit xspecify xexample].freeze
-  # Blocks that run while an example runs, not while groups are declared, so
-  # a `skip` or `pending` call inside one is a runtime call, not an example.
-  RUNTIME_BLOCK_METHODS = %i[
-    before after around prepend_before append_before prepend_after append_after let let! subject subject!
-  ].freeze
   # The only example methods whose names count as passing examples: the x
   # forms, skip and pending never run, and the fit, fspecify, fexample and
   # focus calls are focus filters that should not be committed.
@@ -71,13 +63,7 @@ module TimekeepingIntegrationTags
   # Also raises on a syntax error: Prism still returns a recovered tree, but
   # RSpec cannot load the file, so none of its examples would run.
   def example_names(source)
-    result = Prism.parse(source)
-    unless result.success?
-      error = result.errors.first
-      raise ArgumentError, "the spec source does not parse: line #{error.location.start_line}: #{error.message}"
-    end
-
-    example_names_in(result.value, false).freeze
+    example_names_in(TimekeepingRspecSource.parse!(source), false).freeze
   end
 
   # Every example in one spec file's source that would run without the
@@ -89,13 +75,7 @@ module TimekeepingIntegrationTags
   # Raises ArgumentError on a syntax error, because a recovered tree can drop
   # the very example that lacks the tag.
   def missing_integrated_runtime(path, source)
-    result = Prism.parse(source)
-    unless result.success?
-      error = result.errors.first
-      raise ArgumentError, "the spec source does not parse: line #{error.location.start_line}: #{error.message}"
-    end
-
-    untagged_examples(result.value, false, false).map do |node|
+    untagged_examples(TimekeepingRspecSource.parse!(source), false, false).map do |node|
       Violation.new(path:, line: node.location.start_line, kind: :missing_integrated_runtime,
                     detail: "example runs without :integrated_runtime")
     end.freeze
@@ -107,35 +87,20 @@ module TimekeepingIntegrationTags
   def untagged_examples(node, tagged, runtime)
     found = []
     if node.is_a?(Prism::CallNode)
-      example = !runtime && example_call?(node)
-      tagged = runtime_tag_setting(node).fetch(:value, tagged) if example || (!runtime && group_call?(node))
+      example = !runtime && TimekeepingRspecSource.example_call?(node)
+      if example || (!runtime && TimekeepingRspecSource.group_call?(node))
+        tagged = runtime_tag_setting(node).fetch(:value, tagged)
+      end
       found << node if example && !tagged
-      runtime ||= example || RUNTIME_BLOCK_METHODS.include?(node.name)
+      runtime ||= example || TimekeepingRspecSource::RUNTIME_BLOCK_METHODS.include?(node.name)
     end
     found + node.compact_child_nodes.flat_map { |child| untagged_examples(child, tagged, runtime) }
   end
 
   # { value: true | false } when the call's metadata sets the runtime tag, {}
-  # when it does not. RSpec reads the first argument as the description, even
-  # a hash, and only the arguments after it as metadata.
-  # Like tag_setting, any value other than the literal true counts as unset.
+  # when it does not; only the arguments after the description count.
   def runtime_tag_setting(node)
-    (node.arguments&.arguments || []).drop(1).each_with_object({}) do |argument, setting|
-      if argument.is_a?(Prism::SymbolNode)
-        setting[:value] = true if argument.unescaped.to_sym == RUNTIME_TAG
-      elsif hash_node?(argument)
-        argument.elements.each do |element|
-          next unless element.is_a?(Prism::AssocNode) && element.key.is_a?(Prism::SymbolNode) &&
-                      element.key.unescaped.to_sym == RUNTIME_TAG
-
-          setting[:value] = element.value.is_a?(Prism::TrueNode)
-        end
-      end
-    end
-  end
-
-  def hash_node?(node)
-    node.is_a?(Prism::KeywordHashNode) || node.is_a?(Prism::HashNode)
+    TimekeepingRspecSource.tag_setting(node, RUNTIME_TAG)
   end
 
   # disabled is whether a group above node is skipped or pending. It is
@@ -143,10 +108,10 @@ module TimekeepingIntegrationTags
   # Example bodies and hooks are not read: calls there are not declarations.
   def example_names_in(node, disabled)
     if node.is_a?(Prism::CallNode)
-      return counted_example?(node) && !disabled ? [example_name(node)] : [] if example_call?(node)
-      return [] if RUNTIME_BLOCK_METHODS.include?(node.name)
+      return counted_example?(node) && !disabled ? [example_name(node)] : [] if TimekeepingRspecSource.example_call?(node)
+      return [] if TimekeepingRspecSource::RUNTIME_BLOCK_METHODS.include?(node.name)
 
-      disabled ||= group_call?(node) && disabled_group?(node)
+      disabled ||= TimekeepingRspecSource.group_call?(node) && disabled_group?(node)
     end
     node.compact_child_nodes.flat_map { |child| example_names_in(child, disabled) }
   end
@@ -207,25 +172,11 @@ module TimekeepingIntegrationTags
   def walk_call(node, tagged, runtime, fake_constants, &report)
     report.call(node, :loads_handoff_fakes, node.slice) if loads_handoff_fakes?(node)
 
-    example = !runtime && example_call?(node)
-    tagged = tag_setting(node).fetch(:value, tagged) if example || (!runtime && group_call?(node))
+    example = !runtime && TimekeepingRspecSource.example_call?(node)
+    tagged = tag_setting(node).fetch(:value, tagged) if example || (!runtime && TimekeepingRspecSource.group_call?(node))
     report.call(node, :missing_committed_data, "example lacks committed_data: true") if example && !tagged
-    runtime ||= example || RUNTIME_BLOCK_METHODS.include?(node.name)
+    runtime ||= example || TimekeepingRspecSource::RUNTIME_BLOCK_METHODS.include?(node.name)
     node.compact_child_nodes.each { |child| walk(child, tagged, runtime, fake_constants, &report) }
-  end
-
-  def group_call?(node)
-    GROUP_METHODS.include?(node.name) && (node.receiver.nil? || rspec_receiver?(node.receiver))
-  end
-
-  # An example call has a description or a block; a bare `example` with
-  # neither is a method call, not an example.
-  def example_call?(node)
-    EXAMPLE_METHODS.include?(node.name) && node.receiver.nil? && (node.arguments || node.block)
-  end
-
-  def rspec_receiver?(receiver)
-    receiver.is_a?(Prism::ConstantReadNode) && receiver.name == :RSpec
   end
 
   # { value: true | false } when the call sets the tag, {} when it does not.
@@ -305,10 +256,10 @@ module TimekeepingIntegrationTags
       node.compact_child_nodes.flat_map { |child| declared_constants(child, namespace) }
     end
   end
-  private_class_method :untagged_examples, :runtime_tag_setting, :hash_node?,
+  private_class_method :untagged_examples, :runtime_tag_setting,
                        :example_names_in, :counted_example?, :disabled_group?, :skip_metadata?, :skip_symbol?,
                        :example_name,
-                       :walk, :walk_call, :group_call?, :example_call?, :rspec_receiver?, :tag_setting,
+                       :walk, :walk_call, :tag_setting,
                        :tag_key?, :loads_handoff_fakes?, :fake_reference?, :top_level_segments,
                        :constant_segments, :declared_constants
 end
