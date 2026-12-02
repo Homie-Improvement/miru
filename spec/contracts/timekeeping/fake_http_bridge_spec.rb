@@ -8,6 +8,8 @@ RSpec.describe TimekeepingContract::FakeHttpBridge do
   # running shows no requests routed to the fake."
   context "with the live adapter running" do
     let(:bridge_live_base_url) { "http://127.0.0.1:4999" }
+    # Built before the adapter is stubbed as running, because the fake refuses to build during a live run.
+    let!(:bridge_fake) { TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key) }
 
     before do
       allow(TimekeepingRegressionAdapter).to receive(:current)
@@ -17,7 +19,6 @@ RSpec.describe TimekeepingContract::FakeHttpBridge do
     # The live app's own address is included because a stub there would answer live traffic from the fake.
     # No stub matching either host means no request to them can be answered by the fake.
     it "route_timekeeping_to_fake registers no stub for any host it is given" do
-      bridge_fake = TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key)
       bridge_base_urls = ["http://timekeeping.test", bridge_live_base_url]
       stubs_before = WebMock::StubRegistry.instance.request_stubs.size
 

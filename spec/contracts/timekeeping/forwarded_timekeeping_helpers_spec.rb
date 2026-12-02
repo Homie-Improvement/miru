@@ -235,7 +235,8 @@ RSpec.describe "forwarded Timekeeping helpers with the live adapter running" do
   let(:adapter_company) { create(:company) }
   let(:adapter_user) { create(:user, current_workspace_id: adapter_company.id) }
   let(:adapter_project) { create(:project, client: create(:client, company: adapter_company)) }
-  let(:adapter_fake) { TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key) }
+  # Built before the adapter is stubbed as running, because the fake refuses to build during a live run.
+  let!(:adapter_fake) { TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key) }
   let(:adapter_key) { OpenSSL::PKey::RSA.generate(2048) }
   let(:adapter_live) { double("live adapter instance", base_url: "http://127.0.0.1:4999", private_key: adapter_key) }
 
@@ -339,7 +340,8 @@ end
 
 RSpec.describe "forwarded Timekeeping readers with the live adapter running" do
   let(:reader_live) { double("live adapter instance", base_url: "http://127.0.0.1:4999") }
-  let(:reader_fake) { TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key) }
+  # Built before the adapter is stubbed as running, because the fake refuses to build during a live run.
+  let!(:reader_fake) { TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key) }
   let(:reader_entries_url) { "http://127.0.0.1:4999/v1/companies/7/entries" }
   let(:reader_checked_database_url) { "postgresql://reader_user@127.0.0.1/timekeeping_reader_test" }
 

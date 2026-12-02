@@ -10,6 +10,7 @@ require_relative "owner_state"
 require_relative "live_instance"
 require_relative "timekeeping_database_reset"
 require_relative "live_snapshot_app"
+require_relative "fake_timekeeping"
 
 # Points Timekeeping::EntryApiClient at a real Timekeeping app for a
 # regression run in the timekeeping owner state, so the characterization specs
@@ -157,6 +158,26 @@ module TimekeepingRegressionAdapter
       end
   end
 end
+
+# A regression run in the timekeeping state proves behaviour against the real
+# Timekeeping app. An example that built the in-process fake there would pass
+# without ever reaching that app, so building one while the adapter runs fails
+# the example. The message names no URL or token, for the same reason as the
+# adapter's own errors.
+module TimekeepingRegressionAdapterFakeGuard
+  class FakeDuringLiveRunError < StandardError; end
+
+  def initialize(...)
+    if TimekeepingRegressionAdapter.current
+      raise FakeDuringLiveRunError,
+            "FakeTimekeeping was built during a live regression run; Timekeeping calls must reach the live app"
+    end
+
+    super
+  end
+end
+
+TimekeepingContract::FakeTimekeeping.prepend(TimekeepingRegressionAdapterFakeGuard)
 
 RSpec.configure do |config|
   config.before(:suite) { TimekeepingRegressionAdapter.start! }
