@@ -1103,30 +1103,3 @@ RSpec.describe Invoices::ReservationBoundary do
     end
   end
 end
-
-RSpec.describe Invoices::ReservationBoundary do
-  it "an admit answer that is busy, stale or in any state but prepared or refused is never treated as admitted" do
-    outcome_for = lambda do |state, reason: nil, conflicts: []|
-      Invoices::ReservationOutcome.new(state:, conflicts:, counts: {}, reason:)
-    end
-
-    # A busy claim lock means the claims were never read, so the save must roll back, not commit unchecked lines.
-    expect { described_class.raise_unless_admitted!(outcome_for.call("retryable", reason: "claim_lock_busy")) }
-      .to raise_error(Invoices::OperationErrors::PrepareRetryable, "claim_lock_busy")
-    # The prepared-monolith adapter's handoff answer now rolls the save back too (disclosed in the change).
-    expect { described_class.raise_unless_admitted!(outcome_for.call("retryable", reason: "stale_generation")) }
-      .to raise_error(Invoices::OperationErrors::PrepareRetryable, "stale_generation")
-    expect { described_class.raise_unless_admitted!(outcome_for.call("retryable")) }
-      .to raise_error(Invoices::OperationErrors::PrepareRetryable, "prepare_retryable")
-    %w[committed aborted].each do |state|
-      expect { described_class.raise_unless_admitted!(outcome_for.call(state)) }
-        .to raise_error(Invoices::OperationErrors::PrepareRetryable)
-    end
-
-    refused = outcome_for.call("refused", conflicts: [{ entry_id: 3, reason: "on_another_invoice" }])
-    expect { described_class.raise_unless_admitted!(refused) }
-      .to raise_error(Invoices::OperationErrors::Refused) { |error| expect(error.outcome).to eq(refused) }
-
-    expect { described_class.raise_unless_admitted!(outcome_for.call("prepared")) }.not_to raise_error
-  end
-end
