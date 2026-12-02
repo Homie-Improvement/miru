@@ -31,7 +31,7 @@ This happens whatever the service answered. Two saves can each admit a sent invo
 
 ## Solution
 
-Never wait for a claim lock after the service answers. In `Timekeeping::ReservationClient#local_conflicts`, every answer calls `@claim_check.conflicts(request, wait: false)`, which uses `pg_try_advisory_xact_lock` and returns `nil` when another transaction holds any of the locks. `ReservationClient#prepare` then decides:
+Never wait for a claim lock after the service answers. In `Timekeeping::ReservationClient#local_conflicts`, every answer calls `@claim_check.conflicts(request)`, which takes no `wait:` keyword, uses `pg_try_advisory_xact_lock` and returns `nil` when another transaction holds any of the locks. `ReservationClient#prepare` then decides:
 
 - A company mismatch in an accepted answer (rule L8) is still refused with its `not_found` conflicts. That check needs no lock, so a busy lock does not turn it into a retry.
 - A `prepared` answer whose claims could not be read becomes `retryable` with reason `ReservationClient::CLAIM_LOCK_BUSY_REASON` (`"claim_lock_busy"`). It must not be returned as `prepared`: that would settle a reservation nobody checked against other invoices' claims. The reason is the client's own, not one of the contract's error reasons.
@@ -53,7 +53,7 @@ A deadlock here surfaces as `ActiveRecord::Deadlocked` and a 500, not a controll
 
 ## Evidence
 
-- `app/services/invoices/other_invoice_claim_check.rb` holds `try_lock_entries` and the `wait:` keyword of `conflicts`.
+- `app/services/invoices/other_invoice_claim_check.rb` holds `try_lock_entries`, which `conflicts` calls directly; `conflicts` has no waiting mode and rejects a `wait:` keyword with `ArgumentError`.
 - `app/services/timekeeping/reservation_client.rb` holds `local_conflicts`, `prepare` and `CLAIM_LOCK_BUSY_REASON`.
 - `spec/services/timekeeping/reservation_client_spec.rb` example "crossing sent-invoice admissions and accepted draft prepares end without a deadlock, persist no draft holding, and deliver each draft's abort exactly once" runs the crossing on two connections. Both saves raise `PrepareRetryable` with `claim_lock_busy`, and each draft's abort is delivered. With accepted answers forced to wait again, it failed with `ActiveRecord::Deadlocked`.
 - The same file's example "a prepared answer over an entry another kept invoice claims is never accepted unchecked while another transaction holds its claim lock, and answers retryable claim_lock_busy without waiting" holds the lock on a second connection with `lock_timeout = '2s'`.
