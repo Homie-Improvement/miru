@@ -57,8 +57,8 @@ module Invoices
     # nil instead of reading claims. Waiting here deadlocks a save that checks
     # several invoices' entries in one transaction.
     #
-    # It takes no keywords. A caller that still passes the removed wait:
-    # keyword gets an error naming that keyword, not a bare argument count.
+    # It takes no keywords. A caller that passes one, such as wait:, gets an
+    # error naming that keyword, not a bare argument count.
     def conflicts(request, **unknown_keywords)
       raise ArgumentError, "unknown keyword: #{unknown_keywords.keys.map(&:inspect).join(', ')}" if unknown_keywords.any?
       return [] if request.entries.empty?
