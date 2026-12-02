@@ -158,8 +158,9 @@ module Timekeeping
     #   cannot see those claims. This check also turns a retryable answer into
     #   a refusal, because no retry can clear another invoice's claim.
     # A refusal from the service itself is answered as it is. The claim check
-    # runs after the service answers, so a save waiting on the service holds
-    # no entry lock.
+    # runs after the service answers, so this prepare takes no claim lock
+    # before it waits on the service. A save of several invoices still holds
+    # the locks an earlier invoice's check took until its transaction ends.
     def prepare(request)
       outcome = prepare_answer(request)
       return outcome if outcome.state == REFUSED

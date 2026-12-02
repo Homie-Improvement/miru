@@ -3,7 +3,8 @@
 module Invoices
   # Finds the entries of a reservation request that another kept invoice of
   # the same company already claims, through an active holding or through its
-  # direct or grouped lines (Invoices::EntryClaims#other_active_claim).
+  # direct or grouped lines (Invoices::EntryClaims#other_active_claim). An
+  # entry the requesting invoice's own active holding lists is not refused.
   #
   # Under the Timekeeping owner a live sent invoice sends no reservation, so
   # the service cannot see the claims its lines make. This check reads them
@@ -51,13 +52,23 @@ module Invoices
     private
 
       def conflict_for(request, claims, entry_id)
-        claim = claims.other_active_claim(entry_id, request.invoice_id)
-        return unless claim
-
         result = Timekeeping::ReservationRules.prepare_outcome({
-          in_company: true, committed: claim, provisional: false, invoice_id: request.invoice_id
+          in_company: true, committed: ranked_claim(claims, entry_id, request.invoice_id),
+          provisional: false, invoice_id: request.invoice_id
         })
         { entry_id:, reason: result.to_s } if Timekeeping::ReservationRules.refusal?(result)
+      end
+
+      # The claim the rules see, ranked as the other owners rank it: the
+      # invoice's own active holding first, so a draft keeps an entry it
+      # already holds, as the legacy owner keeps it. A holding that only
+      # retains the entry yields to another kept invoice's active claim,
+      # because retained means the entry may be taken.
+      def ranked_claim(claims, entry_id, invoice_id)
+        claim = claims.committed_claim(entry_id, invoice_id)
+        return claim unless claim && claim[:disposition] == EntryClaims::RETAINED
+
+        claims.other_active_claim(entry_id, invoice_id) || claim
       end
   end
 end

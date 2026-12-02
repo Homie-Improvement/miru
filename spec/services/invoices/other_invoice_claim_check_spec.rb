@@ -169,6 +169,33 @@ RSpec.describe Invoices::OtherInvoiceClaimCheck do
         .to eq([])
     end
 
+    it "does not refuse an entry the draft's own active holding lists, even when another kept invoice's line names it" do
+      entry = claim_check_entry
+      sent = claim_check_invoice(status: :sent)
+      create(:invoice_line_item, invoice: sent, timesheet_entry_id: entry.id, rate: 100, quantity: 60)
+      claim_check_clear_holding(sent)
+      draft = claim_check_invoice
+      claim_check_clear_holding(draft)
+      InvoiceEntryHolding.create!(company_id: claim_check_company.id, invoice_id: draft.id,
+                                  entry_ids: [entry.id], disposition: "active")
+
+      expect(described_class.new.conflicts(claim_check_request(draft.id, [entry.id]))).to eq([])
+    end
+
+    it "refuses an entry the draft's own holding only retains when another kept invoice's line names it" do
+      entry = claim_check_entry
+      sent = claim_check_invoice(status: :sent)
+      create(:invoice_line_item, invoice: sent, timesheet_entry_id: entry.id, rate: 100, quantity: 60)
+      claim_check_clear_holding(sent)
+      draft = claim_check_invoice
+      claim_check_clear_holding(draft)
+      InvoiceEntryHolding.create!(company_id: claim_check_company.id, invoice_id: draft.id,
+                                  entry_ids: [entry.id], disposition: "retained")
+
+      expect(described_class.new.conflicts(claim_check_request(draft.id, [entry.id])))
+        .to eq([{ entry_id: entry.id, reason: "on_another_invoice" }])
+    end
+
     it "does not refuse for a discarded invoice's active holding" do
       entry = claim_check_entry
       discarded = claim_check_invoice(status: :sent)
