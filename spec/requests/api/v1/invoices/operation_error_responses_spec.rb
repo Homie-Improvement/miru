@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 require "rails_helper"
 
 RSpec.describe "Api::V1::Invoices ReconciliationRequired response leaks nothing", type: :request do
@@ -46,8 +48,6 @@ RSpec.describe "Api::V1::Invoices ReconciliationRequired response leaks nothing"
   end
 end
 
-require "rails_helper"
-
 RSpec.describe "Api::V1::Invoices intent and adapter error responses leak nothing", type: :request do
   let(:retry_leak_company) { create(:company) }
   let(:retry_leak_admin) { create(:user, current_workspace_id: retry_leak_company.id) }
@@ -88,8 +88,6 @@ RSpec.describe "Api::V1::Invoices intent and adapter error responses leak nothin
   end
 end
 
-require "rails_helper"
-
 RSpec.describe "Api::V1::Invoices ReconciliationRequired on create", type: :request do
   let(:reconcile_create_company) { create(:company) }
   let(:reconcile_create_admin) { create(:user, current_workspace_id: reconcile_create_company.id) }
@@ -129,8 +127,6 @@ RSpec.describe "Api::V1::Invoices ReconciliationRequired on create", type: :requ
   end
 end
 
-require "rails_helper"
-
 RSpec.describe "Api::V1::Invoices ReconciliationRequired on update", type: :request do
   let(:reconcile_update_company) { create(:company) }
   let(:reconcile_update_admin) { create(:user, current_workspace_id: reconcile_update_company.id) }
@@ -163,8 +159,6 @@ RSpec.describe "Api::V1::Invoices ReconciliationRequired on update", type: :requ
   end
 end
 
-require "rails_helper"
-
 RSpec.describe "Api::V1::Invoices IntentNotPending on update", type: :request do
   let(:intent_update_company) { create(:company) }
   let(:intent_update_admin) { create(:user, current_workspace_id: intent_update_company.id) }
@@ -194,8 +188,6 @@ RSpec.describe "Api::V1::Invoices IntentNotPending on update", type: :request do
     expect(invoice.reload.attributes.except("updated_at")).to eq(original)
   end
 end
-
-require "rails_helper"
 
 RSpec.describe "Api::V1::Invoices AdapterNotAvailable on create", type: :request do
   let(:adapter_create_company) { create(:company) }
@@ -231,8 +223,6 @@ RSpec.describe "Api::V1::Invoices AdapterNotAvailable on create", type: :request
     expect(response.body).not_to include(sentinel)
   end
 end
-
-require "rails_helper"
 
 RSpec.describe "Api::V1::Invoices ReconciliationRequired on the real save path", type: :request, committed_data: true do
   include PreparedReservationsSpecSupport
@@ -289,8 +279,6 @@ RSpec.describe "Api::V1::Invoices ReconciliationRequired on the real save path",
   end
 end
 
-require "rails_helper"
-
 RSpec.describe "Api::V1::Invoices operation error responses tenant boundary", type: :request do
   it "ReconciliationRequired on update answers 409 without another company's ids and touches no other company's invoice" do
     company = create(:company)
@@ -337,8 +325,6 @@ RSpec.describe "Api::V1::Invoices operation error responses tenant boundary", ty
   end
 end
 
-require "rails_helper"
-
 RSpec.describe "Api::V1::Invoices operation error responses tenant boundary", type: :request do
   it "IntentNotPending and AdapterNotAvailable on create answer the fixed 503 body without another company's ids and create no invoice in either company" do
     company = create(:company)
@@ -377,9 +363,6 @@ RSpec.describe "Api::V1::Invoices operation error responses tenant boundary", ty
     end
   end
 end
-
-# frozen_string_literal: true
-require "rails_helper"
 
 RSpec.describe "Api::V1::Invoices ReconciliationRequired create response", type: :request do
   let(:reconcile_company) { create(:company) }
@@ -425,9 +408,6 @@ RSpec.describe "Api::V1::Invoices ReconciliationRequired create response", type:
   end
 end
 
-# frozen_string_literal: true
-require "rails_helper"
-
 RSpec.describe "Api::V1::Invoices ReconciliationRequired update response", type: :request do
   let(:reconcile_update_company) { create(:company) }
   let(:reconcile_update_admin) { create(:user, current_workspace_id: reconcile_update_company.id) }
@@ -461,9 +441,6 @@ RSpec.describe "Api::V1::Invoices ReconciliationRequired update response", type:
     expect(invoice.reload.invoice_number).to eq(original_number)
   end
 end
-
-# frozen_string_literal: true
-require "rails_helper"
 
 RSpec.describe "Api::V1::Invoices retryable operation error create response", type: :request do
   let(:retry_op_company) { create(:company) }
@@ -510,9 +487,6 @@ RSpec.describe "Api::V1::Invoices retryable operation error create response", ty
   end
 end
 
-# frozen_string_literal: true
-require "rails_helper"
-
 RSpec.describe "Api::V1::Invoices retryable operation error update response", type: :request do
   let(:retry_op_update_company) { create(:company) }
   let(:retry_op_update_admin) { create(:user, current_workspace_id: retry_op_update_company.id) }
@@ -548,8 +522,6 @@ RSpec.describe "Api::V1::Invoices retryable operation error update response", ty
     end
   end
 end
-
-require "rails_helper"
 
 RSpec.describe "Api::V1::Invoices operation error responses", type: :request do
   let(:adv_company) { create(:company) }
@@ -596,8 +568,6 @@ RSpec.describe "Api::V1::Invoices operation error responses", type: :request do
     end
   end
 end
-
-require "rails_helper"
 
 RSpec.describe "Api::V1::Invoices operation error responses", type: :request do
   let(:adv_company) { create(:company) }
