@@ -270,67 +270,7 @@ RSpec.describe Invoices::OtherInvoiceClaimCheck do
   end
 
   context "more tests 5" do
-  it "called with no keyword, returns nil at once while another transaction holds a claim lock instead of waiting for it, and the conflicts once the lock is free" do
-    company = create(:company)
-    client = create(:client, company:)
-    project = create(:project, client:, billable: true)
-    user = create(:user, current_workspace_id: company.id)
-    entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
-    sent = create(:invoice, company:, client:, status: :sent)
-    create(:invoice_line_item, invoice: sent, timesheet_entry_id: entry.id, rate: 100, quantity: 60)
-    InvoiceEntryHolding.where(company_id: company.id, invoice_id: sent.id).delete_all
-    draft = create(:invoice, company:, client:)
-    request = Invoices::ReservationRequest.new(
-      company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
-      generation: 2, disposition: "active", entries: [entry.id]
-    )
-    key = described_class.lock_key(company.id, entry.id)
-    lock_sql = ->(function) { ApplicationRecord.sanitize_sql_array(["SELECT #{function}(hashtextextended(?, 0))", key]) }
-
-    # A lock wait now fails fast with ActiveRecord::LockWaitTimeout, so a
-    # conflicts that still waits on the busy lock fails this example rather
-    # than hanging the suite.
-    ApplicationRecord.connection.execute("SET lock_timeout = '2s'")
-    begin
-      # "OtherInvoiceClaimCheck#conflicts no longer accepts a wait: keyword and never calls lock_entries, so it can only try the locks without waiting and return nil when one is busy."
-      held = InvoiceOperationsRecord.with_connection do |other_connection|
-        other_connection.select_value(lock_sql.call("pg_advisory_lock"))
-        described_class.new.conflicts(request)
-      ensure
-        other_connection.select_value(lock_sql.call("pg_advisory_unlock"))
-      end
-    ensure
-      ApplicationRecord.connection.execute("RESET lock_timeout")
-    end
-
-    expect(held).to be_nil
-    expect(described_class.new.conflicts(request))
-      .to eq([{ entry_id: entry.id, reason: "on_another_invoice" }])
-  end
-  end
-
-  context "more tests 6" do
-  it "rejects a wait: keyword with ArgumentError" do
-    company = create(:company)
-    client = create(:client, company:)
-    project = create(:project, client:, billable: true)
-    user = create(:user, current_workspace_id: company.id)
-    entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
-    draft = create(:invoice, company:, client:)
-    request = Invoices::ReservationRequest.new(
-      company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
-      generation: 2, disposition: "active", entries: [entry.id]
-    )
-
-    # "OtherInvoiceClaimCheck#conflicts no longer accepts a wait: keyword and never calls lock_entries, so it can only try the locks without waiting and return nil when one is busy."
-    expect { described_class.new.conflicts(request, wait: true) }.to raise_error(ArgumentError)
-    expect { described_class.new.conflicts(request, wait: false) }.to raise_error(ArgumentError)
-  end
-  end
-
-  context "more tests 7" do
-  context "conflicts never waits for a busy claim lock" do
-    it "conflicts called with no keyword returns nil at once while another transaction holds a claim lock, and the conflicts once it is free" do
+    it "called with no keyword, returns nil at once while another transaction holds a claim lock instead of waiting for it, and the conflicts once the lock is free" do
       company = create(:company)
       client = create(:client, company:)
       project = create(:project, client:, billable: true)
@@ -347,76 +287,30 @@ RSpec.describe Invoices::OtherInvoiceClaimCheck do
       key = described_class.lock_key(company.id, entry.id)
       lock_sql = ->(function) { ApplicationRecord.sanitize_sql_array(["SELECT #{function}(hashtextextended(?, 0))", key]) }
 
-      held = InvoiceOperationsRecord.with_connection do |other_connection|
-        other_connection.select_value(lock_sql.call("pg_advisory_lock"))
-        # A waiting implementation raises ActiveRecord::LockWaitTimeout here
-        # instead of hanging the suite; a try-lock implementation is unaffected.
-        ApplicationRecord.transaction(requires_new: true) do
-          ApplicationRecord.connection.execute("SET LOCAL lock_timeout = '2s'")
-          result = described_class.new.conflicts(request)
-          raise ActiveRecord::Rollback unless result.nil?
-
-          result
+      # A lock wait now fails fast with ActiveRecord::LockWaitTimeout, so a
+      # conflicts that still waits on the busy lock fails this example rather
+      # than hanging the suite.
+      ApplicationRecord.connection.execute("SET lock_timeout = '2s'")
+      begin
+        # "OtherInvoiceClaimCheck#conflicts no longer accepts a wait: keyword and never calls lock_entries, so it can only try the locks without waiting and return nil when one is busy."
+        held = InvoiceOperationsRecord.with_connection do |other_connection|
+          other_connection.select_value(lock_sql.call("pg_advisory_lock"))
+          described_class.new.conflicts(request)
+        ensure
+          other_connection.select_value(lock_sql.call("pg_advisory_unlock"))
         end
       ensure
-        other_connection.select_value(lock_sql.call("pg_advisory_unlock"))
+        ApplicationRecord.connection.execute("RESET lock_timeout")
       end
 
-      # "OtherInvoiceClaimCheck#conflicts no longer accepts a wait: keyword and never calls lock_entries, so it can only try the locks without waiting and return nil when one is busy."
       expect(held).to be_nil
       expect(described_class.new.conflicts(request))
         .to eq([{ entry_id: entry.id, reason: "on_another_invoice" }])
     end
   end
-  end
 
-  context "more tests 8" do
-  context "conflicts takes no wait keyword" do
-    it "conflicts rejects a wait: keyword with ArgumentError" do
-      company = create(:company)
-      client = create(:client, company:)
-      draft = create(:invoice, company:, client:)
-      request = Invoices::ReservationRequest.new(
-        company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
-        generation: 2, disposition: "active", entries: []
-      )
-
-      # "OtherInvoiceClaimCheck#conflicts no longer accepts a wait: keyword and never calls lock_entries, so it can only try the locks without waiting and return nil when one is busy."
-      expect { described_class.new.conflicts(request, wait: true) }.to raise_error(ArgumentError, /wait/)
-      expect { described_class.new.conflicts(request, wait: false) }.to raise_error(ArgumentError, /wait/)
-      expect(described_class.instance_method(:conflicts).parameters.map(&:last)).not_to include(:wait)
-    end
-  end
-  end
-
-  context "more tests 9" do
-  it "conflicts called with no keyword finds the conflict without ever taking the waiting lock_entries lock" do
-    company = create(:company)
-    client = create(:client, company:)
-    project = create(:project, client:, billable: true)
-    user = create(:user, current_workspace_id: company.id)
-    entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
-    sent = create(:invoice, company:, client:, status: :sent)
-    create(:invoice_line_item, invoice: sent, timesheet_entry_id: entry.id, rate: 100, quantity: 60)
-    InvoiceEntryHolding.where(company_id: company.id, invoice_id: sent.id).delete_all
-    draft = create(:invoice, company:, client:)
-    request = Invoices::ReservationRequest.new(
-      company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
-      generation: 2, disposition: "active", entries: [entry.id]
-    )
-    allow(described_class).to receive(:lock_entries).and_call_original
-
-    # "OtherInvoiceClaimCheck#conflicts no longer accepts a wait: keyword and never calls lock_entries, so it can only try the locks without waiting and return nil when one is busy."
-    conflicts = described_class.new.conflicts(request)
-
-    expect(conflicts).to eq([{ entry_id: entry.id, reason: "on_another_invoice" }])
-    expect(described_class).not_to have_received(:lock_entries)
-  end
-  end
-
-  context "more tests 10" do
-  context "conflicts without a wait keyword" do
-    it "rejects a wait: keyword in either form instead of choosing a lock mode from it" do
+  context "more tests 6" do
+    it "rejects a wait: keyword with ArgumentError" do
       company = create(:company)
       client = create(:client, company:)
       project = create(:project, client:, billable: true)
@@ -427,57 +321,163 @@ RSpec.describe Invoices::OtherInvoiceClaimCheck do
         company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
         generation: 2, disposition: "active", entries: [entry.id]
       )
-      check = described_class.new
 
       # "OtherInvoiceClaimCheck#conflicts no longer accepts a wait: keyword and never calls lock_entries, so it can only try the locks without waiting and return nil when one is busy."
-      # A caller that still asks for waiting must fail at the call site rather than silently get a lock mode.
-      expect { check.conflicts(request, wait: true) }.to raise_error(ArgumentError, /wait/)
-      expect { check.conflicts(request, wait: false) }.to raise_error(ArgumentError, /wait/)
+      expect { described_class.new.conflicts(request, wait: true) }.to raise_error(ArgumentError)
+      expect { described_class.new.conflicts(request, wait: false) }.to raise_error(ArgumentError)
     end
   end
+
+  context "more tests 7" do
+    context "conflicts never waits for a busy claim lock" do
+      it "conflicts called with no keyword returns nil at once while another transaction holds a claim lock, and the conflicts once it is free" do
+        company = create(:company)
+        client = create(:client, company:)
+        project = create(:project, client:, billable: true)
+        user = create(:user, current_workspace_id: company.id)
+        entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+        sent = create(:invoice, company:, client:, status: :sent)
+        create(:invoice_line_item, invoice: sent, timesheet_entry_id: entry.id, rate: 100, quantity: 60)
+        InvoiceEntryHolding.where(company_id: company.id, invoice_id: sent.id).delete_all
+        draft = create(:invoice, company:, client:)
+        request = Invoices::ReservationRequest.new(
+          company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+          generation: 2, disposition: "active", entries: [entry.id]
+        )
+        key = described_class.lock_key(company.id, entry.id)
+        lock_sql = ->(function) { ApplicationRecord.sanitize_sql_array(["SELECT #{function}(hashtextextended(?, 0))", key]) }
+
+        held = InvoiceOperationsRecord.with_connection do |other_connection|
+          other_connection.select_value(lock_sql.call("pg_advisory_lock"))
+          # A waiting implementation raises ActiveRecord::LockWaitTimeout here
+          # instead of hanging the suite; a try-lock implementation is unaffected.
+          ApplicationRecord.transaction(requires_new: true) do
+            ApplicationRecord.connection.execute("SET LOCAL lock_timeout = '2s'")
+            result = described_class.new.conflicts(request)
+            raise ActiveRecord::Rollback unless result.nil?
+
+            result
+          end
+        ensure
+          other_connection.select_value(lock_sql.call("pg_advisory_unlock"))
+        end
+
+        # "OtherInvoiceClaimCheck#conflicts no longer accepts a wait: keyword and never calls lock_entries, so it can only try the locks without waiting and return nil when one is busy."
+        expect(held).to be_nil
+        expect(described_class.new.conflicts(request))
+          .to eq([{ entry_id: entry.id, reason: "on_another_invoice" }])
+      end
+    end
   end
 
-  context "more tests 11" do
-  context "conflicts under a busy claim lock" do
-    it "with no keyword, returns nil rather than waiting or answering [] when only a later entry of the request is locked by another transaction" do
+  context "more tests 8" do
+    context "conflicts takes no wait keyword" do
+      it "conflicts rejects a wait: keyword with ArgumentError" do
+        company = create(:company)
+        client = create(:client, company:)
+        draft = create(:invoice, company:, client:)
+        request = Invoices::ReservationRequest.new(
+          company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+          generation: 2, disposition: "active", entries: []
+        )
+
+        # "OtherInvoiceClaimCheck#conflicts no longer accepts a wait: keyword and never calls lock_entries, so it can only try the locks without waiting and return nil when one is busy."
+        expect { described_class.new.conflicts(request, wait: true) }.to raise_error(ArgumentError, /wait/)
+        expect { described_class.new.conflicts(request, wait: false) }.to raise_error(ArgumentError, /wait/)
+        expect(described_class.instance_method(:conflicts).parameters.map(&:last)).not_to include(:wait)
+      end
+    end
+  end
+
+  context "more tests 9" do
+    it "conflicts called with no keyword finds the conflict without ever taking the waiting lock_entries lock" do
       company = create(:company)
       client = create(:client, company:)
       project = create(:project, client:, billable: true)
       user = create(:user, current_workspace_id: company.id)
-      free_entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
-      claimed_entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+      entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
       sent = create(:invoice, company:, client:, status: :sent)
-      create(:invoice_line_item, invoice: sent, timesheet_entry_id: claimed_entry.id, rate: 100, quantity: 60)
+      create(:invoice_line_item, invoice: sent, timesheet_entry_id: entry.id, rate: 100, quantity: 60)
       InvoiceEntryHolding.where(company_id: company.id, invoice_id: sent.id).delete_all
       draft = create(:invoice, company:, client:)
       request = Invoices::ReservationRequest.new(
         company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
-        generation: 2, disposition: "active", entries: [free_entry.id, claimed_entry.id].sort
+        generation: 2, disposition: "active", entries: [entry.id]
       )
-      busy_entry_id = [free_entry.id, claimed_entry.id].max
-      key = described_class.lock_key(company.id, busy_entry_id)
-      lock_sql = ->(function) { ApplicationRecord.sanitize_sql_array(["SELECT #{function}(hashtextextended(?, 0))", key]) }
-
-      # A waiting lock would block this single-threaded example for ever, because the
-      # holder below only releases after the call returns. The timeout turns a wait
-      # into an error so the example fails instead of hanging.
-      ApplicationRecord.connection.execute("SET LOCAL lock_timeout = '2s'")
-
-      held = InvoiceOperationsRecord.with_connection do |other_connection|
-        other_connection.select_value(lock_sql.call("pg_advisory_lock"))
-        described_class.new.conflicts(request)
-      ensure
-        other_connection.select_value(lock_sql.call("pg_advisory_unlock"))
-      end
+      allow(described_class).to receive(:lock_entries).and_call_original
 
       # "OtherInvoiceClaimCheck#conflicts no longer accepts a wait: keyword and never calls lock_entries, so it can only try the locks without waiting and return nil when one is busy."
-      # nil, not []: an empty list would tell the caller no entry is claimed while the claim was never read.
-      expect(held).to be_nil
-      expect(described_class.new.conflicts(request))
-        .to eq([{ entry_id: claimed_entry.id, reason: "on_another_invoice" }])
-    ensure
-      ApplicationRecord.connection.execute("SET LOCAL lock_timeout = 0") unless ApplicationRecord.connection.transaction_open? == false
+      conflicts = described_class.new.conflicts(request)
+
+      expect(conflicts).to eq([{ entry_id: entry.id, reason: "on_another_invoice" }])
+      expect(described_class).not_to have_received(:lock_entries)
     end
   end
+
+  context "more tests 10" do
+    context "conflicts without a wait keyword" do
+      it "rejects a wait: keyword in either form instead of choosing a lock mode from it" do
+        company = create(:company)
+        client = create(:client, company:)
+        project = create(:project, client:, billable: true)
+        user = create(:user, current_workspace_id: company.id)
+        entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+        draft = create(:invoice, company:, client:)
+        request = Invoices::ReservationRequest.new(
+          company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+          generation: 2, disposition: "active", entries: [entry.id]
+        )
+        check = described_class.new
+
+        # "OtherInvoiceClaimCheck#conflicts no longer accepts a wait: keyword and never calls lock_entries, so it can only try the locks without waiting and return nil when one is busy."
+        # A caller that still asks for waiting must fail at the call site rather than silently get a lock mode.
+        expect { check.conflicts(request, wait: true) }.to raise_error(ArgumentError, /wait/)
+        expect { check.conflicts(request, wait: false) }.to raise_error(ArgumentError, /wait/)
+      end
+    end
+  end
+
+  context "more tests 11" do
+    context "conflicts under a busy claim lock" do
+      it "with no keyword, returns nil rather than waiting or answering [] when only a later entry of the request is locked by another transaction" do
+        company = create(:company)
+        client = create(:client, company:)
+        project = create(:project, client:, billable: true)
+        user = create(:user, current_workspace_id: company.id)
+        free_entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+        claimed_entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+        sent = create(:invoice, company:, client:, status: :sent)
+        create(:invoice_line_item, invoice: sent, timesheet_entry_id: claimed_entry.id, rate: 100, quantity: 60)
+        InvoiceEntryHolding.where(company_id: company.id, invoice_id: sent.id).delete_all
+        draft = create(:invoice, company:, client:)
+        request = Invoices::ReservationRequest.new(
+          company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+          generation: 2, disposition: "active", entries: [free_entry.id, claimed_entry.id].sort
+        )
+        busy_entry_id = [free_entry.id, claimed_entry.id].max
+        key = described_class.lock_key(company.id, busy_entry_id)
+        lock_sql = ->(function) { ApplicationRecord.sanitize_sql_array(["SELECT #{function}(hashtextextended(?, 0))", key]) }
+
+        # A waiting lock would block this single-threaded example for ever, because the
+        # holder below only releases after the call returns. The timeout turns a wait
+        # into an error so the example fails instead of hanging.
+        ApplicationRecord.connection.execute("SET LOCAL lock_timeout = '2s'")
+
+        held = InvoiceOperationsRecord.with_connection do |other_connection|
+          other_connection.select_value(lock_sql.call("pg_advisory_lock"))
+          described_class.new.conflicts(request)
+        ensure
+          other_connection.select_value(lock_sql.call("pg_advisory_unlock"))
+        end
+
+        # "OtherInvoiceClaimCheck#conflicts no longer accepts a wait: keyword and never calls lock_entries, so it can only try the locks without waiting and return nil when one is busy."
+        # nil, not []: an empty list would tell the caller no entry is claimed while the claim was never read.
+        expect(held).to be_nil
+        expect(described_class.new.conflicts(request))
+          .to eq([{ entry_id: claimed_entry.id, reason: "on_another_invoice" }])
+      ensure
+        ApplicationRecord.connection.execute("SET LOCAL lock_timeout = 0") unless ApplicationRecord.connection.transaction_open? == false
+      end
+    end
   end
 end
