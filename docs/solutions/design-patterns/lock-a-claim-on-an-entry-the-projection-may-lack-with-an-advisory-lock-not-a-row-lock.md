@@ -46,8 +46,9 @@ A row lock looks correct in every spec where the entry row already exists, so th
 
 ## Evidence
 
-- PR #633 adds `app/services/invoices/other_invoice_claim_check.rb`. Its class comment says the lock is advisory because the entry may not be in the `timesheet_entries` projection yet, and a row lock cannot lock a row that does not exist. It also defines `try_lock_entries`. `conflicts` calls it directly, with no waiting mode, and returns nil when a lock is held elsewhere.
-- PR #633 changes `app/services/timekeeping/reservation_client.rb` so `admit` calls `Invoices::OtherInvoiceClaimCheck.lock_entries` inside a transaction before `LegacyReservations#admit`. Its `local_conflicts` calls `@claim_check.conflicts(request)`, which never waits, for every answer.
+- PR #633 adds `app/services/invoices/other_invoice_claim_check.rb`. Its class comment says the lock is advisory because the entry may not be in the `timesheet_entries` projection yet, and a row lock cannot lock a row that does not exist. It also defines `try_lock_entries` and a `wait:` keyword on `conflicts`.
+- PR #633 changes `app/services/timekeeping/reservation_client.rb` so `admit` calls `Invoices::OtherInvoiceClaimCheck.lock_entries` inside a transaction before `LegacyReservations#admit`, and `local_conflicts` passes `wait: false`.
+- A later change removes the `wait:` keyword. `conflicts(request)` now calls `try_lock_entries` directly and returns nil when a lock is held elsewhere, and `local_conflicts` calls `@claim_check.conflicts(request)` for every answer.
 - `spec/services/invoices/other_invoice_claim_check_spec.rb` example "takes the claim lock for an entry id that has no timesheet entry row" shows a second connection cannot take the lock for an id with no row.
 - `spec/services/timekeeping/reservation_client_spec.rb` example "admit waits on the claim lock a draft's claim check holds, and refuses on_another_invoice once the draft commits its claim" shows admit blocked on `pg_advisory_xact_lock` and then refused.
 - `spec/services/timekeeping/reservation_client_spec.rb` example "a retryable answer stays retryable without waiting when another transaction holds the entry's claim lock" shows the non-waiting case.
