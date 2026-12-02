@@ -43,9 +43,11 @@ A `claim_lock_busy` outcome reaches `Invoices::OperationCoordinator` as `Operati
 
 The cost: a `prepared` answer that meets a lock held only briefly by an unrelated save now asks the caller to retry instead of waiting.
 
-## Still open
+## Sent-invoice admit
 
-`ReservationClient#admit` still waits for its claim locks (`lock_entries`). Two saves that each prepare a draft first and then admit a sent invoice over the entry the other prepared can still deadlock inside `admit`. A crossing where at least one save admits before it prepares is closed, because that save's prepare no longer waits.
+`ReservationClient#admit` follows the same rule. It calls `@claim_check.conflicts(request)` and answers `retryable` with `claim_lock_busy` when that returns `nil`; otherwise `Invoices::LegacyReservations#admit` gives the verdict as before. `Invoices::ReservationBoundary.raise_unless_admitted!` raises `PrepareRetryable` with the reason for every admit answer that is neither `prepared` nor `refused`, so the save rolls back and never commits a sent invoice's new lines unchecked. That closes the crossing where each save prepares a draft first and then admits a sent invoice over the entry the other prepared, and the one where two saves admit two sent invoices in opposite order.
+
+No app code calls the blocking `OtherInvoiceClaimCheck.lock_entries` any more.
 
 ## Why it matters
 
@@ -57,5 +59,6 @@ A deadlock here surfaces as `ActiveRecord::Deadlocked` and a 500, not a controll
 - `app/services/timekeeping/reservation_client.rb` holds `local_conflicts`, `prepare` and `CLAIM_LOCK_BUSY_REASON`.
 - `spec/services/timekeeping/reservation_client_spec.rb` example "crossing sent-invoice admissions and accepted draft prepares end without a deadlock, persist no draft holding, and deliver each draft's abort exactly once" runs the crossing on two connections. Both saves raise `PrepareRetryable` with `claim_lock_busy`, and each draft's abort is delivered. With accepted answers forced to wait again, it failed with `ActiveRecord::Deadlocked`.
 - The same file's example "a prepared answer over an entry another kept invoice claims is never accepted unchecked while another transaction holds its claim lock, and answers retryable claim_lock_busy without waiting" holds the lock on a second connection with `lock_timeout = '2s'`.
+- The same file's example "crossing draft prepares followed by sent-invoice admissions over each other's entry end retryable without a deadlock, persist no draft holding, and deliver each draft's abort exactly once" runs the prepare-then-admit crossing.
 - The same file's example "a retryable answer stays retryable without waiting when another transaction holds the entry's claim lock" covers a retryable answer.
 - `spec/services/invoices/other_invoice_claim_check_spec.rb` example "without waiting, returns nil while another transaction holds a claim lock and the conflicts once it is free".
