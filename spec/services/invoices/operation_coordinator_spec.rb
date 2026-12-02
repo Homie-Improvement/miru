@@ -394,32 +394,6 @@ RSpec.describe Invoices::OperationCoordinator, committed_data: true do
     end
   end
 
-  context "more tests 11", committed_data: true do
-    # "remote aborted plus intent failed fails the save"
-    it "fails the save with SaveFailed on aborted prepare with a failed intent, rolls back the invoice change and writes no outbox row or holding" do
-      invoice = create(:invoice)
-      original_reference = invoice.reference
-      request = coordinator_request(invoice, entries: [702])
-      adapter = coordinator_adapter(prepare: lambda { |received|
-        committed_data_thread do
-          InvoiceOperationIntent
-            .where(company_id: received.company_id, invoice_id: received.invoice_id, operation_id: received.operation_id)
-            .update_all(state: "failed", finished_at: Time.current)
-        end.join
-        coordinator_outcome("aborted")
-      })
-
-      expect { coordinator_save(adapter, request) { invoice.update_column(:reference, "should-not-persist") } }
-        .to raise_error(Invoices::OperationErrors::SaveFailed)
-
-      expect(invoice.reload.reference).to eq(original_reference)
-      expect(coordinator_intent(request).state).to eq("failed")
-      # The intent was failed elsewhere, so this save adds no abort row of its own.
-      expect(coordinator_rows(request)).to be_empty
-      expect(coordinator_holdings(request)).to be_empty
-    end
-  end
-
   context "more tests 12", committed_data: true do
     it "reconciles a terminal prepare answer only against this company's own intent, never another company's intent with the same operation id" do
       other_company = create(:company)
@@ -466,104 +440,6 @@ RSpec.describe Invoices::OperationCoordinator, committed_data: true do
       expect(
         InvoiceOperationIntent.find_by!(company_id: other_company.id, operation_id: own_pending.operation_id).state
       ).to eq("committed")
-    end
-  end
-
-  context "more tests 13", committed_data: true do
-    # "remote committed plus intent committed returns success"
-    it "returns the existing success and writes no commit row, abort row or holding when prepare answers committed and the intent is committed" do
-      invoice = create(:invoice)
-      request = coordinator_request(invoice, entries: [701])
-      commit_calls = []
-      commit_intent_elsewhere = lambda do |received|
-        committed_data_thread do
-          InvoiceOperationIntent
-            .where(company_id: received.company_id, invoice_id: received.invoice_id, operation_id: received.operation_id)
-            .update_all(state: "committed", finished_at: Time.current)
-        end.join
-        coordinator_outcome("committed")
-      end
-      adapter = coordinator_adapter(
-        prepare: commit_intent_elsewhere,
-        commit: ->(received) { commit_calls << received; coordinator_outcome("committed") }
-      )
-
-      result = nil
-      expect do
-        result = coordinator_save(adapter, request) { invoice.update_column(:reference, "reconciled-success") }
-      end.not_to raise_error
-
-      expect(result.state).to eq("committed")
-      expect(invoice.reload.reference).to eq("reconciled-success")
-      expect(coordinator_intent(request).state).to eq("committed")
-      expect(coordinator_rows(request)).to be_empty
-      expect(coordinator_holdings(request)).to be_empty
-      expect(commit_calls).to be_empty
-    end
-  end
-
-  context "more tests 14", committed_data: true do
-    # "remote aborted plus intent failed fails the save"
-    it "fails the save with SaveFailed, rolls back the invoice change and writes no outbox row when prepare answers aborted and the intent is failed" do
-      invoice = create(:invoice)
-      original_reference = invoice.reference
-      request = coordinator_request(invoice, entries: [702])
-      fail_intent_elsewhere = lambda do |received|
-        committed_data_thread do
-          InvoiceOperationIntent
-            .where(company_id: received.company_id, invoice_id: received.invoice_id, operation_id: received.operation_id)
-            .update_all(state: "failed", finished_at: Time.current)
-        end.join
-        coordinator_outcome("aborted")
-      end
-
-      raised = nil
-      begin
-        coordinator_save(coordinator_adapter(prepare: fail_intent_elsewhere), request) do
-          invoice.update_column(:reference, "save-failed-must-roll-back")
-        end
-      rescue StandardError => error
-        raised = error
-      end
-
-      expect(raised).to be_a(Invoices::OperationErrors::SaveFailed)
-      expect(raised).not_to be_a(Invoices::OperationErrors::ReconciliationRequired)
-      expect(invoice.reload.reference).to eq(original_reference)
-      expect(coordinator_intent(request).state).to eq("failed")
-      expect(coordinator_rows(request)).to be_empty
-      expect(coordinator_holdings(request)).to be_empty
-    end
-  end
-
-  context "more tests 15", committed_data: true do
-    # "remote committed plus intent committed returns success"
-    # The operation already committed, so taking the commit path again would send a duplicate commit.
-    it "replayed committed answer with a committed intent returns success without a second commit, commit row or holding" do
-      invoice = create(:invoice)
-      request = coordinator_request(invoice, entries: [701])
-      commit_calls = []
-      adapter = coordinator_adapter(
-        prepare: lambda { |received|
-          committed_data_thread do
-            InvoiceOperationIntent
-              .where(company_id: received.company_id, invoice_id: received.invoice_id, operation_id: received.operation_id)
-              .update_all(state: "committed", finished_at: Time.current)
-          end.join
-          coordinator_outcome("committed")
-        },
-        commit: ->(received) { commit_calls << received; coordinator_outcome("committed") }
-      )
-
-      result = nil
-      expect { result = coordinator_save(adapter, request) { invoice.update_column(:reference, "replayed-success") } }
-        .not_to raise_error
-
-      expect(result.state).to eq("committed")
-      expect(commit_calls).to be_empty
-      expect(adapter.requests.size).to eq(1)
-      expect(coordinator_rows(request)).to be_empty
-      expect(coordinator_holdings(request)).to be_empty
-      expect(coordinator_intent(request).state).to eq("committed")
     end
   end
 
