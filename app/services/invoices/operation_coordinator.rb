@@ -11,24 +11,37 @@ module Invoices
   # 3. On `prepared`, in the invoice transaction: move the intent to
   #    `committed` only while it is still pending, write the commit outbox row
   #    and the holding. All three commit or roll back with the invoice change.
-  # 4. On every other answer, raise, so the invoice transaction rolls back;
-  #    once it has, mark the intent `failed` (same guard) and write the abort
-  #    outbox row in one new transaction.
+  # 4. On a terminal answer (`committed` or `aborted`), read the intent and
+  #    decide by the save_reconciliation table: a committed intent with a
+  #    committed answer returns the existing success and writes nothing; every
+  #    other pair raises.
+  # 5. On every raise, the invoice transaction rolls back; once it has, mark
+  #    the intent `failed` (same guard) and write the abort outbox row in one
+  #    new transaction.
   #
   # After the invoice transaction ends, the settlement row is delivered once
   # inline; a failed delivery is left for the invoice_operations worker. A
   # `refused` answer is also recorded for the prepare_refusal alert once the
   # outermost transaction ends, whether it committed or rolled back.
   class OperationCoordinator
-    # What each prepare answer leads to. Only `prepared` settles the save;
-    # every other answer raises its error through the invoice transaction. A
-    # terminal answer never re-runs the change.
+    # What each prepare answer leads to. Only `prepared` settles the save; a
+    # terminal answer is reconciled against the intent and never re-runs the
+    # change; every other answer raises its error through the invoice
+    # transaction.
     PREPARE_ROUTES = {
       "prepared" => :settle,
       "refused" => OperationErrors::Refused,
       "retryable" => OperationErrors::PrepareRetryable,
-      "committed" => OperationErrors::ReconciliationRequired,
-      "aborted" => OperationErrors::ReconciliationRequired
+      "committed" => :reconcile,
+      "aborted" => :reconcile
+    }.freeze
+
+    # What each save_reconciliation outcome leads to. The pair-to-outcome
+    # table itself lives only in contracts/timekeeping/reservations.yml.
+    RECONCILED_ROUTES = {
+      "existing_success" => :existing_success,
+      "save_failed" => OperationErrors::SaveFailed,
+      "reconciliation_error" => OperationErrors::ReconciliationRequired
     }.freeze
 
     def initialize(reservations:)
@@ -36,7 +49,8 @@ module Invoices
     end
 
     # Must run inside the caller's open invoice transaction. Returns the
-    # prepared outcome; raises on every other answer.
+    # prepared outcome, or the terminal `committed` outcome when the intent is
+    # committed too; raises on every other answer.
     def call(request, holding:)
       connection = ApplicationRecord.connection
       raise OperationErrors::NoTransaction unless connection.transaction_open?
@@ -49,7 +63,7 @@ module Invoices
 
       outcome = reservations.prepare(request)
       settlement[:refusal] = outcome if outcome.state == "refused"
-      raise_unless_prepared!(outcome)
+      return outcome if raise_unless_prepared!(request, outcome) == :existing_success
 
       settlement[:commit_item_id] = settle(request, holding)
       outcome
@@ -86,13 +100,26 @@ module Invoices
         end
       end
 
+      # Returns :settle or :existing_success; raises on every other answer.
       # A retryable answer that names its reason, such as
       # "unresolved_operation", raises with that reason as the message.
-      def raise_unless_prepared!(outcome)
+      def raise_unless_prepared!(request, outcome)
         route = PREPARE_ROUTES.fetch(outcome.state)
+        route = reconciled_route(request, outcome) if route == :reconcile
         raise route.new(outcome) if route == OperationErrors::Refused
         raise route.new(outcome.reason) if route == OperationErrors::PrepareRetryable && outcome.reason
-        raise route unless route == :settle
+        raise route unless route in :settle | :existing_success
+
+        route
+      end
+
+      # Reads the intent after prepare has answered, because recovery can
+      # fail a pending intent while the request is in flight. A missing row
+      # reads as nil and takes the table's fallback.
+      def reconciled_route(request, outcome)
+        intent_state = intent_scope(request).pick(:state)
+        reconciled = SaveReconciliation.call(remote_state: outcome.state, intent_state:)
+        RECONCILED_ROUTES.fetch(reconciled.fetch("outcome"))
       end
 
       # Rails runs after_rollback callbacks when a savepoint rolls back, while
@@ -167,9 +194,12 @@ module Invoices
       end
 
       def pending_intent(request)
+        intent_scope(request).where(state: "pending")
+      end
+
+      def intent_scope(request)
         InvoiceOperationIntent.where(
-          company_id: request.company_id, invoice_id: request.invoice_id,
-          operation_id: request.operation_id, state: "pending"
+          company_id: request.company_id, invoice_id: request.invoice_id, operation_id: request.operation_id
         )
       end
 

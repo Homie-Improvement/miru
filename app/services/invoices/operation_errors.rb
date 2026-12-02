@@ -33,10 +33,12 @@ module Invoices
     end
 
     # The adapter answered prepare with a terminal state (`committed` or
-    # `aborted`); the save never re-runs the change on such an answer. It is
-    # not Retryable: every save sends a new operation id, so repeating the
-    # same save does not clear the mismatch. The caller is told to reload the
-    # invoice and check it instead.
+    # `aborted`) that does not match the save's intent, for example an intent
+    # still `pending`; the save never re-runs the change on such an answer.
+    # It is not Retryable, although the reconciliation table marks this
+    # fallback retryable: every save sends a new operation id, so repeating
+    # the same save does not clear the mismatch. The caller is told to reload
+    # the invoice and check it instead.
     class ReconciliationRequired < StandardError
       def initialize(message = "reconciliation_required")
         super
