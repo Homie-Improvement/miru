@@ -543,6 +543,12 @@ RSpec.describe Timekeeping::ReservationClient do
       expect(outcome.conflicts).to eq([])
     end
 
+    it "names a busy claim lock with a reason the contract does not define as one of its errors" do
+      contract_reasons = described_class::ERRORS.values.map { |error| error["reason"] || error.dig("body", "reason") }
+
+      expect(contract_reasons).not_to include(described_class::CLAIM_LOCK_BUSY_REASON)
+    end
+
     it "a conflict refusal from the service passes through with its own conflicts" do
       request = tk_claim_answer_request
       body = { "reason" => described_class::CONFLICT_REASON,
@@ -593,6 +599,309 @@ RSpec.describe Timekeeping::ReservationClient do
         expect(outcome.state).to eq("refused")
         expect(outcome.conflicts).to eq([{ entry_id: entry.id, reason: "on_another_invoice" }])
       end
+    end
+  end
+
+  context "more tests 20" do
+    it "a prepared answer over an entry another kept invoice claims is never accepted unchecked while another transaction holds its claim lock, and answers retryable claim_lock_busy without waiting" do
+      company = create(:company)
+      client_row = create(:client, company:)
+      project = create(:project, client: client_row, billable: true)
+      user = create(:user, current_workspace_id: company.id)
+      entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+      sent = create(:invoice, company:, client: client_row, status: :sent)
+      create(:invoice_line_item, invoice: sent, timesheet_entry_id: entry.id, rate: 100, quantity: 60)
+      InvoiceEntryHolding.where(company_id: company.id, invoice_id: sent.id).delete_all
+      draft = create(:invoice, company:, client: client_row)
+      request = Invoices::ReservationRequest.new(
+        company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+        generation: 2, disposition: "active", entries: [entry.id]
+      )
+      answer = Struct.new(:status, :body)
+      http = lambda do |_method, _path, headers:, body:|
+        answer.new(200, { "state" => "prepared",
+                          "entries" => [{ described_class::ENTRY_ID_FIELD => entry.id,
+                                          described_class::ENTRY_COMPANY_FIELD => company.id }] })
+      end
+      key = Invoices::OtherInvoiceClaimCheck.lock_key(company.id, entry.id)
+      lock_sql = ->(function) { ApplicationRecord.sanitize_sql_array(["SELECT #{function}(hashtextextended(?, 0))", key]) }
+
+      # "If confirmed, handle unavailable locks without accepting an unchecked prepare, and retain abort cleanup for provisional reservations."
+      # The entry is already claimed by a kept sent invoice, so an accepted
+      # prepare that skipped the claim check would let the entry be billed twice.
+      outcome = InvoiceOperationsRecord.with_connection do |other_connection|
+        other_connection.select_value(lock_sql.call("pg_advisory_lock"))
+        ApplicationRecord.transaction do
+          ApplicationRecord.connection.execute("SET LOCAL lock_timeout = '2s'")
+          described_class.new(http:, credential: ->(**) { "token" }).prepare(request)
+        end
+      ensure
+        other_connection.select_value(lock_sql.call("pg_advisory_unlock"))
+      end
+
+      expect(outcome.state).not_to eq("prepared")
+      expect(outcome.state).to eq("retryable")
+      expect(outcome.reason).to eq("claim_lock_busy")
+      expect(described_class::CLAIM_LOCK_BUSY_REASON).to eq("claim_lock_busy")
+      expect(outcome.conflicts).to eq([])
+    end
+  end
+
+  context "more tests 21" do
+    it "a prepared answer that lists the entry under another company is still refused not_found, not made retryable, while another transaction holds its claim lock" do
+      company = create(:company)
+      other_company = create(:company)
+      client_row = create(:client, company:)
+      project = create(:project, client: client_row, billable: true)
+      user = create(:user, current_workspace_id: company.id)
+      entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+      draft = create(:invoice, company:, client: client_row)
+      request = Invoices::ReservationRequest.new(
+        company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+        generation: 2, disposition: "active", entries: [entry.id]
+      )
+      answer = Struct.new(:status, :body)
+      # The service claims to hold the entry under a different company; the
+      # company check must refuse it whatever the claim lock's state, so a busy
+      # lock never turns a cross-company answer into something a retry accepts.
+      http = lambda do |_method, _path, headers:, body:|
+        answer.new(200, { "state" => "prepared",
+                          "entries" => [{ described_class::ENTRY_ID_FIELD => entry.id,
+                                          described_class::ENTRY_COMPANY_FIELD => other_company.id }] })
+      end
+      key = Invoices::OtherInvoiceClaimCheck.lock_key(company.id, entry.id)
+      lock_sql = ->(function) { ApplicationRecord.sanitize_sql_array(["SELECT #{function}(hashtextextended(?, 0))", key]) }
+
+      outcome = InvoiceOperationsRecord.with_connection do |other_connection|
+        other_connection.select_value(lock_sql.call("pg_advisory_lock"))
+        ApplicationRecord.transaction do
+          ApplicationRecord.connection.execute("SET LOCAL lock_timeout = '2s'")
+          described_class.new(http:, credential: ->(**) { "token" }).prepare(request)
+        end
+      ensure
+        other_connection.select_value(lock_sql.call("pg_advisory_unlock"))
+      end
+
+      expect(outcome.state).to eq("refused")
+      expect(outcome.conflicts).to eq([{ entry_id: entry.id, reason: "not_found" }])
+    end
+  end
+
+  context "more tests 22" do
+    it "crossing sent-invoice admissions and accepted draft prepares end without a deadlock, persist no draft holding, and deliver each draft's abort exactly once", committed_data: true do
+      company = create(:company)
+      invoice_client = create(:client, company:)
+      user = create(:user, current_workspace_id: company.id)
+      project = create(:project, client: invoice_client, billable: true)
+      entries = Array.new(2) { create(:timesheet_entry, user:, project:, bill_status: "unbilled") }
+      drafts = Array.new(2) { create(:invoice, company:, client: invoice_client) }
+      sents = Array.new(2) { create(:invoice, company:, client: invoice_client, status: :sent) }
+      InvoiceEntryHolding.where(company_id: company.id, invoice_id: (drafts + sents).map(&:id)).delete_all
+      request_for = lambda do |invoice, entry|
+        Invoices::ReservationRequest.new(
+          company_id: company.id, invoice_id: invoice.id, operation_id: SecureRandom.uuid,
+          generation: TimekeepingOwnership.current.generation, disposition: "active", entries: [entry.id]
+        )
+      end
+
+      # A service that holds a provisional reservation after prepare and reports
+      # it aborted once the abort for that operation has arrived.
+      aborted = Set.new
+      abort_calls = []
+      mutex = Mutex.new
+      answer = Struct.new(:status, :body)
+      http = lambda do |_method, path, body:, **|
+        if path.end_with?("/reservations/abort")
+          mutex.synchronize do
+            aborted << body["operation_id"]
+            abort_calls << body["operation_id"]
+          end
+          answer.new(200, { "dropped" => 1 })
+        else
+          state = mutex.synchronize { aborted.include?(body["operation_id"]) } ? "aborted" : "prepared"
+          listed = body["entries"].map do |id|
+            { described_class::ENTRY_ID_FIELD => id, described_class::ENTRY_COMPANY_FIELD => company.id }
+          end
+          answer.new(200, { "operation_id" => body["operation_id"], "state" => state, "entries" => listed })
+        end
+      end
+      client = described_class.new(http:, credential: ->(**) { "token" })
+
+      # Each save admits its own sent invoice's entry, then prepares a draft over
+      # the entry the other save admitted.
+      draft_requests = [request_for.call(drafts[0], entries[1]), request_for.call(drafts[1], entries[0])]
+      admitted = Queue.new
+      prepared = Queue.new
+      go = [Queue.new, Queue.new]
+      finish = [Queue.new, Queue.new]
+      save = lambda do |index|
+        ApplicationRecord.transaction do
+          client.admit(request_for.call(sents[index], entries[index]))
+          admitted << index
+          raise "the save was never released" if go[index].pop(timeout: 10).nil?
+
+          error = nil
+          begin
+            Invoices::OperationCoordinator.new(reservations: client)
+              .call(draft_requests[index], holding: { entry_ids: draft_requests[index].entries, disposition: "active" })
+          rescue Invoices::OperationErrors::Retryable, Invoices::OperationErrors::Refused => caught
+            error = caught
+          end
+          # Neither save rolls back until both have prepared, so neither can free
+          # a lock before the other one tries it.
+          prepared << index
+          finish[index].pop(timeout: 10)
+          raise error if error
+        end
+        :saved
+      end
+      threads = [0, 1].map do |index|
+        committed_data_thread do
+          save.call(index)
+        rescue StandardError => error
+          error
+        end
+      end
+
+      begin
+        2.times { admitted.pop(timeout: 10) }
+        go.each { |queue| queue << true }
+        2.times { prepared.pop(timeout: 15) }
+        finish.each { |queue| queue << true }
+        results = threads.map { |thread| thread.join(30) && thread.value }
+      ensure
+        stop_committed_data_threads(*threads)
+      end
+
+      # "A two-connection test, where each transaction admits a sent invoice over one entry and then prepares a draft with an accepted answer over the entry the other one admitted, ends in a controlled refusal or retryable result instead of ActiveRecord::Deadlocked, and abort cleanup for the provisional reservation still runs."
+      expect(results.grep(ActiveRecord::Deadlocked)).to eq([])
+      expect(results.map(&:class)).to eq([Invoices::OperationErrors::PrepareRetryable] * 2)
+      expect(results.map(&:message)).to eq(%w[claim_lock_busy claim_lock_busy])
+
+      # Neither rolled-back save leaves a draft holding behind.
+      expect(InvoiceEntryHolding.where(company_id: company.id, invoice_id: drafts.map(&:id))).not_to exist
+
+      draft_requests.each do |request|
+        intent_state = InvoiceOperationIntent.where(company_id: company.id, operation_id: request.operation_id).pick(:state)
+        expect(intent_state).to eq("failed")
+        expect(InvoiceOperationOutboxItem.where(company_id: company.id, operation_id: request.operation_id, kind: "commit"))
+          .not_to exist
+        abort_items = InvoiceOperationOutboxItem.where(company_id: company.id, operation_id: request.operation_id, kind: "abort")
+        expect(abort_items.count).to eq(1)
+        expect(abort_items.first.delivered_at).to be_present
+      end
+      expect(abort_calls.sort).to eq(draft_requests.map(&:operation_id).sort)
+
+      # Delivering a delivered abort row again sends no second abort.
+      draft_requests.each do |request|
+        item_id = InvoiceOperationOutboxItem.where(company_id: company.id, operation_id: request.operation_id, kind: "abort").pick(:id)
+        DeliverInvoiceOperationJob.perform_now(item_id, reservations: client)
+      end
+      expect(abort_calls.sort).to eq(draft_requests.map(&:operation_id).sort)
+    end
+  end
+
+  context "more tests 23" do
+    it "an accepted draft prepare whose claim lock another connection holds is never settled, fails its intent, and delivers one abort", committed_data: true do
+      company = create(:company)
+      invoice_client = create(:client, company:)
+      user = create(:user, current_workspace_id: company.id)
+      project = create(:project, client: invoice_client, billable: true)
+      entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+      draft = create(:invoice, company:, client: invoice_client)
+      InvoiceEntryHolding.where(company_id: company.id, invoice_id: draft.id).delete_all
+      request = Invoices::ReservationRequest.new(
+        company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+        generation: TimekeepingOwnership.current.generation, disposition: "active", entries: [entry.id]
+      )
+
+      aborted = Set.new
+      abort_calls = []
+      answer = Struct.new(:status, :body)
+      http = lambda do |_method, path, body:, **|
+        if path.end_with?("/reservations/abort")
+          aborted << body["operation_id"]
+          abort_calls << body["operation_id"]
+          answer.new(200, { "dropped" => 1 })
+        else
+          state = aborted.include?(body["operation_id"]) ? "aborted" : "prepared"
+          listed = body["entries"].map do |id|
+            { described_class::ENTRY_ID_FIELD => id, described_class::ENTRY_COMPANY_FIELD => company.id }
+          end
+          answer.new(200, { "operation_id" => body["operation_id"], "state" => state, "entries" => listed })
+        end
+      end
+      client = described_class.new(http:, credential: ->(**) { "token" })
+      key = Invoices::OtherInvoiceClaimCheck.lock_key(company.id, entry.id)
+      lock_sql = ->(function) { ApplicationRecord.sanitize_sql_array(["SELECT #{function}(hashtextextended(?, 0))", key]) }
+
+      error = nil
+      InvoiceOperationsRecord.with_connection do |other_connection|
+        other_connection.select_value(lock_sql.call("pg_advisory_lock"))
+        begin
+          ApplicationRecord.transaction do
+            # A wait on the held lock fails fast instead of hanging the example.
+            ApplicationRecord.connection.execute("SET LOCAL lock_timeout = '2s'")
+            Invoices::OperationCoordinator.new(reservations: client)
+              .call(request, holding: { entry_ids: [entry.id], disposition: "active" })
+          end
+        rescue StandardError => caught
+          error = caught
+        ensure
+          other_connection.select_value(lock_sql.call("pg_advisory_unlock"))
+        end
+      end
+
+      # "If confirmed, handle unavailable locks without accepting an unchecked prepare, and retain abort cleanup for provisional reservations."
+      expect(error).to be_a(Invoices::OperationErrors::PrepareRetryable)
+      expect(error.message).to eq(described_class::CLAIM_LOCK_BUSY_REASON)
+      expect(InvoiceEntryHolding.where(company_id: company.id, invoice_id: draft.id)).not_to exist
+      expect(InvoiceOperationOutboxItem.where(company_id: company.id, operation_id: request.operation_id, kind: "commit"))
+        .not_to exist
+      expect(InvoiceOperationIntent.where(company_id: company.id, operation_id: request.operation_id).pick(:state))
+        .to eq("failed")
+      abort_items = InvoiceOperationOutboxItem.where(company_id: company.id, operation_id: request.operation_id, kind: "abort")
+      expect(abort_items.count).to eq(1)
+      expect(abort_items.first.delivered_at).to be_present
+      expect(abort_calls).to eq([request.operation_id])
+    end
+  end
+
+  context "more tests 31", "a committed answer beside a busy claim lock" do
+    # No answer waits for a claim lock. The coordinator never settles a committed answer, so it keeps its state for
+    # reconciliation; what must change is that it no longer waits on the lock.
+    it "a committed answer whose claim lock another transaction holds comes back committed without waiting on the lock" do
+      company = create(:company)
+      client_row = create(:client, company:)
+      project = create(:project, client: client_row, billable: true)
+      user = create(:user, current_workspace_id: company.id)
+      entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+      draft = create(:invoice, company:, client: client_row)
+      request = Invoices::ReservationRequest.new(
+        company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
+        generation: 2, disposition: "active", entries: [entry.id]
+      )
+      answer = Struct.new(:status, :body)
+      http = lambda do |_method, _path, headers:, body:|
+        answer.new(200, { "state" => "committed",
+                          "entries" => [{ described_class::ENTRY_ID_FIELD => entry.id,
+                                          described_class::ENTRY_COMPANY_FIELD => company.id }] })
+      end
+      key = Invoices::OtherInvoiceClaimCheck.lock_key(company.id, entry.id)
+      lock_sql = ->(function) { ApplicationRecord.sanitize_sql_array(["SELECT #{function}(hashtextextended(?, 0))", key]) }
+
+      outcome = InvoiceOperationsRecord.with_connection do |other_connection|
+        other_connection.select_value(lock_sql.call("pg_advisory_lock"))
+        ApplicationRecord.transaction do
+          ApplicationRecord.connection.execute("SET LOCAL lock_timeout = '2s'")
+          described_class.new(http:, credential: ->(**) { "token" }).prepare(request)
+        end
+      ensure
+        other_connection.select_value(lock_sql.call("pg_advisory_unlock"))
+      end
+
+      expect(outcome.state).to eq("committed")
+      expect(outcome.state).not_to eq("prepared")
     end
   end
 end
