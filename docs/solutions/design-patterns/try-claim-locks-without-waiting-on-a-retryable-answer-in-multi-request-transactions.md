@@ -15,34 +15,47 @@ tags:
   - retryable
   - multi-invoice-save
 applies_when:
-  - One transaction runs several reservation prepares, one per invoice, and each takes per-entry locks held until commit
-  - A prepare answer is retryable, so the save can give up now and try again later
+  - One transaction runs several reservation steps, one per invoice, and each takes per-entry locks held until commit
+  - A step can answer "try again" instead of waiting, so the save can give up now and retry later
 ---
 
-# Try claim locks without waiting on a retryable answer in multi-request transactions
+# Try claim locks without waiting in multi-request transactions
 
 ## Context
 
-`Invoices::OtherInvoiceClaimCheck.lock_entries` sorts entry ids before locking, so one call never deadlocks with another single call. That guarantee does not cover a transaction that saves several invoices. The flush prepares invoices one after another, and each check's transaction-scoped locks stay held until the whole save commits.
+`Invoices::OtherInvoiceClaimCheck.lock_entries` sorts entry ids before locking, so one call never deadlocks with another single call. That guarantee does not cover a transaction that saves several invoices. The flush runs invoices one after another, and every claim lock taken along the way stays held until the whole save commits: the locks a sent invoice's `admit` takes, and the locks each draft's claim check takes.
 
 So save A can lock entry 1 for its first invoice while save B locks entry 2. If A's next invoice needs entry 2 and B's next needs entry 1, each waits on the other. Sorting inside each request does not order locks across requests.
 
+This happens whatever the service answered. Two saves can each admit a sent invoice (which sends no reservation to the service) and then prepare a draft over the entry the other one admitted. Both prepares are accepted, so a rule that waits on accepted answers still deadlocks.
+
 ## Solution
 
-Wait for the locks only when you must. In `Timekeeping::ReservationClient#local_conflicts`:
+Never wait for a claim lock after the service answers. In `Timekeeping::ReservationClient#local_conflicts`, every answer calls `@claim_check.conflicts(request, wait: false)`, which uses `pg_try_advisory_xact_lock` and returns `nil` when another transaction holds any of the locks. `ReservationClient#prepare` then decides:
 
-- An accepted answer calls `@claim_check.conflicts(request, wait: true)`. The service now holds a provisional reservation that only this check can refuse, so it must get an answer.
-- A retryable answer calls `conflicts(request, wait: false)`, which uses `pg_try_advisory_xact_lock`. If another transaction holds any of the locks, the check returns `nil` and the answer stays retryable, as it was before the check existed.
+- A company mismatch in an accepted answer (rule L8) is still refused with its `not_found` conflicts. That check needs no lock, so a busy lock does not turn it into a retry.
+- A `prepared` answer whose claims could not be read becomes `retryable` with reason `ReservationClient::CLAIM_LOCK_BUSY_REASON` (`"claim_lock_busy"`). It must not be returned as `prepared`: that would settle a reservation nobody checked against other invoices' claims. The reason is the client's own, not one of the contract's error reasons.
+- Any other answer (`retryable`, `committed`, `aborted`) is returned unchanged, because the coordinator never settles it.
 
-When the locks are free, the retryable answer still becomes an `on_another_invoice` refusal, because no retry can clear another invoice's claim.
+When the locks are free, the check runs in full: a claimed entry gets an `on_another_invoice` refusal, also for a retryable answer, because no retry can clear another invoice's claim.
+
+A `claim_lock_busy` outcome reaches `Invoices::OperationCoordinator` as `OperationErrors::PrepareRetryable`. The raise rolls back the save, which releases every claim lock it took, including any `try_lock_entries` took before it failed. The coordinator's after-rollback step then marks the intent `failed` and delivers the abort, so the service drops the provisional reservation.
+
+The cost: a `prepared` answer that meets a lock held only briefly by an unrelated save now asks the caller to retry instead of waiting.
+
+## Still open
+
+`ReservationClient#admit` still waits for its claim locks (`lock_entries`). Two saves that each prepare a draft first and then admit a sent invoice over the entry the other prepared can still deadlock inside `admit`. A crossing where at least one save admits before it prepares is closed, because that save's prepare no longer waits.
 
 ## Why it matters
 
-A deadlock here surfaces as `ActiveRecord::Deadlocked` and a 500, not the 422 the user should see. A spec with one prepare per transaction cannot show it. When you add locks to any path that runs once per invoice in a shared transaction, ask whether that path may simply return "try again". If it may, try the lock and back off instead of waiting.
+A deadlock here surfaces as `ActiveRecord::Deadlocked` and a 500, not a controlled result. A spec with one locking step per transaction cannot show it; it needs two transactions that each hold a lock the other then asks for. When you add locks to any path that runs once per invoice in a shared transaction, ask whether that path may return "try again". If it may, try the lock and back off instead of waiting. An answer that would otherwise be accepted unchecked must become that "try again", never a success.
 
 ## Evidence
 
-- PR #633 adds `try_lock_entries` and the `wait:` keyword to `app/services/invoices/other_invoice_claim_check.rb`.
-- PR #633 adds `local_conflicts` to `app/services/timekeeping/reservation_client.rb`; its comment explains that two multi-invoice saves over the same entries in opposite order would each wait for the other's lock.
-- `spec/services/timekeeping/reservation_client_spec.rb` example "a retryable answer stays retryable without waiting when another transaction holds the entry's claim lock" holds the lock on a second connection with `lock_timeout = '2s'` and expects `retryable` with no conflicts. Per the review answer, the same example failed with `PG::LockNotAvailable` when the code was forced to wait.
+- `app/services/invoices/other_invoice_claim_check.rb` holds `try_lock_entries` and the `wait:` keyword of `conflicts`.
+- `app/services/timekeeping/reservation_client.rb` holds `local_conflicts`, `prepare` and `CLAIM_LOCK_BUSY_REASON`.
+- `spec/services/timekeeping/reservation_client_spec.rb` example "two saves that each admit a sent invoice and then prepare an accepted draft over the entry the other admitted both end retryable claim_lock_busy, never deadlocked, and each draft's abort reaches the service" runs the crossing on two connections. Both saves raise `PrepareRetryable` with `claim_lock_busy`, and each draft's abort is delivered. With accepted answers forced to wait again, it failed with `ActiveRecord::Deadlocked`.
+- The same file's example "an accepted prepared answer whose entry's claim lock another transaction holds comes back retryable claim_lock_busy without waiting, never as an unchecked prepare" holds the lock on a second connection with `lock_timeout = '2s'`.
+- The same file's example "a retryable answer stays retryable without waiting when another transaction holds the entry's claim lock" covers a retryable answer.
 - `spec/services/invoices/other_invoice_claim_check_spec.rb` example "without waiting, returns nil while another transaction holds a claim lock and the conflicts once it is free".
