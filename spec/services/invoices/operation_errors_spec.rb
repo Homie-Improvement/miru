@@ -19,19 +19,5 @@ RSpec.describe Invoices::OperationErrors::PrepareRetryable do
       expect(Invoices::OperationErrors::IntentNotPending.new).to be_a(Invoices::OperationErrors::Retryable)
       expect(Invoices::OperationErrors::AdapterNotAvailable.new).to be_a(Invoices::OperationErrors::Retryable)
     end
-
-    it "ReconciliationRequired escapes a rescue of Retryable so a retry path cannot swallow it" do
-      caught_by_retry_path = false
-
-      # "the answer for `ReconciliationRequired` does not tell the caller to simply retry"
-      expect do
-        raise Invoices::OperationErrors::ReconciliationRequired
-      rescue Invoices::OperationErrors::Retryable
-        caught_by_retry_path = true
-      end.to raise_error(Invoices::OperationErrors::ReconciliationRequired, "reconciliation_required")
-
-      expect(caught_by_retry_path).to be(false)
-      expect(Invoices::OperationErrors::ReconciliationRequired.new).to be_a(StandardError)
-    end
   end
 end

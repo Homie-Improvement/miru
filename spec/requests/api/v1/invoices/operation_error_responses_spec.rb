@@ -220,6 +220,9 @@ RSpec.describe "Api::V1::Invoices operation errors on the real save path", type:
     abort_rows = InvoiceOperationOutboxItem.where(company_id: op_real_company.id, kind: "abort").to_a
     expect(abort_rows.size).to eq(1)
 
+    abort_rows.each { |row| DeliverInvoiceOperationJob.perform_now(row.id) }
+    expect(abort_rows.map { |row| row.reload.delivered_at }).to all(be_present)
+
     # Delivering the settled abort again adds no second abort row.
     abort_rows.each { |row| DeliverInvoiceOperationJob.perform_now(row.id) }
     expect(InvoiceOperationOutboxItem.where(company_id: op_real_company.id, kind: "abort").count).to eq(1)
