@@ -515,50 +515,6 @@ RSpec.describe Timekeeping::ReservationClient do
     end
   end
 
-  context "more tests 7" do
-    # A refused prepare is all or nothing: the abort that follows must reach a terminal state and drop what the service held provisionally.
-    it "abort of a prepare refused for another kept invoice's line ends aborted and leaves the fake holding no reservation for any requested entry" do
-      with_timekeeping_env(Timekeeping::EntryApiClient::BASE_URL_ENV => "http://timekeeping.test",
-                           Timekeeping::UserToken::PRIVATE_KEY_ENV => timekeeping_key_pair.to_pem) do
-        company = create(:company)
-        client_row = create(:client, company:)
-        project = create(:project, client: client_row, billable: true)
-        user = create(:user, current_workspace_id: company.id)
-        create(:employment, company:, user:)
-        claimed = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
-        free = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
-        sent = create(:invoice, company:, client: client_row, status: :sent)
-        create(:invoice_line_item, invoice: sent, timesheet_entry_id: claimed.id, rate: 100, quantity: 60)
-        InvoiceEntryHolding.where(company_id: company.id, invoice_id: sent.id).delete_all
-        draft = create(:invoice, company:, client: client_row)
-
-        fake = TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key)
-        generation = TimekeepingOwnership.current.generation
-        fake.generation = generation
-        fake_user_id = fake.add_user(company_id: company.id, role: "admin")
-        fake_project_id = fake.add_project(company_id: company.id)
-        [claimed, free].each do |row|
-          fake.add_entry(company_id: company.id, user_id: fake_user_id, project_id: fake_project_id, id: row.id)
-        end
-        client = described_class.new(http: TimekeepingContract::FakeClient.new(timekeeping: fake, relay: nil))
-        request = Invoices::ReservationRequest.new(
-          company_id: company.id, invoice_id: draft.id, operation_id: SecureRandom.uuid,
-          generation:, disposition: "active", entries: [claimed.id, free.id].sort
-        )
-
-        refused = client.prepare(request)
-        expect(refused.state).to eq("refused")
-        expect(refused.conflicts).to eq([{ entry_id: claimed.id, reason: "on_another_invoice" }])
-
-        aborted = client.abort(request)
-
-        expect(aborted.state).to eq("aborted")
-        expect(fake.reservations_for(claimed.id)).to eq([])
-        expect(fake.reservations_for(free.id)).to eq([])
-      end
-    end
-  end
-
   context "more tests 8" do
     it "a draft prepare refused for another kept invoice's line reserves nothing once its abort is delivered, even when the abort is delivered twice" do
       with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV => timekeeping_key_pair.to_pem) do

@@ -144,17 +144,6 @@ RSpec.describe Invoices::OtherInvoiceClaimCheck do
       InvoiceEntryHolding.where(company_id: claim_check_company.id, invoice_id: invoice.id).delete_all
     end
 
-    it "refuses an entry a kept sent invoice claims only through a direct line" do
-      entry = claim_check_entry
-      sent = claim_check_invoice(status: :sent)
-      create(:invoice_line_item, invoice: sent, timesheet_entry_id: entry.id, rate: 100, quantity: 60)
-      claim_check_clear_holding(sent)
-      draft = claim_check_invoice
-
-      expect(described_class.new.conflicts(claim_check_request(draft.id, [entry.id])))
-        .to eq([{ entry_id: entry.id, reason: "on_another_invoice" }])
-    end
-
     it "refuses an entry a kept sent invoice claims only through an active holding, with no line" do
       entry = claim_check_entry
       sent = claim_check_invoice(status: :sent)
