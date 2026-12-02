@@ -853,7 +853,8 @@ RSpec.describe Timekeeping::ReservationClient do
       end
 
       # "If confirmed, handle unavailable locks without accepting an unchecked prepare, and retain abort cleanup for provisional reservations."
-      expect(error).to be_a(Invoices::OperationErrors::PrepareRetryable).or be_a(Invoices::OperationErrors::Refused)
+      expect(error).to be_a(Invoices::OperationErrors::PrepareRetryable)
+      expect(error.message).to eq(described_class::CLAIM_LOCK_BUSY_REASON)
       expect(InvoiceEntryHolding.where(company_id: company.id, invoice_id: draft.id)).not_to exist
       expect(InvoiceOperationOutboxItem.where(company_id: company.id, operation_id: request.operation_id, kind: "commit"))
         .not_to exist
@@ -867,8 +868,7 @@ RSpec.describe Timekeeping::ReservationClient do
   end
 
   context "more tests 31", "a committed answer beside a busy claim lock" do
-    # "Accepted `prepared`, `committed`, and `aborted` responses still wait."
-    # The coordinator never settles a committed answer, so it keeps its state for
+    # No answer waits for a claim lock. The coordinator never settles a committed answer, so it keeps its state for
     # reconciliation; what must change is that it no longer waits on the lock.
     it "a committed answer whose claim lock another transaction holds comes back committed without waiting on the lock" do
       company = create(:company)
