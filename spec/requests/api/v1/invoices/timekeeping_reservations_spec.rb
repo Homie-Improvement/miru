@@ -79,47 +79,47 @@ RSpec.describe "Api::V1::Invoices::BulkDeletion#create under the timekeeping own
   end
 
   context "more tests 2", type: :request, committed_data: true do
-  # "In the timekeeping owner state, a draft prepare for an entry claimed only by a kept (sent after cutover) invoice's lines or holdings is refused, and the KTD9 example passes in the timekeeping state."
-  it "under the timekeeping owner a draft create over an entry claimed only by a kept sent invoice's direct or grouped line answers 422 entry is on another invoice and creates no invoice" do
-    direct_entry, grouped_entry = Array.new(2) { prepared_spec_projected_entry(bulk_tk_company) }
-    sent = create(:invoice, company: bulk_tk_company, client: bulk_tk_client, status: :sent)
-    create(:invoice_line_item, invoice: sent, timesheet_entry: direct_entry, rate: 100, quantity: 60)
-    aggregate = create(:invoice_line_item, invoice: sent, timesheet_entry: nil, rate: 100, quantity: 60)
-    create(:invoice_line_item_time_entry, invoice_line_item: aggregate, timesheet_entry_id: grouped_entry.id)
-    # The sent invoice claims both entries through its lines alone.
-    InvoiceEntryHolding.where(company_id: bulk_tk_company.id, invoice_id: sent.id).delete_all
+    # "In the timekeeping owner state, a draft prepare for an entry claimed only by a kept (sent after cutover) invoice's lines or holdings is refused, and the KTD9 example passes in the timekeeping state."
+    it "under the timekeeping owner a draft create over an entry claimed only by a kept sent invoice's direct or grouped line answers 422 entry is on another invoice and creates no invoice" do
+      direct_entry, grouped_entry = Array.new(2) { prepared_spec_projected_entry(bulk_tk_company) }
+      sent = create(:invoice, company: bulk_tk_company, client: bulk_tk_client, status: :sent)
+      create(:invoice_line_item, invoice: sent, timesheet_entry: direct_entry, rate: 100, quantity: 60)
+      aggregate = create(:invoice_line_item, invoice: sent, timesheet_entry: nil, rate: 100, quantity: 60)
+      create(:invoice_line_item_time_entry, invoice_line_item: aggregate, timesheet_entry_id: grouped_entry.id)
+      # The sent invoice claims both entries through its lines alone.
+      InvoiceEntryHolding.where(company_id: bulk_tk_company.id, invoice_id: sent.id).delete_all
 
-    TimekeepingOwnership.current.update!(owner: "timekeeping", handoff_step: nil)
-    bulk_tk_fake.generation = TimekeepingOwnership.current.generation
-    allow(Timekeeping::ReservationHttp).to receive(:new)
-      .and_return(TimekeepingContract::FakeClient.new(timekeeping: bulk_tk_fake, relay: nil))
-    [direct_entry, grouped_entry].each do |row|
-      bulk_tk_fake.add_entry(company_id: bulk_tk_company.id, user_id: row.user_id, project_id: row.project_id, id: row.id)
+      TimekeepingOwnership.current.update!(owner: "timekeeping", handoff_step: nil)
+      bulk_tk_fake.generation = TimekeepingOwnership.current.generation
+      allow(Timekeeping::ReservationHttp).to receive(:new)
+        .and_return(TimekeepingContract::FakeClient.new(timekeeping: bulk_tk_fake, relay: nil))
+      [direct_entry, grouped_entry].each do |row|
+        bulk_tk_fake.add_entry(company_id: bulk_tk_company.id, user_id: row.user_id, project_id: row.project_id, id: row.id)
+      end
+
+      [direct_entry, grouped_entry].each_with_index do |entry, index|
+        expect do
+          send_request :post, api_v1_invoices_path, params: {
+            invoice: {
+              client_id: bulk_tk_client.id,
+              invoice_number: "INV-TK-LINE-ONLY-#{index}",
+              issue_date: Date.current.iso8601,
+              due_date: 30.days.from_now.to_date.iso8601,
+              status: "draft",
+              currency: bulk_tk_company.base_currency,
+              invoice_line_items_attributes: [
+                { name: "Dup", description: "dup", date: Date.current.iso8601, rate: 100, quantity: 60,
+                  linked_timesheet_entry_ids: [entry.id] }
+              ]
+            }
+          }, headers: auth_headers(bulk_tk_admin)
+        end.not_to change(Invoice, :count)
+
+        expect(response).to have_http_status(:unprocessable_content)
+        expect(response.body).to include("entry is on another invoice")
+        expect(bulk_tk_fake.reservations_for(entry.id).none? { |row| row["state"] == "committed" }).to be(true)
+      end
     end
-
-    [direct_entry, grouped_entry].each_with_index do |entry, index|
-      expect do
-        send_request :post, api_v1_invoices_path, params: {
-          invoice: {
-            client_id: bulk_tk_client.id,
-            invoice_number: "INV-TK-LINE-ONLY-#{index}",
-            issue_date: Date.current.iso8601,
-            due_date: 30.days.from_now.to_date.iso8601,
-            status: "draft",
-            currency: bulk_tk_company.base_currency,
-            invoice_line_items_attributes: [
-              { name: "Dup", description: "dup", date: Date.current.iso8601, rate: 100, quantity: 60,
-                linked_timesheet_entry_ids: [entry.id] }
-            ]
-          }
-        }, headers: auth_headers(bulk_tk_admin)
-      end.not_to change(Invoice, :count)
-
-      expect(response).to have_http_status(:unprocessable_content)
-      expect(response.body).to include("entry is on another invoice")
-      expect(bulk_tk_fake.reservations_for(entry.id).none? { |row| row["state"] == "committed" }).to be(true)
-    end
-  end
   end
 
   # A sent invoice can claim an entry through its active holding alone, with no line naming it.
