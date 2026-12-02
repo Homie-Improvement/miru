@@ -143,8 +143,8 @@ module Timekeeping
     # has status and a string-keyed parsed body (Timekeeping::ReservationHttp
     # in production). credential: answers call(company_id:, operation:) with
     # the bearer token for one request. claim_check: answers
-    # conflicts(request, wait:) with the entries another kept invoice claims,
-    # or nil when wait: false meets a lock another transaction holds
+    # conflicts(request) with the entries another kept invoice claims, or nil
+    # when another transaction holds one of the entries' claim locks
     # (Invoices::OtherInvoiceClaimCheck in production).
     def initialize(http:, credential: SERVICE_CREDENTIAL, claim_check: Invoices::OtherInvoiceClaimCheck.new)
       @http = http
@@ -240,7 +240,7 @@ module Timekeeping
       def local_conflicts(request, outcome)
         accepted = OPERATION_STATES.include?(outcome.state)
         mismatches = accepted ? self.class.company_mismatches(request, outcome.entries) : []
-        claims = @claim_check.conflicts(request, wait: false)
+        claims = @claim_check.conflicts(request)
         return mismatches.presence if claims.nil?
 
         mismatched_ids = mismatches.pluck(:entry_id)
