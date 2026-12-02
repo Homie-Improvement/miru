@@ -549,7 +549,7 @@ RSpec.describe Imports::HarvestTimeEntriesImporter, committed_data: true, forwar
   let(:fwd_paul) { create(:user, first_name: "Paul", last_name: "Connors", email: "paul.fwd@example.com", current_workspace_id: fwd_company.id) }
   let(:fwd_project) { create(:project, name: "Website", billable: true, client: create(:client, company: fwd_company, name: "Acme LLC")) }
   let(:fwd_import) { create(:data_import, company: fwd_company, user: fwd_actor, options: {}) }
-  let(:fwd_fake) { TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key) }
+  let(:fwd_fake) { forwarded_timekeeping_fake }
 
   around do |example|
     with_forwarded_timekeeping_env { example.run }
@@ -757,7 +757,7 @@ RSpec.describe Imports::HarvestTimeEntriesImporter, committed_data: true, forwar
   let(:billed_fwd_project) do
     create(:project, name: "Website", billable: true, client: create(:client, company: billed_fwd_company, name: "Acme LLC"))
   end
-  let(:billed_fwd_fake) { TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key) }
+  let(:billed_fwd_fake) { forwarded_timekeeping_fake }
   let(:billed_fwd_import) { create(:data_import, company: billed_fwd_company, user: billed_fwd_actor) }
 
   before do
@@ -963,7 +963,7 @@ RSpec.describe Imports::HarvestTimeEntriesImporter, committed_data: true, forwar
     create(:project, name: "Website", billable: true, client: create(:client, company: rerun_company, name: "Acme LLC"))
   end
   let(:rerun_import) { create(:data_import, company: rerun_company, user: rerun_actor, options: {}) }
-  let(:rerun_fake) { TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key) }
+  let(:rerun_fake) { forwarded_timekeeping_fake }
 
   before do
     create(:employment, company: rerun_company, user: rerun_actor)
@@ -1100,7 +1100,7 @@ RSpec.describe Imports::HarvestTimeEntriesImporter, committed_data: true, forwar
   let(:drift_project) do
     create(:project, name: "Website", billable: true, client: create(:client, company: drift_company, name: "Acme LLC"))
   end
-  let(:drift_fake) { TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key) }
+  let(:drift_fake) { forwarded_timekeeping_fake }
   let(:drift_import) { create(:data_import, company: drift_company, user: drift_actor) }
 
   before do

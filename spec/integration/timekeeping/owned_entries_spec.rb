@@ -1348,3 +1348,21 @@ RSpec.describe "arrange_owned_entries with proof metadata against the live Timek
     expect(TimesheetEntry.unscoped.find(entry_id).proof_metadata).to eq(proof_metadata)
   end
 end
+
+RSpec.describe "owned_entry ignores a projection-only lock in the rollback state", committed_data: true, owner_state: "rollback" do
+  it "owned_entry in the rollback state ignores a lock written straight onto the projection row, so a store-direct save cannot fake a lock" do
+    company = create(:company)
+    user = create(:user, current_workspace_id: company.id)
+    create(:employment, company:, user:)
+    user.add_role(:admin, company)
+    project = create(:project, billable: true, client: create(:client, company:))
+    entry_id = arrange_owned_entries([{ company:, user:, project:, note: "unlocked owner row" }],
+                                     state: "rollback").first
+    # The old specs locked entries with update_columns on timesheet_entries; in rollback that row is only a projection.
+    TimesheetEntry.unscoped.find(entry_id).update_columns(locked: true)
+
+    # "In the rollback state, a locked entry is a reservation row, because `Timekeeping::EntryLookup.local_entry` computes `locked` from the `reservations` table."
+    expect(owned_entry(entry_id, state: "rollback").fetch("locked")).to be(false)
+    expect(owned_entries(company:, state: "rollback").find { |row| row.fetch("id") == entry_id }.fetch("locked")).to be(false)
+  end
+end
