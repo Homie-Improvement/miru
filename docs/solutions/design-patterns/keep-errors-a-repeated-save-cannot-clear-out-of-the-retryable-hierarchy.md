@@ -25,7 +25,7 @@ applies_when:
 
 `Invoices::OperationErrors::Retryable` promises that the same save will work if it is tried again later. Its subclasses `PrepareRetryable`, `IntentNotPending` and `AdapterNotAvailable` keep that promise. A busy claim lock, an intent that recovery already failed, or a missing adapter can each clear on their own.
 
-`ReconciliationRequired` was also a `Retryable`, but it does not keep the promise. The coordinator raises it when the entry store answers prepare with `committed` or `aborted`, which is the state of an earlier save. Every save sends a new operation id, so sending the same save again meets the same mismatch. Any `rescue Retryable` or `rescue_from Retryable` would have told the caller "try again shortly" for an error that a retry never fixes.
+`ReconciliationRequired` was also a `Retryable`, but it does not keep the promise. The coordinator raises it when the entry store answers prepare with `committed` or `aborted`, which is the state of an earlier save, and that answer does not match the save's own intent. Since PR #645, the two matching pairs end differently: `committed` with a committed intent returns success, and `aborted` with a failed intent raises `SaveFailed`, which is also outside `Retryable`. See `reconcile-a-terminal-prepare-answer-through-the-shared-table-and-return-without-settling.md`. Every save sends a new operation id, so sending the same save again meets the same mismatch. Any `rescue Retryable` or `rescue_from Retryable` would have told the caller "try again shortly" for an error that a retry never fixes.
 
 ## Solution
 

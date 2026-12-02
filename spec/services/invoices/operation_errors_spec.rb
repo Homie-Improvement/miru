@@ -20,4 +20,16 @@ RSpec.describe Invoices::OperationErrors::PrepareRetryable do
       expect(Invoices::OperationErrors::AdapterNotAvailable.new).to be_a(Invoices::OperationErrors::Retryable)
     end
   end
+
+  context "more tests 2" do
+    it "SaveFailed is a StandardError outside Retryable whose default message is save_failed" do
+      error = Invoices::OperationErrors::SaveFailed.new
+
+      expect(error).to be_a(StandardError)
+      expect(error).not_to be_a(Invoices::OperationErrors::Retryable)
+      expect(error).not_to be_a(Invoices::OperationErrors::ReconciliationRequired)
+      expect(error).not_to be_a(Invoices::OperationErrors::Refused)
+      expect(error.message).to eq("save_failed")
+    end
+  end
 end
