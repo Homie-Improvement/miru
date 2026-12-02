@@ -56,11 +56,7 @@ module Invoices
     # The check never waits for a lock another transaction holds: it returns
     # nil instead of reading claims. Waiting here deadlocks a save that checks
     # several invoices' entries in one transaction.
-    #
-    # It takes no keywords. A caller that passes one, such as wait:, gets an
-    # error naming that keyword, not a bare argument count.
-    def conflicts(request, **unknown_keywords)
-      raise ArgumentError, "unknown keyword: #{unknown_keywords.keys.map(&:inspect).join(', ')}" if unknown_keywords.any?
+    def conflicts(request)
       return [] if request.entries.empty?
 
       ApplicationRecord.transaction do
