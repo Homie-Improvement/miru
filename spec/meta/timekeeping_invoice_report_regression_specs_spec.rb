@@ -19,7 +19,8 @@ RSpec.describe "Invoice and report section 12.1 regression specs" do
         spec/characterization/invoice_entry_locking_spec.rb
         spec/characterization/entry_lookups_and_pdf_totals_spec.rb
       ]
-      example_start = /^\s*it\s*(\(|["'])/
+      # Named examples (`it "..."`, `it("...")`) and unnamed ones (`it { ... }`, `it do`) alike.
+      example_start = /^\s*it(\s*[("'{]|\s+do\b)/
 
       missing = files.flat_map do |path|
         lines = Rails.root.join(path).read.lines

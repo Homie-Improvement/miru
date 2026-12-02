@@ -52,15 +52,37 @@ RSpec.describe InvoiceLineItem, type: :model, committed_data: true do
 
   describe "Validations" do
     describe "validate presence of" do
-      it { is_expected.to validate_presence_of(:name) }
-      it { is_expected.to validate_presence_of(:date) }
-      it { is_expected.to validate_presence_of(:rate) }
-      it { is_expected.to validate_presence_of(:quantity) }
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:name)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:date)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:rate)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:quantity)
+      end
     end
 
     describe "validate numericality of" do
-      it { is_expected.to validate_numericality_of(:quantity).is_greater_than_or_equal_to(0) }
-      it { is_expected.to validate_numericality_of(:rate).is_greater_than_or_equal_to(0) }
+      it do
+        expect_owner_state!
+        is_expected.to validate_numericality_of(:quantity).is_greater_than_or_equal_to(0)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_numericality_of(:rate).is_greater_than_or_equal_to(0)
+      end
     end
 
     describe "timesheet entry reference" do
@@ -324,18 +346,35 @@ RSpec.describe InvoiceLineItem, type: :model, committed_data: true do
   end
 
   describe "callbacks" do
-    it { is_expected.to callback(:register_reservation_change).before(:destroy) }
+    it do
+      expect_owner_state!
+      is_expected.to callback(:register_reservation_change).before(:destroy)
+    end
   end
 
   describe "Associations" do
     describe "belongs to" do
-      it { is_expected.to belong_to(:invoice) }
-      it { is_expected.to belong_to(:timesheet_entry).optional(true) }
+      it do
+        expect_owner_state!
+        is_expected.to belong_to(:invoice)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to belong_to(:timesheet_entry).optional(true)
+      end
     end
 
     describe "has many" do
-      it { is_expected.to have_many(:invoice_line_item_time_entries).dependent(:destroy) }
-      it { is_expected.to have_many(:linked_timesheet_entries).through(:invoice_line_item_time_entries) }
+      it do
+        expect_owner_state!
+        is_expected.to have_many(:invoice_line_item_time_entries).dependent(:destroy)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to have_many(:linked_timesheet_entries).through(:invoice_line_item_time_entries)
+      end
     end
   end
 

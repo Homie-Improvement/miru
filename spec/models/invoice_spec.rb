@@ -56,13 +56,27 @@ RSpec.describe Invoice, type: :model do
 
   describe "Validations" do
     describe "validate presence of" do
-      it { is_expected.to validate_presence_of(:issue_date) }
-      it { is_expected.to validate_presence_of(:due_date) }
-      it { is_expected.to validate_presence_of(:invoice_number) }
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:issue_date)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:due_date)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:invoice_number)
+      end
     end
 
     describe "validate uniqueness of" do
-      it { is_expected.to validate_uniqueness_of(:invoice_number).scoped_to(:company_id) }
+      it do
+        expect_owner_state!
+        is_expected.to validate_uniqueness_of(:invoice_number).scoped_to(:company_id)
+      end
     end
 
     describe "validate comparisons" do
@@ -73,9 +87,20 @@ RSpec.describe Invoice, type: :model do
     end
 
     describe "validate numericality of" do
-      it { is_expected.to validate_numericality_of(:tax).is_greater_than_or_equal_to(0) }
-      it { is_expected.to validate_numericality_of(:amount_paid).is_greater_than_or_equal_to(0) }
-      it { is_expected.to validate_numericality_of(:discount).is_greater_than_or_equal_to(0) }
+      it do
+        expect_owner_state!
+        is_expected.to validate_numericality_of(:tax).is_greater_than_or_equal_to(0)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_numericality_of(:amount_paid).is_greater_than_or_equal_to(0)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_numericality_of(:discount).is_greater_than_or_equal_to(0)
+      end
 
       %i[amount outstanding_amount amount_due].each do |attribute|
         it "#{attribute} should not be negative" do
@@ -91,6 +116,7 @@ RSpec.describe Invoice, type: :model do
 
     describe "validate enum" do
       it do
+        expect_owner_state!
         expect(subject).to define_enum_for(:status)
           .with_values([:draft, :sent, :viewed, :paid, :declined, :overdue, :sending, :waived])
       end
@@ -99,16 +125,29 @@ RSpec.describe Invoice, type: :model do
 
   describe "Associations" do
     describe "belongs to" do
-      it { is_expected.to belong_to(:company) }
-      it { is_expected.to belong_to(:client) }
+      it do
+        expect_owner_state!
+        is_expected.to belong_to(:company)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to belong_to(:client)
+      end
     end
 
     describe "has many" do
-      it { is_expected.to have_many(:invoice_line_items) }
+      it do
+        expect_owner_state!
+        is_expected.to have_many(:invoice_line_items)
+      end
     end
 
     describe "accepts_nested_attributes_for" do
-      it { is_expected.to accept_nested_attributes_for(:invoice_line_items).allow_destroy(true) }
+      it do
+        expect_owner_state!
+        is_expected.to accept_nested_attributes_for(:invoice_line_items).allow_destroy(true)
+      end
     end
   end
 
@@ -196,18 +235,39 @@ RSpec.describe Invoice, type: :model do
   end
 
   describe "callbacks" do
-    it { is_expected.to callback(:set_external_view_key).before(:validation).on(:create) }
-    it { is_expected.to callback(:register_reservation_change).before(:save) }
-    it { is_expected.to callback(:register_reservation_destruction).before(:destroy) }
-    it { is_expected.to callback(:update_invoice_number).after(:discard) }
+    it do
+      expect_owner_state!
+      is_expected.to callback(:set_external_view_key).before(:validation).on(:create)
+    end
+
+    it do
+      expect_owner_state!
+      is_expected.to callback(:register_reservation_change).before(:save)
+    end
+
+    it do
+      expect_owner_state!
+      is_expected.to callback(:register_reservation_destruction).before(:destroy)
+    end
+
+    it do
+      expect_owner_state!
+      is_expected.to callback(:update_invoice_number).after(:discard)
+    end
   end
 
   describe ".client_name" do
-    it { is_expected.to delegate_method(:name).to(:client).with_prefix(:client) }
+    it do
+      expect_owner_state!
+      is_expected.to delegate_method(:name).to(:client).with_prefix(:client)
+    end
   end
 
   describe ".client_email" do
-    it { is_expected.to delegate_method(:email).to(:client).with_prefix(:client) }
+    it do
+      expect_owner_state!
+      is_expected.to delegate_method(:email).to(:client).with_prefix(:client)
+    end
   end
 
   describe ".send_to_email" do
