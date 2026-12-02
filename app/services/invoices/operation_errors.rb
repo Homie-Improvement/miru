@@ -43,6 +43,17 @@ module Invoices
       end
     end
 
+    # The adapter answered prepare with `aborted` and the save's intent is
+    # `failed`: the operation already ended in failure, so the save fails
+    # without a second change. It is not Retryable, because the
+    # reconciliation table in contracts/timekeeping/reservations.yml marks
+    # this outcome as not retryable.
+    class SaveFailed < StandardError
+      def initialize(message = "save_failed")
+        super
+      end
+    end
+
     # The adapter refused the reservation. Carries the outcome so the caller
     # can read its conflicts.
     class Refused < StandardError

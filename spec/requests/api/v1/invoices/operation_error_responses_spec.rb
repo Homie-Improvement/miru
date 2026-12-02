@@ -164,6 +164,67 @@ RSpec.describe "Api::V1::Invoices operation error responses", type: :request do
       expect(invoice.reload.attributes.except("updated_at")).to eq(original)
     end
   end
+
+  context "more tests 2", type: :request do
+  it "create raising SaveFailed answers the fixed save_failed 409 without retry guidance, leaks nothing and persists no invoice" do
+    error_class = Invoices::OperationErrors::SaveFailed
+    sentinel = op_error_sentinel(error_class)
+    allow(Timekeeping::BillingFence).to receive(:transaction).and_raise(error_class.new(sentinel))
+    other_before = Invoice.where(company_id: op_error_other_company.id).count
+
+    expect do
+      send_request :post, api_v1_invoices_path,
+        params: operation_error_create_params(op_error_client, "INV-SAVE-FAILED-CREATE"),
+        headers: auth_headers(op_error_admin)
+    end.not_to change(Invoice, :count)
+
+    # "remote aborted plus intent failed fails the save"
+    expect(response).to have_http_status(:conflict)
+    expect(response.headers["Retry-After"]).to be_nil
+    expect(response.parsed_body).to eq("errors" => I18n.t("errors.save_failed"), "reason" => "save_failed")
+    expect(response.parsed_body["reason"]).not_to eq("reconciliation_required")
+    expect_op_error_body_leaks_nothing(error_class, sentinel)
+    expect(Invoice.where(company_id: op_error_company.id, invoice_number: "INV-SAVE-FAILED-CREATE")).to be_empty
+    expect(Invoice.where(company_id: op_error_other_company.id).count).to eq(other_before)
+  end
+  end
+
+  context "more tests 3", type: :request do
+  it "the save_failed answer never lets an admin change another company's invoice" do
+    other_number = op_error_other_invoice.invoice_number
+    allow(Timekeeping::BillingFence).to receive(:transaction)
+      .and_raise(Invoices::OperationErrors::SaveFailed.new("save_failed"))
+
+    send_request :patch, api_v1_invoice_path(op_error_other_invoice),
+      params: { invoice: { invoice_number: "INV-SAVE-FAILED-OTHER" } }, headers: auth_headers(op_error_admin)
+
+    expect(response).not_to have_http_status(:conflict)
+    expect(response).not_to have_http_status(:internal_server_error)
+    expect(response.body).not_to include(I18n.t("errors.save_failed"))
+    expect(op_error_other_invoice.reload.invoice_number).to eq(other_number)
+  end
+  end
+
+  context "more tests 5", type: :request do
+  it "create raising SaveFailed answers 409 save_failed without retry guidance, leaks nothing and persists no invoice" do
+    error_class = Invoices::OperationErrors::SaveFailed
+    sentinel = op_error_sentinel(error_class)
+    allow(Timekeeping::BillingFence).to receive(:transaction).and_raise(error_class.new(sentinel))
+
+    expect do
+      send_request :post, api_v1_invoices_path,
+        params: operation_error_create_params(op_error_client, "INV-SAVE-FAILED-CREATE"),
+        headers: auth_headers(op_error_admin)
+    end.not_to change(Invoice, :count)
+
+    expect(I18n.exists?("errors.save_failed", :en)).to be(true)
+    expect(response).to have_http_status(:conflict)
+    expect(response.headers["Retry-After"]).to be_nil
+    expect(response.parsed_body).to eq("errors" => I18n.t("errors.save_failed"), "reason" => "save_failed")
+    expect_op_error_body_leaks_nothing(error_class, sentinel)
+    expect(TimekeepingPrepareRefusal.where(company_id: op_error_company.id)).to be_empty
+  end
+  end
 end
 
 RSpec.describe "Api::V1::Invoices operation errors on the real save path", type: :request, committed_data: true do
@@ -258,5 +319,67 @@ RSpec.describe "Api::V1::Invoices operation errors on the real save path", type:
     # abort row of its own.
     expect(InvoiceOperationOutboxItem.where(company_id: op_real_company.id).count).to eq(0)
     expect(InvoiceEntryHolding.where(company_id: op_real_company.id)).not_to exist
+  end
+
+  context "more tests 4", type: :request, committed_data: true do
+  it "create whose prepare answers aborted while its intent is failed elsewhere answers the save_failed 409, leaks no entry id and writes nothing" do
+    op_real_entry
+    aborted = Invoices::ReservationOutcome.new(state: "aborted", conflicts: [], counts: {})
+    op_real_replace_prepare do |request|
+      committed_data_thread do
+        InvoiceOperationIntent
+          .where(company_id: request.company_id, invoice_id: request.invoice_id, operation_id: request.operation_id)
+          .update_all(state: "failed", finished_at: Time.current)
+      end.join
+      aborted
+    end
+    invoices_before = Invoice.count
+
+    op_real_create("INV-SAVE-FAILED-REAL")
+
+    # "remote aborted plus intent failed fails the save"
+    expect(response).to have_http_status(:conflict)
+    expect(response.headers["Retry-After"]).to be_nil
+    expect(response.parsed_body).to eq("errors" => I18n.t("errors.save_failed"), "reason" => "save_failed")
+    expect(response.body).not_to include(op_real_entry.id.to_s)
+    expect(response.body).not_to include("SaveFailed")
+
+    expect(Invoice.count).to eq(invoices_before)
+    expect(Invoice.where(company_id: op_real_company.id, invoice_number: "INV-SAVE-FAILED-REAL")).to be_empty
+    expect(InvoiceOperationIntent.where(company_id: op_real_company.id).pluck(:state)).to eq(["failed"])
+    expect(InvoiceOperationOutboxItem.where(company_id: op_real_company.id).count).to eq(0)
+    expect(InvoiceEntryHolding.where(company_id: op_real_company.id)).not_to exist
+    expect(TimekeepingPrepareRefusal.where(company_id: op_real_company.id)).not_to exist
+  end
+  end
+
+  context "more tests 6", type: :request, committed_data: true do
+  # "remote aborted plus intent failed fails the save"
+  it "create whose prepare answers aborted after its intent was failed elsewhere answers 409 save_failed, persists no invoice and writes no outbox row" do
+    op_real_entry
+    aborted = Invoices::ReservationOutcome.new(state: "aborted", conflicts: [], counts: {})
+    op_real_replace_prepare do |request|
+      committed_data_thread do
+        InvoiceOperationIntent
+          .where(company_id: request.company_id, invoice_id: request.invoice_id, operation_id: request.operation_id)
+          .update_all(state: "failed", finished_at: Time.current)
+      end.join
+      aborted
+    end
+    invoices_before = Invoice.count
+
+    op_real_create("INV-SAVE-FAILED-REAL")
+
+    expect(response).to have_http_status(:conflict)
+    expect(response.headers["Retry-After"]).to be_nil
+    expect(response.parsed_body).to eq("errors" => I18n.t("errors.save_failed"), "reason" => "save_failed")
+    expect(response.body).not_to include(op_real_entry.id.to_s)
+
+    expect(Invoice.count).to eq(invoices_before)
+    expect(Invoice.where(company_id: op_real_company.id, invoice_number: "INV-SAVE-FAILED-REAL")).to be_empty
+    expect(InvoiceOperationIntent.where(company_id: op_real_company.id).pluck(:state)).to eq(["failed"])
+    expect(InvoiceOperationOutboxItem.where(company_id: op_real_company.id).count).to eq(0)
+    expect(InvoiceEntryHolding.where(company_id: op_real_company.id)).not_to exist
+  end
   end
 end

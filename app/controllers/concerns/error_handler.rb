@@ -23,10 +23,12 @@ module ErrorHandler
                 Invoices::OperationErrors::AdapterNotAvailable,
                 with: :render_retryable_save
     rescue_from Invoices::OperationErrors::ReconciliationRequired, with: :render_reconciliation_required
+    rescue_from Invoices::OperationErrors::SaveFailed, with: :render_save_failed
   end
 
   STALE_GENERATION_REASON = "stale_generation"
   RECONCILIATION_REQUIRED_REASON = "reconciliation_required"
+  SAVE_FAILED_REASON = "save_failed"
   VERSION_CONFLICT_REASON = "version_conflict"
 
   # What a caller is told for each reason an invoice save was refused. The
@@ -146,6 +148,13 @@ module ErrorHandler
     def render_reconciliation_required(_exception)
       render json: { errors: I18n.t("errors.reconciliation_required"), reason: RECONCILIATION_REQUIRED_REASON },
              status: 409
+    end
+
+    # The entry store answered prepare with an aborted operation whose intent
+    # had already failed, so the save changed nothing. The answer carries no
+    # Retry-After: the caller reloads the invoice and saves again.
+    def render_save_failed(_exception)
+      render json: { errors: I18n.t("errors.save_failed"), reason: SAVE_FAILED_REASON }, status: 409
     end
 
     # The answers below come from a forwarded Timekeeping entry write. Each
