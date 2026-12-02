@@ -1041,8 +1041,10 @@ RSpec.describe Timekeeping::ReservationClient do
       # Stands in for a claim check that met a claim lock another transaction holds.
       busy_claim_check = Object.new
       asked = []
-      busy_claim_check.define_singleton_method(:conflicts) do |checked, wait: true|
-        asked << [checked.entries, wait]
+      # Takes only the request, like OtherInvoiceClaimCheck#conflicts, so a
+      # call with any other argument fails here as it would in production.
+      busy_claim_check.define_singleton_method(:conflicts) do |checked|
+        asked << checked.entries
         nil
       end
       client = described_class.new(http:, credential: ->(**) { "unused" }, claim_check: busy_claim_check)
@@ -1051,7 +1053,7 @@ RSpec.describe Timekeeping::ReservationClient do
 
       expect([outcome.state, outcome.reason]).to eq(%w[retryable claim_lock_busy])
       expect(outcome.state).not_to eq("prepared")
-      expect(asked).to eq([[[entry.id], false]])
+      expect(asked).to eq([[entry.id]])
       expect(sent_requests).to eq([])
     end
   end

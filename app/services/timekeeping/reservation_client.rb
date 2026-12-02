@@ -229,7 +229,7 @@ module Timekeeping
     # replace.
     def admit(request)
       ApplicationRecord.transaction do
-        next retryable(CLAIM_LOCK_BUSY_REASON) if @claim_check.conflicts(request, wait: false).nil?
+        next retryable(CLAIM_LOCK_BUSY_REASON) if @claim_check.conflicts(request).nil?
 
         Invoices::LegacyReservations.new.admit(request)
       end

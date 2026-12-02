@@ -45,9 +45,9 @@ The cost: a `prepared` answer that meets a lock held only briefly by an unrelate
 
 ## Sent-invoice admit
 
-`ReservationClient#admit` follows the same rule. It calls `@claim_check.conflicts(request, wait: false)` and answers `retryable` with `claim_lock_busy` when that returns `nil`; otherwise `Invoices::LegacyReservations#admit` gives the verdict as before. `Invoices::ReservationBoundary.raise_unless_admitted!` raises `PrepareRetryable` with the reason for every admit answer that is neither `prepared` nor `refused`, so the save rolls back and never commits a sent invoice's new lines unchecked. That closes the crossing where each save prepares a draft first and then admits a sent invoice over the entry the other prepared, and the one where two saves admit two sent invoices in opposite order.
+`ReservationClient#admit` follows the same rule. It calls `@claim_check.conflicts(request)` and answers `retryable` with `claim_lock_busy` when that returns `nil`; otherwise `Invoices::LegacyReservations#admit` gives the verdict as before. `Invoices::ReservationBoundary.raise_unless_admitted!` raises `PrepareRetryable` with the reason for every admit answer that is neither `prepared` nor `refused`, so the save rolls back and never commits a sent invoice's new lines unchecked. That closes the crossing where each save prepares a draft first and then admits a sent invoice over the entry the other prepared, and the one where two saves admit two sent invoices in opposite order.
 
-No app code calls the blocking `OtherInvoiceClaimCheck.lock_entries` or `conflicts(wait: true)` any more.
+No app code calls the blocking `OtherInvoiceClaimCheck.lock_entries` any more.
 
 ## Why it matters
 

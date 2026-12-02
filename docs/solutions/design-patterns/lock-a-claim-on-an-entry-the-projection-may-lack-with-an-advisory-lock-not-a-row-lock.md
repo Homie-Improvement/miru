@@ -31,14 +31,14 @@ The natural lock is a row lock on the `TimesheetEntry` row. But in the timekeepi
 
 Take a transaction-scoped Postgres advisory lock keyed on the company and the entry id. An advisory lock exists for any key, whether or not a row exists.
 
-`Invoices::OtherInvoiceClaimCheck.lock_entries` runs `SELECT pg_advisory_xact_lock(hashtextextended(?, 0))` with the key `"invoice_entry_claim:#{company_id}:#{entry_id}"`, once per entry, in ascending id order. Both sides take the same lock before they read claims:
+`Invoices::OtherInvoiceClaimCheck.try_lock_entries` runs `SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))` with the key `"invoice_entry_claim:#{company_id}:#{entry_id}"`, once per entry, in ascending id order. Both sides take the same lock before they read claims, through `OtherInvoiceClaimCheck#conflicts`:
 
-- the draft's claim check, inside `OtherInvoiceClaimCheck#conflicts`;
+- the draft's claim check, after the service answers its prepare;
 - `Timekeeping::ReservationClient#admit`, before it calls `Invoices::LegacyReservations.new.admit`.
 
-The lock lasts until the outer invoice transaction ends. So whichever save locks first commits its line or holding before the other one reads claims. When the second save is an admit, it waits on the lock, then sees the claim and refuses with `on_another_invoice`.
+The lock lasts until the outer invoice transaction ends. So whichever save locks first commits its line or holding before the other one reads claims. When the second save is an admit and the first save's transaction is still open, admit does not wait: it answers retryable `claim_lock_busy`, and `Invoices::ReservationBoundary.raise_unless_admitted!` rolls that save back. Once the first save has committed, an admit sees the claim and refuses with `on_another_invoice`.
 
-A draft's claim check never waits. After any service answer the adapter calls `conflicts(request)`, which only ever uses `pg_try_advisory_xact_lock`. If another transaction holds one of the locks, the check returns nil: a `prepared` answer becomes retryable `claim_lock_busy`, and any other answer is returned as it is. A later retry then reads the committed claim and refuses. This keeps two multi-invoice saves that lock entries in opposite order from waiting on each other; see `try-claim-locks-without-waiting-on-a-retryable-answer-in-multi-request-transactions.md` for the full rule.
+A draft's claim check never waits either. After any service answer the adapter calls `conflicts(request)`, which only ever uses `pg_try_advisory_xact_lock`. If another transaction holds one of the locks, the check returns nil: a `prepared` answer becomes retryable `claim_lock_busy`, and any other answer is returned as it is. A later retry then reads the committed claim and refuses. This keeps two multi-invoice saves that lock entries in opposite order from waiting on each other; see `try-claim-locks-without-waiting-on-a-retryable-answer-in-multi-request-transactions.md` for the full rule.
 
 ## Why it matters
 
@@ -50,5 +50,5 @@ A row lock looks correct in every spec where the entry row already exists, so th
 - PR #633 changes `app/services/timekeeping/reservation_client.rb` so `admit` calls `Invoices::OtherInvoiceClaimCheck.lock_entries` inside a transaction before `LegacyReservations#admit`, and `local_conflicts` passes `wait: false`.
 - A later change removes the `wait:` keyword. `conflicts(request)` now calls `try_lock_entries` directly and returns nil when a lock is held elsewhere, and `local_conflicts` calls `@claim_check.conflicts(request)` for every answer.
 - `spec/services/invoices/other_invoice_claim_check_spec.rb` example "takes the claim lock for an entry id that has no timesheet entry row" shows a second connection cannot take the lock for an id with no row.
-- `spec/services/timekeeping/reservation_client_spec.rb` example "admit waits on the claim lock a draft's claim check holds, and refuses on_another_invoice once the draft commits its claim" shows admit blocked on `pg_advisory_xact_lock` and then refused.
+- `spec/services/timekeeping/reservation_client_spec.rb` example "admit answers retryable claim_lock_busy without waiting while a draft's claim check holds the claim lock, and refuses on_another_invoice once the draft commits its claim" shows admit answering retryable while the draft's transaction is open, and refusing once the draft has committed.
 - `spec/services/timekeeping/reservation_client_spec.rb` example "a retryable answer stays retryable without waiting when another transaction holds the entry's claim lock" shows the non-waiting case.
