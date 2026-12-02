@@ -46,9 +46,12 @@ module TimekeepingOwnerSwitchExamples
   OWNER_SETTERS = %i[owner= monolith_store=].freeze
   OWNER_STATE_CONSTANT = "TimekeepingOwnerState"
   APPLY_STATE_METHOD = :apply!
-  # A write on the ownership row whose columns are not literal (a variable,
-  # or a hash with a ** splat) may set owner, so it counts as a switch.
+  # Writes count only on the ownership row: a receiver that names this model,
+  # or a local variable the example assigned from an expression naming it.
+  # Other records also have owner columns, and tagging their examples would
+  # drop them from the three state runs for nothing.
   OWNERSHIP_MODEL = "TimekeepingOwnership"
+  LOCAL_WRITE_NODES = [Prism::LocalVariableWriteNode, Prism::LocalVariableOrWriteNode].freeze
 
   module_function
 
@@ -57,19 +60,20 @@ module TimekeepingOwnerSwitchExamples
   # Raises ArgumentError when the source does not parse.
   def untagged_switches(path, source)
     program = TimekeepingRspecSource.parse!(source)
-    switches_in(program, false, false).sort_by { |node| node.location.start_line }.map do |node|
+    switches_in(program, false, nil).sort_by { |node| node.location.start_line }.map do |node|
       Violation.new(path:, line: node.location.start_line, detail: node.slice.lines.first.strip)
     end.freeze
   end
 
   # tagged is whether the nearest :switches_owner setting above node is true.
-  # in_example is whether node sits inside an untagged example's own body.
-  def switches_in(node, tagged, in_example)
-    return [] if !in_example && node.is_a?(Prism::DefNode)
+  # aliases is nil outside an untagged example's own body; inside one, it
+  # holds the names of the example's local variables that hold the ownership row.
+  def switches_in(node, tagged, aliases)
+    return [] if aliases.nil? && node.is_a?(Prism::DefNode)
 
-    if node.is_a?(Prism::CallNode) && in_example
-      own = owner_switch?(node) ? [node] : []
-      return own + children_switches(node, tagged, in_example)
+    if node.is_a?(Prism::CallNode) && aliases
+      own = owner_switch?(node, aliases) ? [node] : []
+      return own + children_switches(node, tagged, aliases)
     end
 
     if node.is_a?(Prism::CallNode)
@@ -81,28 +85,38 @@ module TimekeepingOwnerSwitchExamples
       end
       return [] if example && tagged
 
-      in_example = example
+      aliases = ownership_aliases(node) if example
     end
-    children_switches(node, tagged, in_example)
+    children_switches(node, tagged, aliases)
   end
 
-  def children_switches(node, tagged, in_example)
-    node.compact_child_nodes.flat_map { |child| switches_in(child, tagged, in_example) }
+  def children_switches(node, tagged, aliases)
+    node.compact_child_nodes.flat_map { |child| switches_in(child, tagged, aliases) }
   end
 
-  def owner_switch?(node)
+  # The local variables an example assigns from an expression naming the
+  # ownership model, such as `ownership = TimekeepingOwnership.current`.
+  def ownership_aliases(node)
+    local_writes(node).filter_map { |write| write.name if write.value.slice.include?(OWNERSHIP_MODEL) }.to_set.freeze
+  end
+
+  def local_writes(node)
+    own = LOCAL_WRITE_NODES.any? { |kind| node.is_a?(kind) } ? [node] : []
+    own + node.compact_child_nodes.flat_map { |child| local_writes(child) }
+  end
+
+  def owner_switch?(node, aliases)
     case node.name
     when APPLY_STATE_METHOD
       node.receiver&.slice&.delete_prefix("::") == OWNER_STATE_CONSTANT
     when *OWNER_SETTERS
-      !node.receiver.nil?
+      ownership_receiver?(node, aliases)
     when *SINGLE_COLUMN_WRITE_METHODS
       column = arguments(node).first
-      owner_column?(column) || (ownership_receiver?(node) && !literal_column?(column))
+      ownership_receiver?(node, aliases) && (owner_column?(column) || !literal_column?(column))
     when *COLUMN_WRITE_METHODS
-      arguments(node).any? do |argument|
-        literal_owner_hash?(argument) || (ownership_receiver?(node) && !literal_hash?(argument))
-      end
+      ownership_receiver?(node, aliases) &&
+        arguments(node).any? { |argument| literal_owner_hash?(argument) || !literal_hash?(argument) }
     else
       false
     end
@@ -118,8 +132,12 @@ module TimekeepingOwnerSwitchExamples
       argument.elements.all? { |element| element.is_a?(Prism::AssocNode) && literal_column?(element.key) }
   end
 
-  def ownership_receiver?(node)
-    node.receiver&.slice&.include?(OWNERSHIP_MODEL) || false
+  def ownership_receiver?(node, aliases)
+    receiver = node.receiver
+    return false if receiver.nil?
+
+    receiver.slice.include?(OWNERSHIP_MODEL) ||
+      (receiver.is_a?(Prism::LocalVariableReadNode) && aliases.include?(receiver.name))
   end
 
   def owner_column?(node)
@@ -133,6 +151,6 @@ module TimekeepingOwnerSwitchExamples
   def arguments(node)
     node.arguments&.arguments || []
   end
-  private_class_method :switches_in, :children_switches, :owner_switch?, :literal_owner_hash?, :literal_hash?,
+  private_class_method :switches_in, :children_switches, :ownership_aliases, :local_writes, :owner_switch?, :literal_owner_hash?, :literal_hash?,
                        :ownership_receiver?, :owner_column?, :literal_column?, :arguments
 end

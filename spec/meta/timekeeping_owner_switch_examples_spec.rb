@@ -104,6 +104,47 @@ RSpec.describe TimekeepingOwnerSwitchExamples do
     expect(violations.map(&:line)).to eq([3, 4, 5])
   end
 
+  it "does not flag owner writes on records other than the ownership row" do
+    source = <<~RUBY
+      RSpec.describe "entries" do
+        it "updates unrelated records" do
+          project.update!(owner: user)
+          unrelated = Struct.new(:owner).new
+          unrelated.owner = "someone"
+          client.update_column(:owner, user)
+        end
+      end
+    RUBY
+
+    expect(described_class.untagged_switches("spec/example_spec.rb", source)).to eq([])
+  end
+
+  it "flags switches in an untagged nested group and where switches_owner: false overrides a tagged group" do
+    source = <<~RUBY
+      RSpec.describe "entries" do
+        context "nested without the tag" do
+          it "hands entries to timekeeping" do
+            TimekeepingOwnership.current.update!(owner: "timekeeping")
+          end
+        end
+
+        context "switching", :switches_owner do
+          it "rolls back" do
+            TimekeepingOwnerState.apply!("rollback")
+          end
+
+          it "opts out of the group tag", switches_owner: false do
+            TimekeepingOwnership.current.update_columns(monolith_store: "legacy")
+          end
+        end
+      end
+    RUBY
+
+    violations = described_class.untagged_switches("spec/example_spec.rb", source)
+
+    expect(violations.map(&:line)).to eq([4, 14])
+  end
+
   # A read of owner must not hide a later write in the same example, and must not be reported itself.
   it "flags an owner write that follows a read-only owner match in the same untagged example" do
     source = <<~RUBY
