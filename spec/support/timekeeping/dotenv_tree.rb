@@ -44,7 +44,9 @@ module TimekeepingDotenvTree
   # of a symlink to the checkout's .git. The launcher's version capture runs
   # git in its root; against the checkout's index the symlinked directories
   # are untracked paths git cannot hash, so the launcher would exit.
-  def build(tree, dotenv:, root: Rails.root, own_git: false)
+  # dotenv_file: names the file the dotenv content is written to, so a case
+  # can prove that a plain .env, read in every environment, is handled too.
+  def build(tree, dotenv:, dotenv_file: ".env.test.local", root: Rails.root, own_git: false)
     skipped = OWN_DIRS + COPIED_DIRS + COPIED_TOP_LEVEL_FILES
     skipped += [GIT_DIR, *GIT_METADATA_FILES] if own_git
     root.children.each do |entry|
@@ -57,7 +59,7 @@ module TimekeepingDotenvTree
     Dir.mkdir(File.join(tree, PID_DIR))
     COPIED_DIRS.each { |dir| build_copied_dir(root.join(dir), File.join(tree, dir)) }
     COPIED_TOP_LEVEL_FILES.each { |name| FileUtils.cp(root.join(name).to_s, File.join(tree, name), preserve: true) }
-    File.write(File.join(tree, ".env.test.local"), dotenv)
+    File.write(File.join(tree, dotenv_file), dotenv)
     commit_own_repository(tree, root) if own_git
   end
 
