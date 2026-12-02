@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require "prism"
+require_relative "rspec_source"
 
 # Reads the source of the entry-side section 12.1 regression specs and reports
 # examples that switch the Timekeeping owner without the :switches_owner tag.
@@ -46,21 +46,18 @@ module TimekeepingOwnerSwitchExamples
   OWNER_SETTERS = %i[owner= monolith_store=].freeze
   OWNER_STATE_CONSTANT = "TimekeepingOwnerState"
   APPLY_STATE_METHOD = :apply!
+  # A write on the ownership row whose columns are not literal (a variable,
+  # or a hash with a ** splat) may set owner, so it counts as a switch.
+  OWNERSHIP_MODEL = "TimekeepingOwnership"
 
   module_function
 
   # Every owner switch in one spec file's source that runs in an example not
   # tagged :switches_owner, in source order, reported at the switching call.
-  # Raises ArgumentError on a syntax error: Prism still returns a recovered
-  # tree, which can drop the very example that switches owners.
+  # Raises ArgumentError when the source does not parse.
   def untagged_switches(path, source)
-    result = Prism.parse(source)
-    unless result.success?
-      error = result.errors.first
-      raise ArgumentError, "#{path} does not parse: line #{error.location.start_line}: #{error.message}"
-    end
-
-    switches_in(result.value, false, false).sort_by { |node| node.location.start_line }.map do |node|
+    program = TimekeepingRspecSource.parse!(source)
+    switches_in(program, false, false).sort_by { |node| node.location.start_line }.map do |node|
       Violation.new(path:, line: node.location.start_line, detail: node.slice.lines.first.strip)
     end.freeze
   end
@@ -76,10 +73,12 @@ module TimekeepingOwnerSwitchExamples
     end
 
     if node.is_a?(Prism::CallNode)
-      return [] if TimekeepingIntegrationTags::RUNTIME_BLOCK_METHODS.include?(node.name)
+      return [] if TimekeepingRspecSource::RUNTIME_BLOCK_METHODS.include?(node.name)
 
-      example = example_call?(node)
-      tagged = tag_setting(node).fetch(:value, tagged) if example || group_call?(node)
+      example = TimekeepingRspecSource.example_call?(node)
+      if example || TimekeepingRspecSource.group_call?(node)
+        tagged = TimekeepingRspecSource.tag_setting(node, TAG).fetch(:value, tagged)
+      end
       return [] if example && tagged
 
       in_example = example
@@ -98,60 +97,42 @@ module TimekeepingOwnerSwitchExamples
     when *OWNER_SETTERS
       !node.receiver.nil?
     when *SINGLE_COLUMN_WRITE_METHODS
-      owner_column?(arguments(node).first)
+      column = arguments(node).first
+      owner_column?(column) || (ownership_receiver?(node) && !literal_column?(column))
     when *COLUMN_WRITE_METHODS
-      arguments(node).any? { |argument| hash_node?(argument) && argument.elements.any? { |element| owner_key?(element) } }
+      arguments(node).any? do |argument|
+        literal_owner_hash?(argument) || (ownership_receiver?(node) && !literal_hash?(argument))
+      end
     else
       false
     end
   end
 
-  def owner_key?(element)
-    element.is_a?(Prism::AssocNode) && owner_column?(element.key)
+  def literal_owner_hash?(argument)
+    TimekeepingRspecSource.hash_node?(argument) &&
+      argument.elements.any? { |element| element.is_a?(Prism::AssocNode) && owner_column?(element.key) }
+  end
+
+  def literal_hash?(argument)
+    TimekeepingRspecSource.hash_node?(argument) &&
+      argument.elements.all? { |element| element.is_a?(Prism::AssocNode) && literal_column?(element.key) }
+  end
+
+  def ownership_receiver?(node)
+    node.receiver&.slice&.include?(OWNERSHIP_MODEL) || false
   end
 
   def owner_column?(node)
-    (node.is_a?(Prism::SymbolNode) || node.is_a?(Prism::StringNode)) && OWNER_COLUMNS.include?(node.unescaped)
+    literal_column?(node) && OWNER_COLUMNS.include?(node.unescaped)
   end
 
-  def group_call?(node)
-    TimekeepingIntegrationTags::GROUP_METHODS.include?(node.name) &&
-      (node.receiver.nil? || node.receiver.slice == "RSpec")
-  end
-
-  # An example call has a description or a block; a bare `example` with
-  # neither is a method call, not an example.
-  def example_call?(node)
-    TimekeepingIntegrationTags::EXAMPLE_METHODS.include?(node.name) && node.receiver.nil? &&
-      !(node.arguments.nil? && node.block.nil?)
-  end
-
-  # { value: true | false } when the call's metadata sets the tag, {} when it
-  # does not. RSpec reads the first argument as the description and only the
-  # arguments after it as metadata. A bare :switches_owner symbol means true;
-  # any value other than the literal true counts as unset.
-  def tag_setting(node)
-    arguments(node).drop(1).each_with_object({}) do |argument, setting|
-      if argument.is_a?(Prism::SymbolNode)
-        setting[:value] = true if argument.unescaped.to_sym == TAG
-      elsif hash_node?(argument)
-        argument.elements.each do |element|
-          next unless element.is_a?(Prism::AssocNode) && element.key.is_a?(Prism::SymbolNode) &&
-                      element.key.unescaped.to_sym == TAG
-
-          setting[:value] = element.value.is_a?(Prism::TrueNode)
-        end
-      end
-    end
+  def literal_column?(node)
+    node.is_a?(Prism::SymbolNode) || node.is_a?(Prism::StringNode)
   end
 
   def arguments(node)
     node.arguments&.arguments || []
   end
-
-  def hash_node?(node)
-    node.is_a?(Prism::KeywordHashNode) || node.is_a?(Prism::HashNode)
-  end
-  private_class_method :switches_in, :children_switches, :owner_switch?, :owner_key?, :owner_column?,
-                       :group_call?, :example_call?, :tag_setting, :arguments, :hash_node?
+  private_class_method :switches_in, :children_switches, :owner_switch?, :literal_owner_hash?, :literal_hash?,
+                       :ownership_receiver?, :owner_column?, :literal_column?, :arguments
 end

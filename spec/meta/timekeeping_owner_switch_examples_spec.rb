@@ -86,6 +86,24 @@ RSpec.describe TimekeepingOwnerSwitchExamples do
     expect(violations.map(&:line)).to eq([3, 4, 5, 6])
   end
 
+  it "flags ownership-row writes whose columns are not literal, but not other models' opaque writes" do
+    source = <<~RUBY
+      RSpec.describe "entries" do
+        it "writes ownership columns it cannot read from source" do
+          TimekeepingOwnership.current.update_columns(**ownership, handoff_step: nil)
+          TimekeepingOwnership.update_all(columns)
+          TimekeepingOwnership.current.update_column(column, "timekeeping")
+          entry.update!(params)
+          TimekeepingOwnership.current.update_columns(generation: 3, handoff_step: nil)
+        end
+      end
+    RUBY
+
+    violations = described_class.untagged_switches("spec/example_spec.rb", source)
+
+    expect(violations.map(&:line)).to eq([3, 4, 5])
+  end
+
   # A read of owner must not hide a later write in the same example, and must not be reported itself.
   it "flags an owner write that follows a read-only owner match in the same untagged example" do
     source = <<~RUBY
