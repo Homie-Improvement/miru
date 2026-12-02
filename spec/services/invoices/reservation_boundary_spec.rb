@@ -1032,3 +1032,101 @@ RSpec.describe Invoices::ReservationBoundary, "checking the entries a save adds"
     end
   end
 end
+
+RSpec.describe Invoices::ReservationBoundary do
+  it "a sent invoice save whose admit answers retryable claim_lock_busy or stale_generation raises PrepareRetryable with that reason and persists no new line" do
+    company = create(:company)
+    client = create(:client, company:)
+    project = create(:project, client:, billable: true)
+    user = create(:user, current_workspace_id: company.id)
+    sent = create(:invoice, company:, client:, status: :sent)
+    TimekeepingOwnership.current.update!(owner: "timekeeping", handoff_step: nil)
+
+    # Stands in for the reservation adapter: every admit answers the retryable
+    # reason under test; every other call is accepted.
+    adapter = Class.new do
+      attr_accessor :admit_reason
+      attr_reader :admitted
+
+      def initialize
+        @admitted = []
+      end
+
+      def admit(request)
+        @admitted << request
+        Invoices::ReservationOutcome.new(state: "retryable", conflicts: [], counts: {}, reason: admit_reason)
+      end
+
+      def prepare(_request) = Invoices::ReservationOutcome.new(state: "prepared", conflicts: [], counts: {})
+      def commit(_request) = Invoices::ReservationOutcome.new(state: "committed", conflicts: [], counts: {})
+      def abort(_request) = Invoices::ReservationOutcome.new(state: "aborted", conflicts: [], counts: {})
+    end.new
+    allow(Invoices::ReservationAdapters).to receive(:for).and_return(adapter)
+
+    %w[claim_lock_busy stale_generation].each do |reason|
+      adapter.admit_reason = reason
+      entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+      line = InvoiceLineItem.new(invoice: Invoice.find(sent.id), name: "Work", date: Date.current, rate: 100,
+                                 quantity: 60, timesheet_entry_id: entry.id)
+
+      expect { line.save(validate: false) }
+        .to raise_error(Invoices::OperationErrors::PrepareRetryable, reason)
+      # The save rolled back: the sent invoice gained no line it never checked.
+      expect(InvoiceLineItem.where(invoice_id: sent.id, timesheet_entry_id: entry.id)).not_to exist
+      expect(adapter.admitted.last.entries).to eq([entry.id])
+    end
+  end
+end
+
+RSpec.describe Invoices::ReservationBoundary do
+  it "raise_unless_admitted! lets only prepared through, refuses refused, and raises PrepareRetryable with the reason for every other answer" do
+    outcome_for = lambda do |state, reason: nil, conflicts: []|
+      Invoices::ReservationOutcome.new(state:, conflicts:, counts: {}, reason:)
+    end
+
+    expect(described_class.raise_unless_admitted!(outcome_for.call("prepared"))).to be_nil
+
+    refused = outcome_for.call("refused", conflicts: [{ entry_id: 3, reason: "on_another_invoice" }])
+    expect { described_class.raise_unless_admitted!(refused) }
+      .to raise_error(Invoices::OperationErrors::Refused) { |error| expect(error.outcome).to eq(refused) }
+
+    # A busy claim lock must roll the save back, never admit the lines unchecked.
+    expect { described_class.raise_unless_admitted!(outcome_for.call("retryable", reason: "claim_lock_busy")) }
+      .to raise_error(Invoices::OperationErrors::PrepareRetryable, "claim_lock_busy")
+    expect { described_class.raise_unless_admitted!(outcome_for.call("retryable", reason: "stale_generation")) }
+      .to raise_error(Invoices::OperationErrors::PrepareRetryable, "stale_generation")
+    expect { described_class.raise_unless_admitted!(outcome_for.call("retryable")) }
+      .to raise_error(Invoices::OperationErrors::PrepareRetryable, "prepare_retryable")
+    %w[committed aborted].each do |state|
+      expect { described_class.raise_unless_admitted!(outcome_for.call(state)) }
+        .to raise_error(Invoices::OperationErrors::PrepareRetryable)
+    end
+  end
+end
+
+RSpec.describe Invoices::ReservationBoundary do
+  it "an admit answer that is busy, stale or in any state but prepared or refused is never treated as admitted" do
+    outcome_for = lambda do |state, reason: nil, conflicts: []|
+      Invoices::ReservationOutcome.new(state:, conflicts:, counts: {}, reason:)
+    end
+
+    # A busy claim lock means the claims were never read, so the save must roll back, not commit unchecked lines.
+    expect { described_class.raise_unless_admitted!(outcome_for.call("retryable", reason: "claim_lock_busy")) }
+      .to raise_error(Invoices::OperationErrors::PrepareRetryable, "claim_lock_busy")
+    # The prepared-monolith adapter's handoff answer now rolls the save back too (disclosed in the change).
+    expect { described_class.raise_unless_admitted!(outcome_for.call("retryable", reason: "stale_generation")) }
+      .to raise_error(Invoices::OperationErrors::PrepareRetryable, "stale_generation")
+    expect { described_class.raise_unless_admitted!(outcome_for.call("retryable")) }
+      .to raise_error(Invoices::OperationErrors::PrepareRetryable, "prepare_retryable")
+    %w[committed aborted].each do |state|
+      expect { described_class.raise_unless_admitted!(outcome_for.call(state)) }
+        .to raise_error(Invoices::OperationErrors::PrepareRetryable)
+    end
+
+    refused = outcome_for.call("refused", conflicts: [{ entry_id: 3, reason: "on_another_invoice" }])
+    expect { described_class.raise_unless_admitted!(refused) }
+      .to raise_error(Invoices::OperationErrors::Refused) { |error| expect(error.outcome).to eq(refused) }
+
+    expect { described_class.raise_unless_admitted!(outcome_for.call("prepared")) }.not_to raise_error
+  end
+end

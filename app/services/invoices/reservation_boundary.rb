@@ -81,9 +81,28 @@ module Invoices
       outcome
     end
 
+    # What each admit answer leads to. Only `prepared` returns; a state not
+    # listed raises PrepareRetryable with the outcome's reason, so an admit
+    # that could not check its entries (a busy claim lock, a handoff in
+    # progress) rolls the save back instead of committing unchecked lines.
+    ADMIT_ROUTES = {
+      "prepared" => :admitted,
+      "refused" => OperationErrors::Refused
+    }.freeze
+
     def raise_unless_billed!(outcome)
-      route = MARK_BILLED_ROUTES.fetch(outcome.state, OperationErrors::PrepareRetryable)
-      return if route == :billed
+      raise_unless_routed!(outcome, MARK_BILLED_ROUTES, success: :billed)
+    end
+
+    def raise_unless_admitted!(outcome)
+      raise_unless_routed!(outcome, ADMIT_ROUTES, success: :admitted)
+    end
+
+    # Returns nil when routes send the outcome's state to success; raises the
+    # route's error otherwise.
+    def raise_unless_routed!(outcome, routes, success:)
+      route = routes.fetch(outcome.state, OperationErrors::PrepareRetryable)
+      return if route == success
       raise route.new(outcome) if route == OperationErrors::Refused
       raise route.new(outcome.reason) if outcome.reason
 
@@ -441,8 +460,7 @@ module Invoices
         end
 
         def admit
-          outcome = adapter.admit(request(entries: admitted_entries, disposition: ACTIVE))
-          raise OperationErrors::Refused.new(outcome) if outcome.state == "refused"
+          ReservationBoundary.raise_unless_admitted!(adapter.admit(request(entries: admitted_entries, disposition: ACTIVE)))
         end
 
         def refuse_not_found!(entry_ids)
