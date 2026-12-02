@@ -18,10 +18,15 @@ module ErrorHandler
     rescue_from Timekeeping::EntryWriteClient::Rejected, with: :render_entry_write_rejected
     rescue_from Timekeeping::EntryWriteClient::KeyReused, with: :render_idempotency_key_reused
     rescue_from Invoices::OperationErrors::Refused, with: :reservation_refused
-    rescue_from Invoices::OperationErrors::PrepareRetryable, with: :render_prepare_retryable
+    rescue_from Invoices::OperationErrors::PrepareRetryable,
+                Invoices::OperationErrors::IntentNotPending,
+                Invoices::OperationErrors::AdapterNotAvailable,
+                with: :render_retryable_save
+    rescue_from Invoices::OperationErrors::ReconciliationRequired, with: :render_reconciliation_required
   end
 
   STALE_GENERATION_REASON = "stale_generation"
+  RECONCILIATION_REQUIRED_REASON = "reconciliation_required"
   VERSION_CONFLICT_REASON = "version_conflict"
 
   # What a caller is told for each reason an invoice save was refused. The
@@ -118,17 +123,29 @@ module ErrorHandler
       render json: { errors: I18n.t("errors.stale_generation"), reason: STALE_GENERATION_REASON }, status: 409
     end
 
-    # The reservation could not be prepared right now, for example because
-    # another save holds the entry's claim lock. Rails runs this handler only
-    # after the exception has left the invoice transaction, so the save has
-    # already rolled back and its abort cleanup has run.
-    def render_prepare_retryable(exception)
+    # The save failed in a way the same save can clear later: the reservation
+    # could not be prepared (for example another save holds the entry's claim
+    # lock), recovery already failed the save's intent, or no reservation
+    # adapter is registered for the current entry owner. Only an allow-listed
+    # reason is echoed; any other message becomes the generic reason. Rails
+    # runs this handler only after the exception has left the invoice
+    # transaction, so the save has already rolled back and its abort cleanup
+    # has run.
+    def render_retryable_save(exception)
       reason = exception.message
       reason = Invoices::OperationErrors::PrepareRetryable::DEFAULT_REASON unless
         RENDERABLE_PREPARE_RETRY_REASONS.include?(reason)
 
       response.headers["Retry-After"] = Timekeeping::BillingFence::RETRY_AFTER_SECONDS.to_s
       render json: { errors: I18n.t("errors.prepare_retryable"), reason: }, status: 503
+    end
+
+    # The entry store answered prepare with the state of an earlier save, so
+    # nothing was changed. Repeating the same save does not clear this, so the
+    # answer carries no Retry-After and asks the caller to reload instead.
+    def render_reconciliation_required(_exception)
+      render json: { errors: I18n.t("errors.reconciliation_required"), reason: RECONCILIATION_REQUIRED_REASON },
+             status: 409
     end
 
     # The answers below come from a forwarded Timekeeping entry write. Each
