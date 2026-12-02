@@ -77,9 +77,12 @@ RSpec.describe "timekeeping regression command", :without_transaction do
     # the given content. The probe's examples assert inside each child that the
     # file was read, that Rails.root is the tree, that the report pass selects
     # no state and keeps its rollback row, and that the state pass selects legacy.
-    def run_dotenv_regression(dotenv)
+    # dotenv_file: names the file the content is written to; a block, when given, sees the tree
+    # before the run, while its files still exist.
+    def run_dotenv_regression(dotenv, dotenv_file: ".env.test.local")
       Dir.mktmpdir("dotenv-owner-state-tree") do |tree|
-        TimekeepingDotenvTree.build(tree, dotenv:)
+        TimekeepingDotenvTree.build(tree, dotenv:, dotenv_file:)
+        yield tree if block_given?
         runner = TimekeepingDemo::CLI.default_regression_runner(
           root: tree, caller_env: ENV.to_h.merge("TIMEKEEPING_DOTENV_TREE" => File.realpath(tree))
         )
@@ -109,6 +112,25 @@ RSpec.describe "timekeeping regression command", :without_transaction do
       expect(status).to eq(TimekeepingDemo::CLI::EX_OK), stdout
       expect(stdout).to match(/^legacy: passed$/)
       expect(stdout).to match(/dotenv_owner_state_probe\.rb\[[\d:]+\]/)
+    end
+
+    # "The `switches_owner` report pass runs with no owner state even when a local `.env` sets
+    # `TIMEKEEPING_OWNER_STATE`: a spec boots the report child with a temporary `.env` holding
+    # `TIMEKEEPING_OWNER_STATE=rollback` and sees no owner state applied"
+    it "a plain .env holding TIMEKEEPING_OWNER_STATE=rollback leaves the switches_owner report pass with no owner state applied" do
+      checkout_env_files_before = Rails.root.glob(".env*").map(&:to_s).sort
+
+      status, stdout = run_dotenv_regression("TIMEKEEPING_OWNER_STATE=rollback\nTIMEKEEPING_DOTENV_PROBE=loaded\n",
+        dotenv_file: ".env") do |tree|
+        expect(File.read(File.join(tree, ".env"))).to include("TIMEKEEPING_OWNER_STATE=rollback")
+      end
+
+      # The probe's report-pass example asserts TimekeepingOwnerState::SELECTED is nil and its
+      # state-pass example asserts "legacy"; either failing makes the command fail.
+      expect(status).to eq(TimekeepingDemo::CLI::EX_OK), stdout
+      expect(stdout).to match(/^legacy: passed$/)
+      expect(stdout.scan(/\S*dotenv_owner_state_probe\.rb\[[\d:]+\]/).uniq.size).to eq(1), stdout
+      expect(Rails.root.glob(".env*").map(&:to_s).sort).to eq(checkout_env_files_before)
     end
   end
 end

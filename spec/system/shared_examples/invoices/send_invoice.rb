@@ -16,6 +16,7 @@ RSpec.shared_examples "Send Invoice", type: :system do
 
       expect(page).to have_content("ops@example.com")
 
+      expect_owner_state!
       perform_enqueued_jobs do
         click_button "Send Invoice"
         expect(page).to have_content("Invoice has been sent successfully", wait: 10)
@@ -37,6 +38,7 @@ RSpec.shared_examples "Send Invoice", type: :system do
 
       expect(page).to have_content("finance@example.com")
 
+      expect_owner_state!
       perform_enqueued_jobs do
         click_button "Send Invoice"
         expect(page).to have_content("Invoice has been sent successfully", wait: 10)

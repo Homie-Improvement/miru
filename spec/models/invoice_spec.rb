@@ -56,31 +56,58 @@ RSpec.describe Invoice, type: :model do
 
   describe "Validations" do
     describe "validate presence of" do
-      it { is_expected.to validate_presence_of(:issue_date) }
-      it { is_expected.to validate_presence_of(:due_date) }
-      it { is_expected.to validate_presence_of(:invoice_number) }
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:issue_date)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:due_date)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:invoice_number)
+      end
     end
 
     describe "validate uniqueness of" do
-      it { is_expected.to validate_uniqueness_of(:invoice_number).scoped_to(:company_id) }
+      it do
+        expect_owner_state!
+        is_expected.to validate_uniqueness_of(:invoice_number).scoped_to(:company_id)
+      end
     end
 
     describe "validate comparisons" do
       it "issue_date should not be after due_date" do
+        expect_owner_state!
         expect(invoice.issue_date).to be <= invoice.due_date
       end
     end
 
     describe "validate numericality of" do
-      it { is_expected.to validate_numericality_of(:tax).is_greater_than_or_equal_to(0) }
-      it { is_expected.to validate_numericality_of(:amount_paid).is_greater_than_or_equal_to(0) }
-      it { is_expected.to validate_numericality_of(:discount).is_greater_than_or_equal_to(0) }
+      it do
+        expect_owner_state!
+        is_expected.to validate_numericality_of(:tax).is_greater_than_or_equal_to(0)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_numericality_of(:amount_paid).is_greater_than_or_equal_to(0)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_numericality_of(:discount).is_greater_than_or_equal_to(0)
+      end
 
       %i[amount outstanding_amount amount_due].each do |attribute|
         it "#{attribute} should not be negative" do
           plain_invoice = build(:invoice, attribute => -1)
           allow(plain_invoice).to receive(:totals_recalculation_needed?).and_return(false)
 
+          expect_owner_state!
           expect(plain_invoice).to be_invalid
           expect(plain_invoice.errors[attribute]).to include("must be greater than or equal to 0")
         end
@@ -89,6 +116,7 @@ RSpec.describe Invoice, type: :model do
 
     describe "validate enum" do
       it do
+        expect_owner_state!
         expect(subject).to define_enum_for(:status)
           .with_values([:draft, :sent, :viewed, :paid, :declined, :overdue, :sending, :waived])
       end
@@ -97,16 +125,29 @@ RSpec.describe Invoice, type: :model do
 
   describe "Associations" do
     describe "belongs to" do
-      it { is_expected.to belong_to(:company) }
-      it { is_expected.to belong_to(:client) }
+      it do
+        expect_owner_state!
+        is_expected.to belong_to(:company)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to belong_to(:client)
+      end
     end
 
     describe "has many" do
-      it { is_expected.to have_many(:invoice_line_items) }
+      it do
+        expect_owner_state!
+        is_expected.to have_many(:invoice_line_items)
+      end
     end
 
     describe "accepts_nested_attributes_for" do
-      it { is_expected.to accept_nested_attributes_for(:invoice_line_items).allow_destroy(true) }
+      it do
+        expect_owner_state!
+        is_expected.to accept_nested_attributes_for(:invoice_line_items).allow_destroy(true)
+      end
     end
   end
 
@@ -120,15 +161,18 @@ RSpec.describe Invoice, type: :model do
     end
 
     it "discards the invoices" do
+      expect_owner_state!
       expect { @current_invoice.discard! }.to change(company.invoices.discarded, :count).by(1)
     end
 
     it "does not discard the invoices if already discarded" do
       @current_invoice.discard!
+      expect_owner_state!
       expect { @current_invoice.discard! }.to raise_error(Discard::RecordNotDiscarded)
     end
 
     it "update invoice number" do
+      expect_owner_state!
       @current_invoice.discard!
       expect(@current_invoice.invoice_number).to start_with(
         "#{Invoice::ARCHIVED_PREFIX}-#{@current_invoice.id}-"
@@ -138,6 +182,7 @@ RSpec.describe Invoice, type: :model do
     it "reuses invoice number after discard for new invoice" do
       invoice_number = @current_invoice.invoice_number
       @current_invoice.discard!
+      expect_owner_state!
       new_invoice = create(:invoice, client: @current_invoice.client, company:, invoice_number:)
       expect(new_invoice.invoice_number).to eq(invoice_number)
     end
@@ -151,14 +196,17 @@ RSpec.describe Invoice, type: :model do
 
     describe ".with_statuses" do
       it "returns all invoices if statuses are not specified" do
+        expect_owner_state!
         expect(company.invoices.with_statuses(nil).size).to eq(5)
       end
 
       it "returns draft and paid invoices" do
+        expect_owner_state!
         expect(company.invoices.with_statuses([:draft, :paid]).size).to eq(draft_invoices + paid_invoices)
       end
 
       it "returns draft, overdue and paid invoices" do
+        expect_owner_state!
         expect(
           company.invoices.with_statuses(
             [:draft, :overdue,
@@ -168,34 +216,58 @@ RSpec.describe Invoice, type: :model do
 
     describe "issue_date_range" do
       it "returns all invoices if date range is not specified" do
+        expect_owner_state!
         expect(company.invoices.issue_date_range(nil).size).to eq(5)
       end
     end
 
     describe ".for_clients" do
       it "returns all invoices if clients are not specified" do
+        expect_owner_state!
         expect(company.invoices.for_clients(nil).size).to eq(5)
       end
 
       it "returns invoices for specific clients" do
+        expect_owner_state!
         expect(company.invoices.for_clients(company.clients.map { |c| c.id }).size).to eq(5)
       end
     end
   end
 
   describe "callbacks" do
-    it { is_expected.to callback(:set_external_view_key).before(:validation).on(:create) }
-    it { is_expected.to callback(:register_reservation_change).before(:save) }
-    it { is_expected.to callback(:register_reservation_destruction).before(:destroy) }
-    it { is_expected.to callback(:update_invoice_number).after(:discard) }
+    it do
+      expect_owner_state!
+      is_expected.to callback(:set_external_view_key).before(:validation).on(:create)
+    end
+
+    it do
+      expect_owner_state!
+      is_expected.to callback(:register_reservation_change).before(:save)
+    end
+
+    it do
+      expect_owner_state!
+      is_expected.to callback(:register_reservation_destruction).before(:destroy)
+    end
+
+    it do
+      expect_owner_state!
+      is_expected.to callback(:update_invoice_number).after(:discard)
+    end
   end
 
   describe ".client_name" do
-    it { is_expected.to delegate_method(:name).to(:client).with_prefix(:client) }
+    it do
+      expect_owner_state!
+      is_expected.to delegate_method(:name).to(:client).with_prefix(:client)
+    end
   end
 
   describe ".client_email" do
-    it { is_expected.to delegate_method(:email).to(:client).with_prefix(:client) }
+    it do
+      expect_owner_state!
+      is_expected.to delegate_method(:email).to(:client).with_prefix(:client)
+    end
   end
 
   describe ".send_to_email" do
@@ -207,6 +279,7 @@ RSpec.describe Invoice, type: :model do
     end
 
     it "sends the invoice on email" do
+      expect_owner_state!
       expect { invoice.send_to_email(subject:, recipients:, message:) }.to have_enqueued_mail(InvoiceMailer, :invoice)
     end
   end
@@ -218,6 +291,7 @@ RSpec.describe Invoice, type: :model do
       normal_base_currency = "USD"
       expected_amount = (invoice.amount * 100).to_i
 
+      expect_owner_state!
       expect(invoice.unit_amount(normal_base_currency)).to eq(expected_amount)
     end
 
@@ -225,6 +299,7 @@ RSpec.describe Invoice, type: :model do
       zero_base_currency = "JPY"
       expected_amount = (invoice.amount).to_i
 
+      expect_owner_state!
       expect(invoice.unit_amount(zero_base_currency)).to eq(expected_amount)
     end
 
@@ -232,6 +307,8 @@ RSpec.describe Invoice, type: :model do
       let(:invoice) { create :invoice, reference: nil }
 
       it "saves the invoice without reference" do
+        invoice
+        expect_owner_state!
         expect(invoice.valid?).to eq(true)
       end
     end
@@ -240,21 +317,27 @@ RSpec.describe Invoice, type: :model do
     describe "invoice max characters" do
       it "reference length should not exceed more then 12 characters" do
         invoice = build(:invoice, reference: "abcdef_123456")
+        expect_owner_state!
         expect(invoice.valid?).to eq(false)
       end
     end
   end
 
-  describe "amount recalculation" do
+  # The line's entry is arranged in the store that owns entries in the selected ownership state.
+  # The live Timekeeping app reads the company, user and project rows on its own connections, so
+  # the rows are committed.
+  describe "amount recalculation", committed_data: true do
     let(:company) { create(:company) }
     let(:client) { create(:client, company:) }
     let(:entry_user) { create(:user, current_workspace: company) }
     let(:project) { create(:project, client:) }
-    let(:timesheet_entry) { create(:timesheet_entry, user: entry_user, project:) }
+    let!(:timesheet_entry_id) do
+      arrange_owned_entries([{ company:, user: entry_user, project:, bill_status: "non_billable" }]).first
+    end
 
     def create_invoice_line_item_for(invoice)
       invoice.invoice_line_items.create!(
-        timesheet_entry:,
+        timesheet_entry_id:,
         name: "Worked hours",
         description: "Tracked work",
         date: Date.current,
@@ -270,6 +353,7 @@ RSpec.describe Invoice, type: :model do
 
       expect(invoice).not_to receive(:calculate_amounts)
 
+      expect_owner_state!
       invoice.update!(reference: "REF2026")
       invoice.reload
 
@@ -281,6 +365,7 @@ RSpec.describe Invoice, type: :model do
     it "recalculates totals when a line item is created directly" do
       invoice = create(:invoice, company:, client:)
 
+      expect_owner_state!
       create_invoice_line_item_for(invoice)
       invoice.reload
 
@@ -293,6 +378,7 @@ RSpec.describe Invoice, type: :model do
       invoice = create(:invoice, company:, client:)
       line_item = create_invoice_line_item_for(invoice)
 
+      expect_owner_state!
       line_item.update!(quantity: 90)
       invoice.reload
 
@@ -311,6 +397,7 @@ RSpec.describe Invoice, type: :model do
         date: Date.current, rate: 120, quantity: 60
       )
 
+      expect_owner_state!
       line_item.update!(invoice: destination_invoice)
       original_invoice.reload
       destination_invoice.reload
@@ -326,6 +413,7 @@ RSpec.describe Invoice, type: :model do
     it "keeps zero open balances for paid invoices when line items change directly" do
       invoice = create(:invoice, company:, client:, status: :paid)
 
+      expect_owner_state!
       create_invoice_line_item_for(invoice)
       invoice.reload
 
@@ -337,6 +425,7 @@ RSpec.describe Invoice, type: :model do
     it "recalculates open balances for partially paid invoices when line items change directly" do
       invoice = create(:invoice, company:, client:, amount_paid: 50)
 
+      expect_owner_state!
       create_invoice_line_item_for(invoice)
       invoice.reload
 
@@ -349,6 +438,7 @@ RSpec.describe Invoice, type: :model do
       invoice = create(:invoice, company:, client:)
       line_item = create_invoice_line_item_for(invoice)
 
+      expect_owner_state!
       line_item.update!(name: "Renamed line item")
       invoice.reload
 
@@ -370,6 +460,7 @@ RSpec.describe Invoice, type: :model do
         issue_date: Date.current,
         base_currency_amount: 0)
 
+      expect_owner_state!
       invoice.invoice_line_items.create!(
         name: "Worked hours",
         description: "Tracked work",
@@ -389,6 +480,7 @@ RSpec.describe Invoice, type: :model do
       invoice = create(:invoice, company:, client:)
       line_item = create_invoice_line_item_for(invoice)
 
+      expect_owner_state!
       invoice.update!(
         invoice_line_items_attributes: [
           {
@@ -408,6 +500,7 @@ RSpec.describe Invoice, type: :model do
       invoice = create(:invoice, company:, client:)
       line_item = create_invoice_line_item_for(invoice)
 
+      expect_owner_state!
       line_item.destroy!
       invoice.reload
 
@@ -423,6 +516,7 @@ RSpec.describe Invoice, type: :model do
 
       expect(invoice.reload.totals_stale?).to eq(true)
 
+      expect_owner_state!
       invoice.sync_totals_from_line_items!
       invoice.reload
 

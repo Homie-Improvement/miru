@@ -26,40 +26,90 @@
 #
 require "rails_helper"
 
-RSpec.describe InvoiceLineItem, type: :model do
+# Entries are arranged in the store that owns them in the selected ownership state, all before
+# an example's first line: in the timekeeping state a later arrangement reloads the live store
+# and would drop the reservations earlier lines made. The live Timekeeping app reads company,
+# user and project rows on its own connections, so the rows are committed.
+RSpec.describe InvoiceLineItem, type: :model, committed_data: true do
   subject { build(:invoice_line_item) }
+
+  # An entry id that neither the owning store nor timesheet_entries holds, so no state finds it.
+  def line_item_spec_missing_entry_id
+    known_ids = owned_entries(include_discarded: true).pluck("id") << TimesheetEntry.unscoped.maximum(:id).to_i
+    known_ids.max + 1_000
+  end
+
+  # count lines, each on its own draft invoice of one client and on its own owned entry.
+  def line_item_spec_lines_on_owned_entries(count)
+    client = create(:client)
+    project = create(:project, client:, billable: true)
+    user = create(:user, current_workspace: client.company)
+    row = { company: client.company, user:, project:, bill_status: "unbilled" }
+    arrange_owned_entries(Array.new(count, row)).map do |entry_id|
+      create(:invoice_line_item, invoice: create(:invoice, client:), timesheet_entry_id: entry_id)
+    end
+  end
 
   describe "Validations" do
     describe "validate presence of" do
-      it { is_expected.to validate_presence_of(:name) }
-      it { is_expected.to validate_presence_of(:date) }
-      it { is_expected.to validate_presence_of(:rate) }
-      it { is_expected.to validate_presence_of(:quantity) }
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:name)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:date)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:rate)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_presence_of(:quantity)
+      end
     end
 
     describe "validate numericality of" do
-      it { is_expected.to validate_numericality_of(:quantity).is_greater_than_or_equal_to(0) }
-      it { is_expected.to validate_numericality_of(:rate).is_greater_than_or_equal_to(0) }
+      it do
+        expect_owner_state!
+        is_expected.to validate_numericality_of(:quantity).is_greater_than_or_equal_to(0)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to validate_numericality_of(:rate).is_greater_than_or_equal_to(0)
+      end
     end
 
     describe "timesheet entry reference" do
-      it "is invalid when timesheet_entry_id names no entry" do
-        line_item = build(:invoice_line_item, timesheet_entry: nil)
-        line_item.timesheet_entry_id = TimesheetEntry.maximum(:id).to_i + 1_000
+      # Saved first, so the live Timekeeping app can read the invoice's company when a save
+      # asks it about the line's entry.
+      let(:saved_invoice) { create(:invoice) }
 
+      it "is invalid when timesheet_entry_id names no entry" do
+        line_item = build(:invoice_line_item, invoice: saved_invoice, timesheet_entry: nil)
+        line_item.timesheet_entry_id = line_item_spec_missing_entry_id
+
+        expect_owner_state!
         expect_entry_reference_refused(line_item, attribute: :timesheet_entry)
       end
 
       it "is invalid when timesheet_entry_id is 0, which names no entry" do
-        line_item = build(:invoice_line_item, timesheet_entry: nil)
+        line_item = build(:invoice_line_item, invoice: saved_invoice, timesheet_entry: nil)
         line_item.timesheet_entry_id = 0
 
+        expect_owner_state!
         expect_entry_reference_refused(line_item, attribute: :timesheet_entry)
       end
 
       it "is valid with no timesheet entry, as a manual line" do
         line_item = build(:invoice_line_item, timesheet_entry: nil)
 
+        expect_owner_state!
         expect(line_item).to be_valid
       end
     end
@@ -68,30 +118,58 @@ RSpec.describe InvoiceLineItem, type: :model do
   describe "company of the timesheet entries" do
     let(:invoice) { create(:invoice) }
     let(:other_company) { create(:company) }
-    let(:other_company_entry) do
-      project = create(:project, client: create(:client, company: other_company), billable: true)
-      user = create(:user, current_workspace: other_company)
-      create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+    let(:same_company_project) { create(:project, client: invoice.client, billable: true) }
+    let(:same_company_user) { create(:user, current_workspace: invoice.company) }
+    let(:other_company_project) do
+      create(:project, client: create(:client, company: other_company), billable: true)
     end
-    let(:same_company_entry) do
-      project = create(:project, client: invoice.client, billable: true)
-      user = create(:user, current_workspace: invoice.company)
-      create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+    let(:other_company_user) { create(:user, current_workspace: other_company) }
+
+    # Every entry an example can use, arranged in one call before any line. The mislabelled
+    # entry's project is in the invoice's company but its owner row names the other company.
+    let!(:owned_entry_ids) do
+      same_company_row = { company: invoice.company, user: same_company_user, project: same_company_project,
+                           bill_status: "unbilled" }
+      ids = arrange_owned_entries([
+        same_company_row,
+        { company: other_company, user: other_company_user, project: other_company_project, bill_status: "unbilled" },
+        same_company_row,
+        same_company_row.merge(company: other_company)
+      ])
+      %i[same other replacement mislabelled].zip(ids).to_h
     end
+    # The model code under test loads entries as TimesheetEntry records, so each owned entry is
+    # handed to it through its projection row.
+    let(:same_company_entry) { TimesheetEntry.find(owned_entry_ids.fetch(:same)) }
+    let(:other_company_entry) { TimesheetEntry.find(owned_entry_ids.fetch(:other)) }
+    let(:replacement_entry) { TimesheetEntry.find(owned_entry_ids.fetch(:replacement)) }
+    let(:mislabelled_entry) do
+      # The legacy save callback refills company_id from the project, so the projection row is
+      # given the owner's company without callbacks.
+      entry = TimesheetEntry.find(owned_entry_ids.fetch(:mislabelled))
+      entry.update_column(:company_id, other_company.id)
+      entry.reload
+    end
+    # entries.company_id is NOT NULL in Timekeeping and in the prepared store, so an entry with no
+    # company can exist only as a timesheet_entries row. It is arranged in the legacy store in every
+    # state, so in the timekeeping and rollback states this case does not reach the owning store.
     let(:null_company_entry) do
-      project = create(:project, client: invoice.client, billable: true)
-      user = create(:user, current_workspace: invoice.company)
-      entry = create(:timesheet_entry, user:, project:, bill_status: "unbilled")
+      entry_id, = arrange_owned_entries(
+        [{ company: invoice.company, user: same_company_user, project: same_company_project, bill_status: "unbilled" }],
+        state: "legacy"
+      )
+      entry = TimesheetEntry.unscoped.find(entry_id)
       # The save callback fills company_id from the project, so it is cleared without callbacks.
       entry.update_column(:company_id, nil)
       entry.reload
     end
-    let(:missing_id) { TimesheetEntry.maximum(:id).to_i + 1_000 }
+    let(:missing_id) { line_item_spec_missing_entry_id }
 
     it "is invalid when a linked timesheet entry belongs to another company" do
       line_item = build(:invoice_line_item, invoice:, timesheet_entry: nil)
       line_item.linked_timesheet_entries = [same_company_entry, other_company_entry]
 
+      expect_owner_state!
       expect_entry_reference_refused(line_item, attribute: :linked_timesheet_entries)
     end
 
@@ -99,12 +177,14 @@ RSpec.describe InvoiceLineItem, type: :model do
       line_item = build(:invoice_line_item, invoice:, timesheet_entry: nil)
       line_item.linked_timesheet_entries = [same_company_entry]
 
+      expect_owner_state!
       expect(line_item).to be_valid
     end
 
     it "is invalid when the direct timesheet entry belongs to another company" do
       line_item = build(:invoice_line_item, invoice:, timesheet_entry: other_company_entry)
 
+      expect_owner_state!
       expect_entry_reference_refused(line_item, attribute: :timesheet_entry)
     end
 
@@ -113,6 +193,7 @@ RSpec.describe InvoiceLineItem, type: :model do
     it "gives the same errors for a foreign or NULL-company direct entry id as for a missing id" do
       missing_line = build(:invoice_line_item, invoice:, timesheet_entry: nil)
       missing_line.timesheet_entry_id = missing_id
+      expect_owner_state!
       missing_refusal = expect_entry_reference_refused(missing_line, attribute: :timesheet_entry)
 
       [other_company_entry, null_company_entry].each do |entry|
@@ -129,6 +210,7 @@ RSpec.describe InvoiceLineItem, type: :model do
     it "gives the same errors for foreign or NULL-company linked ids as for a missing id and links nothing" do
       missing_line = build(:invoice_line_item, invoice:, timesheet_entry: nil)
       missing_line.linked_timesheet_entry_ids = [same_company_entry.id, missing_id]
+      expect_owner_state!
       missing_refusal = expect_entry_reference_refused(missing_line, attribute: :linked_timesheet_entries)
 
       [other_company_entry, null_company_entry].each do |entry|
@@ -151,13 +233,11 @@ RSpec.describe InvoiceLineItem, type: :model do
     end
 
     it "refuses an entry whose project is in the invoice's company but whose stored company_id is another company or NULL" do
-      # same_company_entry's project is in the invoice's company, so only a check
-      # on the stored column refuses these rows.
-      mislabelled_entry = same_company_entry
-      mislabelled_entry.update_column(:company_id, other_company.id)
-
-      [mislabelled_entry.reload, null_company_entry].each do |entry|
+      # mislabelled_entry's project is in the invoice's company, so only a check
+      # on the stored company refuses these rows.
+      [mislabelled_entry, null_company_entry].each do |entry|
         direct_line = build(:invoice_line_item, invoice:, timesheet_entry: entry)
+        expect_owner_state!
         expect_entry_reference_refused(direct_line, attribute: :timesheet_entry)
 
         linked_line = build(:invoice_line_item, invoice:, timesheet_entry: nil)
@@ -175,6 +255,7 @@ RSpec.describe InvoiceLineItem, type: :model do
         expect_entry_reference_refused(line, attribute: :linked_timesheet_entries)
       end
 
+      expect_owner_state!
       expect(errors_for.call(other_company_entry.id)).to eq(errors_for.call(missing_id))
     end
 
@@ -182,6 +263,7 @@ RSpec.describe InvoiceLineItem, type: :model do
       line = InvoiceLineItem.find(create(:invoice_line_item, invoice:, timesheet_entry: nil).id)
       expect(line.changed_for_autosave?).to be(false)
 
+      expect_owner_state!
       line.linked_timesheet_entry_ids = [same_company_entry.id]
 
       # Nested invoice saves validate only children that report a change, so pending ids must count as one.
@@ -190,9 +272,11 @@ RSpec.describe InvoiceLineItem, type: :model do
 
     it "marks an existing line changed when only foreign or nonexistent linked ids are assigned, so the invoice save refuses them" do
       persisted_line = create(:invoice_line_item, invoice:, timesheet_entry: nil)
+      foreign_and_missing_ids = [other_company_entry.id, missing_id]
 
       # Only the linked ids change, so no column is dirty; autosave must still pick the line up.
-      refusals = [other_company_entry.id, missing_id].map do |entry_id|
+      expect_owner_state!
+      refusals = foreign_and_missing_ids.map do |entry_id|
         reloaded_invoice = Invoice.find(invoice.id)
         line = reloaded_invoice.invoice_line_items.find { |item| item.id == persisted_line.id }
         expect { line.linked_timesheet_entry_ids = [entry_id] }.not_to raise_error
@@ -210,6 +294,7 @@ RSpec.describe InvoiceLineItem, type: :model do
       line = InvoiceLineItem.find(create(:invoice_line_item, invoice:, timesheet_entry: nil).id)
       line.linked_timesheet_entry_ids = [same_company_entry.id]
 
+      expect_owner_state!
       expect(line).to be_valid
       expect(InvoiceLineItemTimeEntry.where(invoice_line_item_id: line.id)).to be_empty
 
@@ -222,6 +307,7 @@ RSpec.describe InvoiceLineItem, type: :model do
       line = create(:invoice_line_item, invoice:, timesheet_entry: nil)
 
       line.linked_timesheet_entry_ids = ["0#{same_company_entry.id}"]
+      expect_owner_state!
       line.save!
 
       expect(line.reload.linked_timesheet_entries).to eq([same_company_entry])
@@ -229,18 +315,14 @@ RSpec.describe InvoiceLineItem, type: :model do
 
     it "clears and replaces links even when a current link no longer belongs to the invoice's company" do
       stale_entry = same_company_entry
-      replacement = create(
-        :timesheet_entry,
-        user: stale_entry.user,
-        project: stale_entry.project,
-        bill_status: "unbilled"
-      )
+      replacement = replacement_entry
       line = create(:invoice_line_item, invoice:, timesheet_entry: nil)
       create(:invoice_line_item_time_entry, invoice_line_item: line, timesheet_entry: stale_entry)
       stale_entry.update_column(:company_id, nil)
 
       line = InvoiceLineItem.find(line.id)
       line.linked_timesheet_entry_ids = [replacement.id]
+      expect_owner_state!
       expect(line.save).to be(true)
       expect(line.reload.linked_timesheet_entries).to eq([replacement])
 
@@ -257,73 +339,89 @@ RSpec.describe InvoiceLineItem, type: :model do
       # Stands for another transaction moving the entry out of the company between validation and save.
       same_company_entry.update_column(:company_id, nil)
 
+      expect_owner_state!
       expect_entry_reference_refused(line, attribute: :linked_timesheet_entries, via: :save_without_validation)
       expect(InvoiceLineItemTimeEntry.where(invoice_line_item_id: line.id)).to be_empty
     end
   end
 
   describe "callbacks" do
-    it { is_expected.to callback(:register_reservation_change).before(:destroy) }
+    it do
+      expect_owner_state!
+      is_expected.to callback(:register_reservation_change).before(:destroy)
+    end
   end
 
   describe "Associations" do
     describe "belongs to" do
-      it { is_expected.to belong_to(:invoice) }
-      it { is_expected.to belong_to(:timesheet_entry).optional(true) }
+      it do
+        expect_owner_state!
+        is_expected.to belong_to(:invoice)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to belong_to(:timesheet_entry).optional(true)
+      end
     end
 
     describe "has many" do
-      it { is_expected.to have_many(:invoice_line_item_time_entries).dependent(:destroy) }
-      it { is_expected.to have_many(:linked_timesheet_entries).through(:invoice_line_item_time_entries) }
+      it do
+        expect_owner_state!
+        is_expected.to have_many(:invoice_line_item_time_entries).dependent(:destroy)
+      end
+
+      it do
+        expect_owner_state!
+        is_expected.to have_many(:linked_timesheet_entries).through(:invoice_line_item_time_entries)
+      end
     end
   end
 
   describe "Class Methods" do
     describe ".total_cost_of_all_line_items" do
-      let(:invoice_line_item_1) { create :invoice_line_item }
-      let(:invoice_line_item_2) { create :invoice_line_item }
-      let(:invoice_line_item_3) { create :invoice_line_item }
+      let(:invoice_line_items) { line_item_spec_lines_on_owned_entries(3) }
 
       it "returns the number of hours multiplied by rate" do
-        total_cost = invoice_line_item_1.total_cost + invoice_line_item_2.total_cost + invoice_line_item_3.total_cost
+        total_cost = invoice_line_items.sum(&:total_cost)
 
+        expect_owner_state!
         expect(
-          InvoiceLineItem.where(
-            id: [
-                          invoice_line_item_1.id,
-                          invoice_line_item_2.id,
-                          invoice_line_item_3.id
-                        ]
-                    ).total_cost_of_all_line_items
+          InvoiceLineItem.where(id: invoice_line_items.map(&:id)).total_cost_of_all_line_items
         ).to be_within(0.001).of(total_cost)
       end
     end
   end
 
   describe ".hours_spent" do
-    let(:invoice_line_item) { create :invoice_line_item }
+    let(:invoice_line_item) { line_item_spec_lines_on_owned_entries(1).first }
 
     it "returns the hours spent" do
+      invoice_line_item
+      expect_owner_state!
       expect(invoice_line_item.hours_spent).to eq(invoice_line_item.quantity.to_f / 60)
       expect(invoice_line_item.hours_spent).to be_a_kind_of(Float)
     end
   end
 
   describe ".minutes_spent" do
-    let(:invoice_line_item) { create :invoice_line_item }
+    let(:invoice_line_item) { line_item_spec_lines_on_owned_entries(1).first }
 
     it "returns the hours spent" do
+      invoice_line_item
+      expect_owner_state!
       expect(invoice_line_item.minutes_spent).to eq(invoice_line_item.quantity.to_f % 60)
       expect(invoice_line_item.minutes_spent).to be_a_kind_of(Float)
     end
   end
 
   describe ".time_spent" do
-    let(:invoice_line_item) { create :invoice_line_item }
+    let(:invoice_line_item) { line_item_spec_lines_on_owned_entries(1).first }
 
     describe "when quantity is 0" do
       it "returns 0" do
         invoice_line_item.quantity = 0
+        expect_owner_state!
         expect(invoice_line_item.time_spent).to eq("00:00")
       end
     end
@@ -331,6 +429,7 @@ RSpec.describe InvoiceLineItem, type: :model do
     describe "when hours is one digit" do
       it "returns a leading zero" do
         invoice_line_item.quantity = 90
+        expect_owner_state!
         expect(invoice_line_item.time_spent).to eq("01:30")
       end
     end
@@ -338,6 +437,7 @@ RSpec.describe InvoiceLineItem, type: :model do
     describe "when minutes is one digit" do
       it "returns a leading zero" do
         invoice_line_item.quantity = 61
+        expect_owner_state!
         expect(invoice_line_item.time_spent).to eq("01:01")
       end
     end
@@ -345,15 +445,18 @@ RSpec.describe InvoiceLineItem, type: :model do
     describe "when hours and minutes are two digits" do
       it "returns no leading zeros" do
         invoice_line_item.quantity = 630
+        expect_owner_state!
         expect(invoice_line_item.time_spent).to eq("10:30")
       end
     end
   end
 
   describe ".total_cost" do
-    let(:invoice_line_item) { create :invoice_line_item }
+    let(:invoice_line_item) { line_item_spec_lines_on_owned_entries(1).first }
 
     it "returns the number of hours multiplied by rate" do
+      invoice_line_item
+      expect_owner_state!
       expect(invoice_line_item.total_cost).to eq((invoice_line_item.hours_spent * invoice_line_item.rate).round(3))
     end
   end
@@ -365,13 +468,16 @@ RSpec.describe InvoiceLineItem, type: :model do
       other_company = create(:company)
       foreign_project = create(:project, client: create(:client, company: other_company), billable: true)
       foreign_user = create(:user, current_workspace: other_company)
-      foreign_entry = create(:timesheet_entry, user: foreign_user, project: foreign_project, bill_status: "unbilled")
-      missing_id = TimesheetEntry.maximum(:id).to_i + 1_000
+      foreign_entry_id, = arrange_owned_entries([
+        { company: other_company, user: foreign_user, project: foreign_project, bill_status: "unbilled" }
+      ])
+      missing_id = line_item_spec_missing_entry_id
 
-      [missing_id, foreign_entry.id].each do |entry_id|
+      [missing_id, foreign_entry_id].each do |entry_id|
         line = build(:invoice_line_item, invoice:, timesheet_entry: nil)
         line.timesheet_entry_id = entry_id
 
+        expect_owner_state!
         expect_entry_reference_refused(line, attribute: :timesheet_entry)
         expect(InvoiceLineItem.where(invoice_id: invoice.id, timesheet_entry_id: entry_id)).to be_empty
       end

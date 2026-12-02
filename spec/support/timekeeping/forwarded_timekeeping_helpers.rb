@@ -31,6 +31,16 @@ module TimekeepingForwardingHelpers
     route_timekeeping_to_fake(fake, base_url:)
   end
 
+  # A fake for arrange_forwarded_timekeeping, or nil while
+  # TimekeepingRegressionAdapter runs: the helpers in this module then talk to
+  # the live app and never read the fake, and the adapter fails any example
+  # that builds one.
+  def forwarded_timekeeping_fake
+    return if TimekeepingRegressionAdapter.current
+
+    TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key)
+  end
+
   # The Idempotency-Key header of a request the fake recorded, matched without
   # regard to case because the HTTP client may send the name in any case.
   def forwarded_idempotency_key(request)
