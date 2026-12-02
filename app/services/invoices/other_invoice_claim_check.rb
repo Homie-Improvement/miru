@@ -17,6 +17,7 @@ module Invoices
   # projection yet, and a row lock cannot lock a row that does not exist.
   class OtherInvoiceClaimCheck
     LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))"
+    TRY_LOCK_SQL = "SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))"
 
     # Takes a transaction-scoped lock on each entry, in ascending id order so
     # two savers of overlapping entries cannot deadlock. The locks are held
@@ -31,6 +32,18 @@ module Invoices
       nil
     end
 
+    # Like lock_entries, but never waits: returns false as soon as another
+    # transaction holds one of the locks. Locks taken before that one stay
+    # held until the caller's outermost transaction ends.
+    def self.try_lock_entries(company_id, entry_ids)
+      raise ArgumentError, "company_id is required" if company_id.nil?
+
+      connection = ApplicationRecord.connection
+      entry_ids.uniq.sort.all? do |entry_id|
+        connection.select_value(ApplicationRecord.sanitize_sql_array([TRY_LOCK_SQL, lock_key(company_id, entry_id)]))
+      end
+    end
+
     def self.lock_key(company_id, entry_id)
       "invoice_entry_claim:#{company_id}:#{entry_id}"
     end
@@ -39,17 +52,28 @@ module Invoices
     # invoice claims, in the request's entry order; [] when there is none.
     # The service owns the company decision, so the entry is treated as in
     # the company here, and the reason comes from the shared decision table.
-    def conflicts(request)
+    #
+    # With wait: false the check does not wait for a lock another transaction
+    # holds, and returns nil instead of reading claims.
+    def conflicts(request, wait: true)
       return [] if request.entries.empty?
 
       ApplicationRecord.transaction do
-        self.class.lock_entries(request.company_id, request.entries)
+        next unless lock(request, wait:)
+
         claims = EntryClaims.new(request.company_id, request.entries)
         request.entries.filter_map { |entry_id| conflict_for(request, claims, entry_id) }
       end
     end
 
     private
+
+      def lock(request, wait:)
+        return self.class.try_lock_entries(request.company_id, request.entries) unless wait
+
+        self.class.lock_entries(request.company_id, request.entries)
+        true
+      end
 
       def conflict_for(request, claims, entry_id)
         result = Timekeeping::ReservationRules.prepare_outcome({

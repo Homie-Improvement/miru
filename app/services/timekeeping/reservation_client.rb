@@ -156,7 +156,8 @@ module Timekeeping
     #   through its lines or an active holding gets an on_another_invoice
     #   conflict. A live sent invoice sends no reservation, so the service
     #   cannot see those claims. This check also turns a retryable answer into
-    #   a refusal, because no retry can clear another invoice's claim.
+    #   a refusal, because no retry can clear another invoice's claim, unless
+    #   another transaction holds the claim lock of one of its entries.
     # A refusal from the service itself is answered as it is. The claim check
     # runs after the service answers, so this prepare takes no claim lock
     # before it waits on the service. A save of several invoices still holds
@@ -219,11 +220,19 @@ module Timekeeping
       # The company conflicts of an accepted answer (a retryable answer lists
       # no entries to check), then the claim conflicts of the entries the
       # company check did not already refuse.
+      #
+      # A retryable answer does not wait for a claim lock: when another
+      # transaction holds one, the answer stays retryable. A save of several
+      # invoices keeps each check's locks until it ends, so two such saves
+      # over the same entries in opposite order would otherwise each wait for
+      # the other's lock. An accepted answer must wait, because the service
+      # now holds a provisional reservation that only this check can refuse.
       def local_conflicts(request, outcome)
         accepted = OPERATION_STATES.include?(outcome.state)
         mismatches = accepted ? self.class.company_mismatches(request, outcome.entries) : []
         mismatched_ids = mismatches.pluck(:entry_id)
-        mismatches + @claim_check.conflicts(request).reject { |conflict| mismatched_ids.include?(conflict[:entry_id]) }
+        claims = @claim_check.conflicts(request, wait: accepted) || []
+        mismatches + claims.reject { |conflict| mismatched_ids.include?(conflict[:entry_id]) }
       end
 
       # The prepare answer as the service gave it, without the company and

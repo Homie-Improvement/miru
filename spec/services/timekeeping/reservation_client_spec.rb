@@ -518,6 +518,31 @@ RSpec.describe Timekeeping::ReservationClient do
       expect(outcome.conflicts).to eq([{ entry_id: request.entries.first, reason: "on_another_invoice" }])
     end
 
+    it "a retryable answer stays retryable without waiting when another transaction holds the entry's claim lock" do
+      request = tk_claim_answer_request
+      error = described_class::ERRORS.fetch("unresolved_operation")
+      reason = error["reason"] || error.dig("body", "reason")
+      key = Invoices::OtherInvoiceClaimCheck.lock_key(request.company_id, request.entries.first)
+      lock_sql = ->(function) { ApplicationRecord.sanitize_sql_array(["SELECT #{function}(hashtextextended(?, 0))", key]) }
+
+      # A second connection stands for another save that took this entry's
+      # lock earlier in its transaction and now waits on a lock this save
+      # holds. Waiting here would close that cycle; lock_timeout turns such a
+      # wait into an error instead of a hung example.
+      outcome = InvoiceOperationsRecord.with_connection do |other_connection|
+        other_connection.select_value(lock_sql.call("pg_advisory_lock"))
+        ApplicationRecord.transaction do
+          ApplicationRecord.connection.execute("SET LOCAL lock_timeout = '2s'")
+          tk_claim_answer_client(error.fetch("status"), { "reason" => reason }).prepare(request)
+        end
+      ensure
+        other_connection.select_value(lock_sql.call("pg_advisory_unlock"))
+      end
+
+      expect(outcome.state).to eq("retryable")
+      expect(outcome.conflicts).to eq([])
+    end
+
     it "a conflict refusal from the service passes through with its own conflicts" do
       request = tk_claim_answer_request
       body = { "reason" => described_class::CONFLICT_REASON,

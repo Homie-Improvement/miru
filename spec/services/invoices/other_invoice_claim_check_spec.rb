@@ -232,6 +232,28 @@ RSpec.describe Invoices::OtherInvoiceClaimCheck do
       end
     end
 
+    it "without waiting, returns nil while another transaction holds a claim lock and the conflicts once it is free" do
+      entry = claim_check_entry
+      sent = claim_check_invoice(status: :sent)
+      create(:invoice_line_item, invoice: sent, timesheet_entry_id: entry.id, rate: 100, quantity: 60)
+      claim_check_clear_holding(sent)
+      draft = claim_check_invoice
+      request = claim_check_request(draft.id, [entry.id])
+      key = described_class.lock_key(claim_check_company.id, entry.id)
+      lock_sql = ->(function) { ApplicationRecord.sanitize_sql_array(["SELECT #{function}(hashtextextended(?, 0))", key]) }
+
+      held = InvoiceOperationsRecord.with_connection do |other_connection|
+        other_connection.select_value(lock_sql.call("pg_advisory_lock"))
+        described_class.new.conflicts(request, wait: false)
+      ensure
+        other_connection.select_value(lock_sql.call("pg_advisory_unlock"))
+      end
+
+      expect(held).to be_nil
+      expect(described_class.new.conflicts(request, wait: false))
+        .to eq([{ entry_id: entry.id, reason: "on_another_invoice" }])
+    end
+
     it "returns no conflicts and runs no query for an empty entry list" do
       draft = claim_check_invoice
       request = claim_check_request(draft.id, [])
