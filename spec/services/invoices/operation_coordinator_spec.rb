@@ -268,6 +268,19 @@ RSpec.describe Invoices::OperationCoordinator, committed_data: true do
     expect(coordinator_holdings(request)).to be_empty
   end
 
+  # An aborted answer pairs with a failed intent only; beside a still-pending intent it must keep the
+  # reconciliation error, so the save fails its own intent and writes its one abort row.
+  it "raises ReconciliationRequired and records one abort row on an aborted answer while the intent is still pending" do
+    request = coordinator_request(create(:invoice))
+
+    expect { coordinator_save(coordinator_adapter(prepare: coordinator_outcome("aborted")), request) }
+      .to raise_error(Invoices::OperationErrors::ReconciliationRequired)
+
+    expect(coordinator_intent(request).state).to eq("failed")
+    expect(coordinator_rows(request).pluck(:kind)).to eq(["abort"])
+    expect(coordinator_holdings(request)).to be_empty
+  end
+
   it "writes no abort row when the intent was already failed elsewhere before the rollback" do
     request = coordinator_request(create(:invoice))
     adapter = coordinator_adapter(prepare: lambda { |_received|
