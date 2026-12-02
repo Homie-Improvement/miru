@@ -9,7 +9,7 @@ RSpec.describe Invoices::OperationErrors::PrepareRetryable do
     expect(described_class.new("claim_lock_busy").message).to eq("claim_lock_busy")
   end
 
-  context "more tests 2" do
+  context "when the error is ReconciliationRequired" do
     it "ReconciliationRequired is a StandardError outside Retryable while IntentNotPending and AdapterNotAvailable stay Retryable" do
       error = Invoices::OperationErrors::ReconciliationRequired.new
 
@@ -19,9 +19,7 @@ RSpec.describe Invoices::OperationErrors::PrepareRetryable do
       expect(Invoices::OperationErrors::IntentNotPending.new).to be_a(Invoices::OperationErrors::Retryable)
       expect(Invoices::OperationErrors::AdapterNotAvailable.new).to be_a(Invoices::OperationErrors::Retryable)
     end
-  end
 
-  context "more tests 3" do
     it "ReconciliationRequired escapes a rescue of Retryable so a retry path cannot swallow it" do
       caught_by_retry_path = false
 
