@@ -113,55 +113,55 @@ RSpec.describe "timekeeping regression command", :without_transaction do
   end
 
   context "more tests 2", :without_transaction do
-  context "with a plain .env file naming the rollback state" do
+    context "with a plain .env file naming the rollback state" do
+      # "The `switches_owner` report pass runs with no owner state even when a local `.env` sets
+      # `TIMEKEEPING_OWNER_STATE`: a spec boots the report child with a temporary `.env` holding
+      # `TIMEKEEPING_OWNER_STATE=rollback` and sees no owner state applied"
+      it "a plain .env holding TIMEKEEPING_OWNER_STATE=rollback leaves the switches_owner report pass with no owner state applied" do
+        checkout_env_files_before = Rails.root.glob(".env*").map(&:to_s).sort
+
+        status, stdout = Dir.mktmpdir("plain-dotenv-rollback-tree") do |tree|
+          TimekeepingDotenvTree.build(tree, dotenv: "TIMEKEEPING_OWNER_STATE=rollback\nTIMEKEEPING_DOTENV_PROBE=loaded\n",
+            dotenv_file: ".env")
+          expect(File.read(File.join(tree, ".env"))).to include("TIMEKEEPING_OWNER_STATE=rollback")
+          runner = TimekeepingDemo::CLI.default_regression_runner(
+            root: tree, caller_env: ENV.to_h.merge("TIMEKEEPING_DOTENV_TREE" => File.realpath(tree))
+          )
+          run_regression(runner, File.join(tree, "spec/fixtures/timekeeping_harness/dotenv_owner_state_probe.rb"))
+        end
+
+        # The probe's report-pass example asserts TimekeepingOwnerState::SELECTED is nil and its
+        # state-pass example asserts "legacy"; either failing makes the command fail.
+        expect(status).to eq(TimekeepingDemo::CLI::EX_OK), stdout
+        expect(stdout).to match(/^legacy: passed$/)
+        expect(stdout.scan(/\S*dotenv_owner_state_probe\.rb\[[\d:]+\]/).uniq.size).to eq(1), stdout
+        expect(Rails.root.glob(".env*").map(&:to_s).sort).to eq(checkout_env_files_before)
+      end
+    end
+  end
+
+  context "more tests 3", :without_transaction do
     # "The `switches_owner` report pass runs with no owner state even when a local `.env` sets
     # `TIMEKEEPING_OWNER_STATE`: a spec boots the report child with a temporary `.env` holding
     # `TIMEKEEPING_OWNER_STATE=rollback` and sees no owner state applied"
-    it "a plain .env holding TIMEKEEPING_OWNER_STATE=rollback leaves the switches_owner report pass with no owner state applied" do
+    # The probe's report-pass example asserts SELECTED is nil inside the child; a pinned state fails it.
+    it "a plain .env holding TIMEKEEPING_OWNER_STATE=rollback does not pin the switches_owner report pass to a state" do
       checkout_env_files_before = Rails.root.glob(".env*").map(&:to_s).sort
 
-      status, stdout = Dir.mktmpdir("plain-dotenv-rollback-tree") do |tree|
+      status, stdout = Dir.mktmpdir("plain-dotenv-owner-state-tree") do |tree|
         TimekeepingDotenvTree.build(tree, dotenv: "TIMEKEEPING_OWNER_STATE=rollback\nTIMEKEEPING_DOTENV_PROBE=loaded\n",
           dotenv_file: ".env")
-        expect(File.read(File.join(tree, ".env"))).to include("TIMEKEEPING_OWNER_STATE=rollback")
+        expect(File).to exist(File.join(tree, ".env"))
         runner = TimekeepingDemo::CLI.default_regression_runner(
           root: tree, caller_env: ENV.to_h.merge("TIMEKEEPING_DOTENV_TREE" => File.realpath(tree))
         )
         run_regression(runner, File.join(tree, "spec/fixtures/timekeeping_harness/dotenv_owner_state_probe.rb"))
       end
 
-      # The probe's report-pass example asserts TimekeepingOwnerState::SELECTED is nil and its
-      # state-pass example asserts "legacy"; either failing makes the command fail.
       expect(status).to eq(TimekeepingDemo::CLI::EX_OK), stdout
       expect(stdout).to match(/^legacy: passed$/)
       expect(stdout.scan(/\S*dotenv_owner_state_probe\.rb\[[\d:]+\]/).uniq.size).to eq(1), stdout
       expect(Rails.root.glob(".env*").map(&:to_s).sort).to eq(checkout_env_files_before)
     end
-  end
-  end
-
-  context "more tests 3", :without_transaction do
-  # "The `switches_owner` report pass runs with no owner state even when a local `.env` sets
-  # `TIMEKEEPING_OWNER_STATE`: a spec boots the report child with a temporary `.env` holding
-  # `TIMEKEEPING_OWNER_STATE=rollback` and sees no owner state applied"
-  # The probe's report-pass example asserts SELECTED is nil inside the child; a pinned state fails it.
-  it "a plain .env holding TIMEKEEPING_OWNER_STATE=rollback does not pin the switches_owner report pass to a state" do
-    checkout_env_files_before = Rails.root.glob(".env*").map(&:to_s).sort
-
-    status, stdout = Dir.mktmpdir("plain-dotenv-owner-state-tree") do |tree|
-      TimekeepingDotenvTree.build(tree, dotenv: "TIMEKEEPING_OWNER_STATE=rollback\nTIMEKEEPING_DOTENV_PROBE=loaded\n",
-        dotenv_file: ".env")
-      expect(File).to exist(File.join(tree, ".env"))
-      runner = TimekeepingDemo::CLI.default_regression_runner(
-        root: tree, caller_env: ENV.to_h.merge("TIMEKEEPING_DOTENV_TREE" => File.realpath(tree))
-      )
-      run_regression(runner, File.join(tree, "spec/fixtures/timekeeping_harness/dotenv_owner_state_probe.rb"))
-    end
-
-    expect(status).to eq(TimekeepingDemo::CLI::EX_OK), stdout
-    expect(stdout).to match(/^legacy: passed$/)
-    expect(stdout.scan(/\S*dotenv_owner_state_probe\.rb\[[\d:]+\]/).uniq.size).to eq(1), stdout
-    expect(Rails.root.glob(".env*").map(&:to_s).sort).to eq(checkout_env_files_before)
-  end
   end
 end

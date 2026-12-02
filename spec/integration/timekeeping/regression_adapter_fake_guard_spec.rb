@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 require "rails_helper"
 
 RSpec.describe "FakeTimekeeping guard during a live regression run" do
@@ -35,8 +37,6 @@ RSpec.describe "FakeTimekeeping guard during a live regression run" do
   end
 end
 
-require "rails_helper"
-
 RSpec.describe "FakeTimekeeping guard during a live regression run" do
   # "In the timekeeping state, no example in the regression list reaches FakeTimekeeping: every
   # Timekeeping call goes through the regression adapter to the real Timekeeping app"
@@ -49,8 +49,6 @@ RSpec.describe "FakeTimekeeping guard during a live regression run" do
       .to raise_error(StandardError, /live|regression/i) { |error| expect(error.message).not_to include(guard_live_base_url) }
   end
 end
-
-require "rails_helper"
 
 RSpec.describe "FakeTimekeeping guard during a live regression run" do
   # Fake-backed specs outside a live run depend on the fake still building, so the guard
@@ -65,8 +63,6 @@ RSpec.describe "FakeTimekeeping guard during a live regression run" do
   end
 end
 
-require "rails_helper"
-
 RSpec.describe "FakeEntryApiClient while the live regression adapter runs" do
   # "In the timekeeping state, no example in the regression list reaches FakeTimekeeping: every Timekeeping call
   # goes through the regression adapter to the real Timekeeping app"
@@ -79,8 +75,6 @@ RSpec.describe "FakeEntryApiClient while the live regression adapter runs" do
     end.to raise_error(StandardError) { |error| expect(error.message).not_to include("45992") }
   end
 end
-
-require "rails_helper"
 
 RSpec.describe "TimekeepingContract::FakeTimekeeping under the live regression adapter" do
   # "In the timekeeping state, no example in the regression list reaches FakeTimekeeping: every Timekeeping call
@@ -99,8 +93,6 @@ RSpec.describe "TimekeepingContract::FakeTimekeeping under the live regression a
     }
   end
 end
-
-require "rails_helper"
 
 RSpec.describe "TimekeepingContract::FakeTimekeeping under the live regression adapter" do
   # "In the timekeeping state, no example in the regression list reaches FakeTimekeeping: every Timekeeping call
