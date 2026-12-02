@@ -32,7 +32,11 @@ When such a save raises, for example `Invoices::OperationErrors::PrepareRetryabl
 Map the error in `ErrorHandler` with `rescue_from`. Do not rescue it inside the transaction, the coordinator or any service. Rails runs a controller `rescue_from` handler only after the exception has left the outermost transaction. By then the save has rolled back, and the `after_rollback` hook has failed the intent and written the abort row.
 
 ```ruby
-rescue_from Invoices::OperationErrors::PrepareRetryable, with: :render_prepare_retryable
+rescue_from Invoices::OperationErrors::PrepareRetryable,
+            Invoices::OperationErrors::IntentNotPending,
+            Invoices::OperationErrors::AdapterNotAvailable,
+            with: :render_retryable_save
+rescue_from Invoices::OperationErrors::ReconciliationRequired, with: :render_reconciliation_required
 ```
 
 The request spec should prove the cleanup as well as the status. Check that:
@@ -50,7 +54,7 @@ If you rescue inside the transaction, the exception never leaves it. The transac
 
 ## Evidence
 
-- In PR #639, `app/controllers/concerns/error_handler.rb` adds `render_prepare_retryable`. Its comment says Rails runs the handler only after the exception has left the invoice transaction, so the save has already rolled back and its abort cleanup has run.
+- In PR #639, `app/controllers/concerns/error_handler.rb` adds `render_prepare_retryable`. Its comment says Rails runs the handler only after the exception has left the invoice transaction, so the save has already rolled back and its abort cleanup has run. PR #643 later renamed it `render_retryable_save` and added `render_reconciliation_required`, both mapped the same way.
 - `spec/requests/api/v1/invoices/prepare_retryable_response_spec.rb` holds the claim lock on a second connection and sends a create. It then checks:
   - `Invoice.count` is unchanged
   - `InvoiceOperationIntent` states equal `["failed"]`
