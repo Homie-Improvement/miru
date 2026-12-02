@@ -218,9 +218,19 @@ module Timekeeping
     # a draft and a sent invoice saving the same entry at once cannot both
     # miss each other's claim. The lock lasts until the invoice transaction
     # ends.
+    #
+    # It never waits for a claim lock. A save keeps every claim lock an earlier
+    # prepare or admit took, so two saves over the same entries in opposite
+    # order would otherwise each wait for the other's lock. When another
+    # transaction holds one, admit answers retryable with
+    # CLAIM_LOCK_BUSY_REASON; the boundary raises on it, so the save rolls
+    # back and releases every lock it took. The verdict itself comes from
+    # LegacyReservations#admit, which the claim list read here does not
+    # replace.
     def admit(request)
       ApplicationRecord.transaction do
-        Invoices::OtherInvoiceClaimCheck.lock_entries(request.company_id, request.entries)
+        next retryable(CLAIM_LOCK_BUSY_REASON) if @claim_check.conflicts(request, wait: false).nil?
+
         Invoices::LegacyReservations.new.admit(request)
       end
     end
