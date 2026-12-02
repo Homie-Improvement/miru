@@ -37,6 +37,10 @@ module TimekeepingRegressionAdapter
   # put the earlier connection policy back exactly.
   WEBMOCK_SETTINGS = %i[allow_net_connect allow_localhost allow net_http_connect_on_start].freeze
   PASSWORD_BREACH_LOOKUP = %r{\Ahttps://api\.pwnedpasswords\.com/range/}
+  BROWSER_SPEC_TYPES = %i[system feature].freeze
+  # The one HTTP request the browser driver sends to the browser it launched;
+  # the DevTools session itself runs over a websocket WebMock does not see.
+  BROWSER_DEVTOOLS_DISCOVERY = %r{\Ahttp://127\.0\.0\.1:\d+/json/version\z}
 
   class << self
     # The running TimekeepingLiveInstance, or nil when the adapter is not running.
@@ -82,7 +86,7 @@ module TimekeepingRegressionAdapter
     def prepare_example!(example)
       return unless current
 
-      WebMock.disable_net_connect!(allow: [@allowed_address])
+      WebMock.disable_net_connect!(allow: [@allowed_address, *browser_test_server_addresses(example)])
       VCR.turn_off! unless example.metadata[:vcr] || VCR.current_cassette
       stub_password_breach_lookup
       TimekeepingDatabaseReset.reset!(OWNER_STATE, env: { DATABASE_URL_KEY => @database_url })
@@ -100,6 +104,18 @@ module TimekeepingRegressionAdapter
     end
 
     private
+
+      # A system or feature spec drives the monolith through Capybara's test
+      # server in this process, and Capybara checks over HTTP that the server
+      # is up before the first visit. The browser driver also asks the local
+      # browser it started for its DevTools address, on a port it picks at
+      # launch. Both are the test's own processes, not another service, so
+      # they are the only other addresses such an example may reach.
+      def browser_test_server_addresses(example)
+        return [] unless BROWSER_SPEC_TYPES.include?(example.metadata[:type])
+
+        ["#{Capybara.server_host}:#{Capybara.server_port}", BROWSER_DEVTOOLS_DISCOVERY]
+      end
 
       # devise-pwned_password looks every new password up on the internet when
       # a user is saved. With VCR off that lookup is no longer let through, so
