@@ -2,7 +2,10 @@
 
 require "rails_helper"
 
-RSpec.describe Reports::TimeEntries::DownloadService do
+# The entries are arranged in the store that owns them in the selected owner
+# state; the report reads their projection rows. The live Timekeeping app reads
+# company, user and project rows on its own connections, so the rows are committed.
+RSpec.describe Reports::TimeEntries::DownloadService, committed_data: true do
   let(:company) { create(:company) }
   let(:client) { create(:client, :with_logo, company:) }
   let(:project) { create(:project, client:) }
@@ -13,10 +16,12 @@ RSpec.describe Reports::TimeEntries::DownloadService do
 
   before do
     create_list(:user, 12)
-    User.all.each do | user |
+    entry_rows = User.all.map do |user|
       create(:employment, company:, user:)
-      create(:timesheet_entry, project:, user:)
+      { company:, user:, project:, duration: 480.0, note: "Did that", work_date: Date.current,
+        bill_status: "non_billable" }
     end
+    arrange_owned_entries(entry_rows)
   end
 
   describe "#process" do
@@ -29,6 +34,7 @@ RSpec.describe Reports::TimeEntries::DownloadService do
     }
 
     it "Fetches all the users data" do
+      expect_owner_state!
       subject.process
       data = subject.reports
       all_users_with_name = User.all.map(&:full_name).sort
@@ -36,6 +42,7 @@ RSpec.describe Reports::TimeEntries::DownloadService do
     end
 
     it "generates CSV report" do
+      expect_owner_state!
       data = subject.process
       expect(data).to include(csv_headers)
     end
@@ -48,6 +55,7 @@ RSpec.describe Reports::TimeEntries::DownloadService do
       allow(Reports::GeneratePdf).to receive(:new).with(:time_entries, anything, company).and_return(pdf_generator)
       allow(pdf_generator).to receive(:process).and_return("PDF content")
 
+      expect_owner_state!
       result = service.process
       expect(result).to eq("PDF content")
     end

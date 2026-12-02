@@ -2,7 +2,13 @@
 
 require "rails_helper"
 
-RSpec.describe Analytics::TeamProductivityAnalytics do
+# The entries are arranged in the store that owns them in the selected owner
+# state, all in one call before the first invoice line: in the timekeeping state
+# a later arrangement reloads the live store and would drop the reservations the
+# lines made. The analytics read the entries' projection rows. The live
+# Timekeeping app reads company, user and project rows on its own connections,
+# so the rows are committed.
+RSpec.describe Analytics::TeamProductivityAnalytics, committed_data: true do
   describe "#process" do
     let(:company) { create(:company, base_currency: "USD", working_days: "5", working_hours: "40") }
     let(:client) { create(:client, company:) }
@@ -17,29 +23,15 @@ RSpec.describe Analytics::TeamProductivityAnalytics do
       create(:employment, company:, user: first_user, joined_at: Date.new(2026, 1, 1), resigned_at: nil)
       create(:employment, company:, user: second_user, joined_at: Date.new(2026, 1, 1), resigned_at: nil)
 
-      billable_entry_one = create(
-        :timesheet_entry,
-        user: first_user,
-        project: billable_project,
-        duration: 240,
-        work_date: period_start,
-        bill_status: :unbilled
-      )
-      billable_entry_two = create(
-        :timesheet_entry,
-        user: first_user,
-        project: billable_project,
-        duration: 120,
-        work_date: period_start + 1.day,
-        bill_status: :unbilled
-      )
-      create(
-        :timesheet_entry,
-        user: first_user,
-        project: internal_project,
-        duration: 120,
-        work_date: period_start + 2.days,
-        bill_status: :non_billable
+      billable_entry_one_id, billable_entry_two_id, = arrange_owned_entries(
+        [
+          { company:, user: first_user, project: billable_project, duration: 240, work_date: period_start,
+            bill_status: "unbilled" },
+          { company:, user: first_user, project: billable_project, duration: 120, work_date: period_start + 1.day,
+            bill_status: "unbilled" },
+          { company:, user: first_user, project: internal_project, duration: 120, work_date: period_start + 2.days,
+            bill_status: "non_billable" }
+        ]
       )
 
       invoice = create(
@@ -53,11 +45,14 @@ RSpec.describe Analytics::TeamProductivityAnalytics do
         amount_due: 600,
         base_currency_amount: 600
       )
-      create(:invoice_line_item, invoice:, timesheet_entry: billable_entry_one, quantity: 240, rate: 100, date: period_start)
-      create(:invoice_line_item, invoice:, timesheet_entry: billable_entry_two, quantity: 120, rate: 20, date: period_start + 1.day)
+      create(:invoice_line_item, invoice:, timesheet_entry_id: billable_entry_one_id, quantity: 240, rate: 100,
+        date: period_start)
+      create(:invoice_line_item, invoice:, timesheet_entry_id: billable_entry_two_id, quantity: 120, rate: 20,
+        date: period_start + 1.day)
     end
 
     it "returns team productivity summary and per-member metrics" do
+      expect_owner_state!
       result = described_class.new(company:, from: period_start, to: period_end).process
 
       expect(result[:summary]).to include(
@@ -95,6 +90,7 @@ RSpec.describe Analytics::TeamProductivityAnalytics do
     end
 
     it "supports filtering to selected users" do
+      expect_owner_state!
       result = described_class.new(company:, from: period_start, to: period_end, user_ids: [first_user.id]).process
 
       expect(result[:summary][:team_size]).to eq(1)
@@ -106,6 +102,7 @@ RSpec.describe Analytics::TeamProductivityAnalytics do
       create(:employment, company:, user: client_portal_user, joined_at: Date.new(2026, 1, 1), resigned_at: nil)
       client_portal_user.add_role(:client, company)
 
+      expect_owner_state!
       result = described_class.new(company:, from: period_start, to: period_end).process
 
       expect(result[:members].pluck(:user_id)).not_to include(client_portal_user.id)
@@ -127,19 +124,15 @@ RSpec.describe Analytics::TeamProductivityAnalytics do
     before do
       create(:employment, company:, user:, joined_at: Date.new(2026, 1, 1), resigned_at: nil)
 
-      5.times do |offset|
-        create(
-          :timesheet_entry,
-          user:,
-          project:,
-          duration: 8.0,
-          work_date: period_start + offset.days,
-          bill_status: :unbilled
-        )
-      end
+      arrange_owned_entries(
+        Array.new(5) do |offset|
+          { company:, user:, project:, duration: 8.0, work_date: period_start + offset.days, bill_status: "unbilled" }
+        end
+      )
     end
 
     it "normalizes hourly durations before calculating utilization" do
+      expect_owner_state!
       result = described_class.new(company:, from: period_start, to: period_end).process
 
       expect(result[:summary]).to include(
