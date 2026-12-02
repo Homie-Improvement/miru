@@ -681,7 +681,7 @@ end
 # The admin examples that send time entries. The live Timekeeping app reads
 # company and project rows on its own database connections, so these rows must
 # be committed, which the let_it_be rows of the first group never are.
-RSpec.describe "Api::V1::Invoices#create", type: :request, committed_data: true do
+RSpec.describe "Api::V1::Invoices#create with committed time entries", type: :request, committed_data: true do
   let(:company) { create(:company, :with_logo, base_currency: "USD") }
   let(:client) { create(:client, company:) }
   let(:user) { create(:user, email: "invoice-create-admin@example.com", current_workspace_id: company.id) }
@@ -864,18 +864,21 @@ RSpec.describe "Api::V1::Invoices#create timesheet entry company scope", type: :
     ])
   end
   let(:own_entry_id) { scope_entry_ids.first }
-  let(:foreign_entry_id) { scope_entry_ids.last }
+  let(:foreign_entry) { owned_entry(scope_entry_ids.last) }
+  let(:foreign_entry_id) { foreign_entry.fetch("id") }
   # entries.company_id is NOT NULL in Timekeeping and in the prepared store, so an entry with no
   # company can exist only as a timesheet_entries row. It is arranged in the legacy store in every
   # state, so in the timekeeping and rollback states this case does not reach the owning store.
-  let!(:null_company_entry_id) do
+  let!(:null_company_entry) do
     entry_id, = arrange_owned_entries(
       [company_scope_row(company: scope_company, user: scope_admin, project: scope_project)], state: "legacy"
     )
+    entry = TimesheetEntry.unscoped.find(entry_id)
     # update_column skips the save callback that would refill company_id from the project.
-    TimesheetEntry.unscoped.find(entry_id).update_column(:company_id, nil)
-    entry_id
+    entry.update_column(:company_id, nil)
+    entry
   end
+  let(:null_company_entry_id) { null_company_entry.id }
   # Absent from the owning store and from timesheet_entries, so no state can find it.
   let(:missing_id) do
     known_ids = owned_entries(include_discarded: true).pluck("id") << TimesheetEntry.unscoped.maximum(:id).to_i
@@ -889,7 +892,7 @@ RSpec.describe "Api::V1::Invoices#create timesheet entry company scope", type: :
   # Every example compares against this seeded state. If the setup drifts, the examples fail here
   # instead of passing on two trivially equal responses.
   before do
-    expect(owned_entry(foreign_entry_id)["company_id"]).to eq(other_company.id)
+    expect(foreign_entry["company_id"]).to eq(other_company.id)
     expect(TimesheetEntry.unscoped.find(null_company_entry_id).company_id).to be_nil
     expect(owned_entries(include_discarded: true).pluck("id")).not_to include(missing_id)
     expect(TimesheetEntry.unscoped.exists?(missing_id)).to be(false)

@@ -4,7 +4,7 @@ require "rails_helper"
 
 # "In the timekeeping state, no example in the regression list reaches FakeTimekeeping: every Timekeeping call
 # goes through the regression adapter to the real Timekeeping app"
-RSpec.describe "FakeTimekeeping guard during a live regression run" do
+RSpec.describe "FakeTimekeeping guard during a live regression run", committed_data: true do
   it "building a FakeTimekeeping during a live run raises an error that carries no live URL, database URL or signing key" do
     live_url = "http://live-guard-secret-host.test:4917"
     database_url = "postgres://guard_user:guard-db-password@127.0.0.1/timekeeping_guard_test"
