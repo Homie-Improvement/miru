@@ -53,13 +53,18 @@ module Invoices
     # The service owns the company decision, so the entry is treated as in
     # the company here, and the reason comes from the shared decision table.
     #
-    # With wait: false the check does not wait for a lock another transaction
-    # holds, and returns nil instead of reading claims.
-    def conflicts(request, wait: true)
+    # The check never waits for a lock another transaction holds: it returns
+    # nil instead of reading claims. Waiting here deadlocks a save that checks
+    # several invoices' entries in one transaction.
+    #
+    # It takes no keywords. A caller that still passes the removed wait:
+    # keyword gets an error naming that keyword, not a bare argument count.
+    def conflicts(request, **unknown_keywords)
+      raise ArgumentError, "unknown keyword: #{unknown_keywords.keys.map(&:inspect).join(', ')}" if unknown_keywords.any?
       return [] if request.entries.empty?
 
       ApplicationRecord.transaction do
-        next unless lock(request, wait:)
+        next unless self.class.try_lock_entries(request.company_id, request.entries)
 
         claims = EntryClaims.new(request.company_id, request.entries)
         request.entries.filter_map { |entry_id| conflict_for(request, claims, entry_id) }
@@ -67,13 +72,6 @@ module Invoices
     end
 
     private
-
-      def lock(request, wait:)
-        return self.class.try_lock_entries(request.company_id, request.entries) unless wait
-
-        self.class.lock_entries(request.company_id, request.entries)
-        true
-      end
 
       def conflict_for(request, claims, entry_id)
         result = Timekeeping::ReservationRules.prepare_outcome({
