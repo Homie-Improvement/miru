@@ -32,6 +32,7 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
       }
 
       it "creates invoice successfully" do
+        expect_owner_state!
         send_request :post, api_v1_invoices_path(invoice:), headers: auth_headers(user)
         expect(response).to have_http_status(:ok)
         expected_attrs =
@@ -56,6 +57,7 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
           us_taxpayer_id: "US-TIN-1234"
         )
 
+        expect_owner_state!
         send_request :post, api_v1_invoices_path(
           invoice: {
             client_id: client.id,
@@ -113,6 +115,7 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
           }
         end
 
+        expect_owner_state!
         send_request :post, api_v1_invoices_path(
           invoice: invoice_params.call("INV-ZERO-RATE-001", 0)
         ), headers: auth_headers(user)
@@ -130,50 +133,8 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
         expect(response.body).to include("greater than or equal to 0")
       end
 
-      it "creates aggregate invoice line items linked to multiple timesheet entries" do
-        project = create(:project, client:, name: "Platform Build", billable: true)
-        entries = create_list(
-          :timesheet_entry,
-          2,
-          user:,
-          project:,
-          bill_status: :unbilled,
-          locked: false,
-          work_date: Date.current
-        )
-
-        send_request :post, api_v1_invoices_path(
-          invoice: {
-            client_id: client.id,
-            invoice_number: "INV-AGGREGATE-001",
-            issue_date: Date.current.iso8601,
-            due_date: 30.days.from_now.to_date.iso8601,
-            status: "draft",
-            currency: company.base_currency,
-            invoice_line_items_attributes: [
-              {
-                name: project.name,
-                description: "Aggregated project work",
-                date: Date.current.iso8601,
-                rate: 100,
-                quantity: entries.sum(&:duration),
-                linked_timesheet_entry_ids: entries.map(&:id)
-              }
-            ]
-          }), headers: auth_headers(user)
-
-        expect(response).to have_http_status(:ok)
-
-        invoice = Invoice.find_by!(invoice_number: "INV-AGGREGATE-001")
-        line_item = invoice.invoice_line_items.last
-
-        expect(line_item.name).to eq("Platform Build")
-        expect(line_item.timesheet_entry_id).to be_nil
-        expect(line_item.linked_timesheet_entry_ids).to match_array(entries.map(&:id))
-        expect(entries.map { |entry| entry.reload.locked }).to all(be(true))
-      end
-
       it "calculates invoice totals from line items, discount, and tax" do
+        expect_owner_state!
         send_request :post, api_v1_invoices_path(
           invoice: {
             client_id: client.id,
@@ -215,6 +176,7 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
         cgst = create(:tax_configuration, company:, name: "CGST", calculation_method: "percentage", value: 9)
         sgst = create(:tax_configuration, company:, name: "SGST", calculation_method: "percentage", value: 9)
 
+        expect_owner_state!
         send_request :post, api_v1_invoices_path(
           invoice: {
             client_id: client.id,
@@ -256,6 +218,7 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
           .with("EUR", company.base_currency, kind_of(Date))
           .and_return(1.2)
 
+        expect_owner_state!
         send_request :post, api_v1_invoices_path(
           invoice: {
             client_id: client.id,
@@ -290,6 +253,7 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
         other_company = create(:company)
         other_client = create(:client, company: other_company)
 
+        expect_owner_state!
         expect do
           send_request :post, api_v1_invoices_path(
             invoice: {
@@ -330,6 +294,7 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
           [eur_client, "INV-EUR-002", "EUR", 360.0],
           [inr_client, "INV-INR-001", "INR", 3.6]
         ].each do |invoice_client, invoice_number, currency_code, expected_base_amount|
+          expect_owner_state!
           send_request :post, api_v1_invoices_path(
             invoice: {
               client_id: invoice_client.id,
@@ -362,50 +327,9 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
         ).to eq(["EUR", "INR", "USD"])
       end
 
-      it "rejects timesheet entries from another company" do
-        other_company = create(:company)
-        other_client = create(:client, company: other_company)
-        other_project = create(:project, client: other_client)
-        other_user = create(
-          :user,
-          email: "invoice-create-other-company@example.com",
-          current_workspace_id: other_company.id
-        )
-        create(:employment, company: other_company, user: other_user)
-        other_timesheet_entry = create(
-          :timesheet_entry,
-          user: other_user,
-          project: other_project,
-          work_date: Date.current,
-          duration: 60
-        )
-
-        send_request :post, api_v1_invoices_path(
-          invoice: {
-            client_id: client.id,
-            invoice_number: "INV-CROSS-WORKSPACE-001",
-            issue_date: Date.current.iso8601,
-            due_date: 30.days.from_now.to_date.iso8601,
-            status: "draft",
-            currency: company.base_currency,
-            invoice_line_items_attributes: [
-              {
-                name: "Cross workspace entry",
-                description: "Should fail",
-                date: other_timesheet_entry.work_date.iso8601,
-                rate: 100,
-                quantity: 60,
-                timesheet_entry_id: other_timesheet_entry.id
-              }
-            ]
-          }), headers: auth_headers(user)
-
-        expect(response).to have_http_status(:unprocessable_content)
-        expect(response.body).to include("not found")
-      end
-
       context "when client doesn't exist" do
         it "throws 404" do
+          expect_owner_state!
           send_request :post, api_v1_invoices_path(
             invoice: {
               client_id: 100000,
@@ -425,6 +349,10 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
       create(:employment, company:, user:)
       user.add_role :employee, company
       sign_in user
+    end
+
+    it "is not be permitted to generate an invoice" do
+      expect_owner_state!
       send_request :post, api_v1_invoices_path(
         invoice: attributes_for(
           :invoice,
@@ -439,9 +367,7 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
           }
         )
       ), headers: auth_headers(user)
-    end
 
-    it "is not be permitted to generate an invoice" do
       expect(response).to have_http_status(:forbidden)
     end
   end
@@ -451,6 +377,10 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
       create(:employment, company:, user:)
       user.add_role :book_keeper, company
       sign_in user
+    end
+
+    it "is not be permitted to generate an invoice" do
+      expect_owner_state!
       send_request :post, api_v1_invoices_path(
         invoice: attributes_for(
           :invoice,
@@ -465,15 +395,14 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
           }
         )
       ), headers: auth_headers(user)
-    end
 
-    it "is not be permitted to generate an invoice" do
       expect(response).to have_http_status(:forbidden)
     end
   end
 
   context "when unauthenticated" do
     it "is not be permitted to generate an invoice" do
+      expect_owner_state!
       send_request :post, api_v1_invoices_path(
         invoice: attributes_for(
           :invoice,
@@ -488,7 +417,8 @@ RSpec.describe "Api::V1::Invoices#create", type: :request do
 end
 
 # Generated by Descant: acceptance tests.
-RSpec.describe "Api::V1::Invoices#create of a sent invoice keeps its entries unlocked", type: :request do
+RSpec.describe "Api::V1::Invoices#create of a sent invoice keeps its entries unlocked", type: :request,
+  committed_data: true do
   let(:sent_create_company) { create(:company, base_currency: "USD") }
   let(:sent_create_client) { create(:client, company: sent_create_company) }
   let(:sent_create_admin) { create(:user, current_workspace_id: sent_create_company.id) }
@@ -503,9 +433,11 @@ RSpec.describe "Api::V1::Invoices#create of a sent invoice keeps its entries unl
   # Saving a sent invoice keeps today's lock behaviour: only draft saves lock their entries,
   # so the seeded legacy "unlocked links" stay as they are.
   it "creating a sent invoice with direct and grouped entries leaves them unlocked and writes no intent" do
-    direct_entry, grouped_entry = create_list(:timesheet_entry, 2, user: sent_create_admin, project: sent_create_project,
-      bill_status: :unbilled, locked: false, work_date: Date.current, duration: 60)
+    row = { company: sent_create_company, user: sent_create_admin, project: sent_create_project,
+            bill_status: "unbilled", locked: false, work_date: Date.current, duration: 60 }
+    direct_entry_id, grouped_entry_id = arrange_owned_entries([row, row])
 
+    expect_owner_state!
     expect do
       send_request :post, api_v1_invoices_path, params: {
         invoice: {
@@ -517,20 +449,21 @@ RSpec.describe "Api::V1::Invoices#create of a sent invoice keeps its entries unl
           currency: sent_create_company.base_currency,
           invoice_line_items_attributes: [
             { name: "Direct", description: "d", date: Date.current.iso8601, rate: 100, quantity: 60,
-              timesheet_entry_id: direct_entry.id },
+              timesheet_entry_id: direct_entry_id },
             { name: "Grouped", description: "g", date: Date.current.iso8601, rate: 100, quantity: 60,
-              linked_timesheet_entry_ids: [grouped_entry.id] }
+              linked_timesheet_entry_ids: [grouped_entry_id] }
           ]
         }
       }, headers: auth_headers(sent_create_admin)
     end.not_to change(InvoiceOperationIntent, :count)
 
     expect(response).to have_http_status(:ok)
-    expect([direct_entry.reload.locked, grouped_entry.reload.locked]).to eq([false, false])
+    expect([direct_entry_id, grouped_entry_id].map { |id| owned_entry(id)["locked"] }).to eq([false, false])
   end
 end
 
-RSpec.describe "Api::V1::Invoices#create over an unlocked sent invoice's entry", type: :request do
+RSpec.describe "Api::V1::Invoices#create over an unlocked sent invoice's entry", type: :request,
+  committed_data: true do
   let(:unlocked_link_company) { create(:company, base_currency: "USD") }
   let(:unlocked_link_client) { create(:client, company: unlocked_link_company) }
   let(:unlocked_link_admin) { create(:user, current_workspace_id: unlocked_link_company.id) }
@@ -545,16 +478,18 @@ RSpec.describe "Api::V1::Invoices#create over an unlocked sent invoice's entry",
   # "a second kept invoice on the same entry fails with \"entry is on another invoice\""
   # The sent invoice never locked its entries and has no holding: its lines alone must block a second invoice.
   it "creating a draft with an entry on an unlocked sent invoice with no holding is refused" do
-    direct_entry, grouped_entry = create_list(:timesheet_entry, 2, user: unlocked_link_admin,
-      project: unlocked_link_project, bill_status: :unbilled, locked: false, work_date: Date.current, duration: 60)
+    row = { company: unlocked_link_company, user: unlocked_link_admin, project: unlocked_link_project,
+            bill_status: "unbilled", locked: false, work_date: Date.current, duration: 60 }
+    direct_entry_id, grouped_entry_id = arrange_owned_entries([row, row])
     sent = create(:invoice, company: unlocked_link_company, client: unlocked_link_client, status: :sent)
-    create(:invoice_line_item, invoice: sent, timesheet_entry: direct_entry, rate: 100, quantity: 60)
+    create(:invoice_line_item, invoice: sent, timesheet_entry_id: direct_entry_id, rate: 100, quantity: 60)
     aggregate = create(:invoice_line_item, invoice: sent, timesheet_entry: nil, rate: 100, quantity: 60)
-    create(:invoice_line_item_time_entry, invoice_line_item: aggregate, timesheet_entry: grouped_entry)
+    create(:invoice_line_item_time_entry, invoice_line_item: aggregate, timesheet_entry_id: grouped_entry_id)
     InvoiceEntryHolding.where(company_id: unlocked_link_company.id, invoice_id: sent.id).delete_all
-    TimesheetEntry.where(id: [direct_entry.id, grouped_entry.id]).update_all(locked: false)
+    expect([direct_entry_id, grouped_entry_id].map { |id| owned_entry(id)["locked"] }).to eq([false, false])
 
-    [direct_entry, grouped_entry].each_with_index do |entry, index|
+    [direct_entry_id, grouped_entry_id].each_with_index do |entry_id, index|
+      expect_owner_state!
       expect do
         send_request :post, api_v1_invoices_path, params: {
           invoice: {
@@ -566,7 +501,7 @@ RSpec.describe "Api::V1::Invoices#create over an unlocked sent invoice's entry",
             currency: unlocked_link_company.base_currency,
             invoice_line_items_attributes: [
               { name: "Dup", description: "dup", date: Date.current.iso8601, rate: 100, quantity: 60,
-                linked_timesheet_entry_ids: [entry.id] }
+                linked_timesheet_entry_ids: [entry_id] }
             ]
           }
         }, headers: auth_headers(unlocked_link_admin)
@@ -574,12 +509,12 @@ RSpec.describe "Api::V1::Invoices#create over an unlocked sent invoice's entry",
 
       expect(response).to have_http_status(:unprocessable_content)
       expect(response.body).to include("entry is on another invoice")
-      expect(entry.reload.locked).to be(false)
+      expect(owned_entry(entry_id)["locked"]).to be(false)
     end
   end
 end
 
-RSpec.describe "Api::V1::Invoices#create with nested entry lines", type: :request do
+RSpec.describe "Api::V1::Invoices#create with nested entry lines", type: :request, committed_data: true do
   let(:nested_once_company) { create(:company, base_currency: "USD") }
   let(:nested_once_client) { create(:client, company: nested_once_company) }
   let(:nested_once_admin) { create(:user, current_workspace_id: nested_once_company.id) }
@@ -593,9 +528,13 @@ RSpec.describe "Api::V1::Invoices#create with nested entry lines", type: :reques
 
   # "Nested `invoice_line_items_attributes` on create or update produce exactly one operation per request."
   it "a nested draft create with two entry lines writes exactly one intent and locks both entries" do
-    first_entry, second_entry = create_list(:timesheet_entry, 2, user: nested_once_admin, project: nested_once_project,
-      bill_status: :unbilled, locked: false, work_date: Date.current, duration: 60)
+    row = { company: nested_once_company, user: nested_once_admin, project: nested_once_project,
+            bill_status: "unbilled", locked: false, work_date: Date.current, duration: 60 }
+    entry_ids = arrange_owned_entries([row, row])
+    first_entry_id, second_entry_id = entry_ids
+    expect(entry_ids.map { |id| owned_entry(id)["locked"] }).to eq([false, false])
 
+    expect_owner_state!
     expect do
       send_request :post, api_v1_invoices_path, params: {
         invoice: {
@@ -607,9 +546,9 @@ RSpec.describe "Api::V1::Invoices#create with nested entry lines", type: :reques
           currency: nested_once_company.base_currency,
           invoice_line_items_attributes: [
             { name: "One", description: "1", date: Date.current.iso8601, rate: 100, quantity: 60,
-              timesheet_entry_id: first_entry.id },
+              timesheet_entry_id: first_entry_id },
             { name: "Two", description: "2", date: Date.current.iso8601, rate: 100, quantity: 60,
-              linked_timesheet_entry_ids: [second_entry.id] }
+              linked_timesheet_entry_ids: [second_entry_id] }
           ]
         }
       }, headers: auth_headers(nested_once_admin)
@@ -618,11 +557,12 @@ RSpec.describe "Api::V1::Invoices#create with nested entry lines", type: :reques
     expect(response).to have_http_status(:ok)
     invoice = Invoice.find_by!(invoice_number: "INV-NESTED-ONCE-001")
     expect(InvoiceOperationIntent.where(invoice_id: invoice.id).count).to eq(1)
-    expect([first_entry.reload.locked, second_entry.reload.locked]).to eq([true, true])
+    expect(entry_ids.map { |id| owned_entry(id)["locked"] }).to eq([true, true])
   end
 end
 
-RSpec.describe "Api::V1::Invoices#create of a sent invoice over a kept draft's entry", type: :request do
+RSpec.describe "Api::V1::Invoices#create of a sent invoice over a kept draft's entry", type: :request,
+  committed_data: true do
   let(:sent_conflict_company) { create(:company, base_currency: "USD") }
   let(:sent_conflict_client) { create(:client, company: sent_conflict_company) }
   let(:sent_conflict_admin) { create(:user, current_workspace_id: sent_conflict_company.id) }
@@ -637,13 +577,16 @@ RSpec.describe "Api::V1::Invoices#create of a sent invoice over a kept draft's e
   # "a second kept invoice on the same entry fails with \"entry is on another invoice\""
   # Scenario: the caller picks status "sent", which changes no locks, to slip an entry past the conflict check.
   it "refuses a sent invoice created over the API with an entry already on a kept draft and writes nothing" do
-    entry = create(:timesheet_entry, user: sent_conflict_admin, project: sent_conflict_project,
-      bill_status: :unbilled, locked: false, work_date: Date.current, duration: 60)
+    entry_id, = arrange_owned_entries([
+      { company: sent_conflict_company, user: sent_conflict_admin, project: sent_conflict_project,
+        bill_status: "unbilled", locked: false, work_date: Date.current, duration: 60 }
+    ])
     draft = create(:invoice, company: sent_conflict_company, client: sent_conflict_client)
-    create(:invoice_line_item, invoice: draft, timesheet_entry: entry, rate: 100, quantity: 60)
-    expect(entry.reload.locked).to be(true)
+    create(:invoice_line_item, invoice: draft, timesheet_entry_id: entry_id, rate: 100, quantity: 60)
+    expect(owned_entry(entry_id)["locked"]).to be(true)
     intents_before = InvoiceOperationIntent.where(company_id: sent_conflict_company.id).count
 
+    expect_owner_state!
     expect do
       send_request :post, api_v1_invoices_path(
         invoice: {
@@ -655,7 +598,7 @@ RSpec.describe "Api::V1::Invoices#create of a sent invoice over a kept draft's e
           currency: sent_conflict_company.base_currency,
           invoice_line_items_attributes: [
             { name: "Work", description: "Work", date: Date.current.iso8601, rate: 100, quantity: 60,
-              timesheet_entry_id: entry.id }
+              timesheet_entry_id: entry_id }
           ]
         }), headers: auth_headers(sent_conflict_admin)
     end.not_to change(Invoice, :count)
@@ -665,8 +608,8 @@ RSpec.describe "Api::V1::Invoices#create of a sent invoice over a kept draft's e
     expect(response.body).not_to include(draft.invoice_number)
     expect(response.body).not_to include("\"#{draft.id}\"")
     expect(Invoice.exists?(invoice_number: "INV-SENT-CONFLICT-001")).to be(false)
-    expect(entry.reload.locked).to be(true)
-    expect(draft.reload.invoice_line_items.pluck(:timesheet_entry_id)).to eq([entry.id])
+    expect(owned_entry(entry_id)["locked"]).to be(true)
+    expect(draft.reload.invoice_line_items.pluck(:timesheet_entry_id)).to eq([entry_id])
     expect(InvoiceOperationIntent.where(company_id: sent_conflict_company.id).count).to eq(intents_before)
   end
 end
@@ -688,12 +631,16 @@ RSpec.describe "Api::V1::Invoices#create refused over a kept invoice's entry", t
   # Scenario: the abort row is delivered inline, then again by the worker and the recovery sweep.
   # None of those deliveries may unlock the entry the kept invoice still holds.
   it "keeps the other invoice's entry locked when the abort of a refused create is delivered again" do
-    entry = create(:timesheet_entry, user: abort_replay_admin, project: abort_replay_project,
-      bill_status: :unbilled, locked: false, work_date: Date.current, duration: 60)
+    entry_id, = arrange_owned_entries([
+      { company: abort_replay_company, user: abort_replay_admin, project: abort_replay_project,
+        bill_status: "unbilled", locked: false, work_date: Date.current, duration: 60 }
+    ])
     kept = create(:invoice, company: abort_replay_company, client: abort_replay_client)
-    create(:invoice_line_item, invoice: kept, timesheet_entry: entry, rate: 100, quantity: 60)
+    create(:invoice_line_item, invoice: kept, timesheet_entry_id: entry_id, rate: 100, quantity: 60)
     holding_before = InvoiceEntryHolding.find_by(company_id: abort_replay_company.id, invoice_id: kept.id).attributes
+    expect(owned_entry(entry_id)["locked"]).to be(true)
 
+    expect_owner_state!
     send_request :post, api_v1_invoices_path(
       invoice: {
         client_id: abort_replay_client.id,
@@ -704,7 +651,7 @@ RSpec.describe "Api::V1::Invoices#create refused over a kept invoice's entry", t
         currency: abort_replay_company.base_currency,
         invoice_line_items_attributes: [
           { name: "Work", description: "Work", date: Date.current.iso8601, rate: 100, quantity: 60,
-            linked_timesheet_entry_ids: [entry.id] }
+            linked_timesheet_entry_ids: [entry_id] }
         ]
       }), headers: auth_headers(abort_replay_admin)
 
@@ -724,10 +671,108 @@ RSpec.describe "Api::V1::Invoices#create refused over a kept invoice's entry", t
     DeliverInvoiceOperationJob.perform_now(abort_rows.first.id)
     RecoverInvoiceOperationIntentsJob.perform_now
 
-    expect(entry.reload.locked).to be(true)
+    expect(owned_entry(entry_id)["locked"]).to be(true)
     expect(InvoiceEntryHolding.find_by(company_id: abort_replay_company.id, invoice_id: kept.id).attributes)
       .to eq(holding_before)
     expect(abort_rows.count).to eq(1)
+  end
+end
+
+# The admin examples that send time entries. The live Timekeeping app reads
+# company and project rows on its own database connections, so these rows must
+# be committed, which the let_it_be rows of the first group never are.
+RSpec.describe "Api::V1::Invoices#create", type: :request, committed_data: true do
+  let(:company) { create(:company, :with_logo, base_currency: "USD") }
+  let(:client) { create(:client, company:) }
+  let(:user) { create(:user, email: "invoice-create-admin@example.com", current_workspace_id: company.id) }
+
+  context "when user is an admin" do
+    before do
+      create(:employment, company:, user:)
+      user.add_role :admin, company
+      sign_in user
+    end
+
+    describe "invoice creation" do
+      it "creates aggregate invoice line items linked to multiple timesheet entries" do
+        project = create(:project, client:, name: "Platform Build", billable: true)
+        row = { company:, user:, project:, bill_status: "unbilled", locked: false, work_date: Date.current,
+                duration: 480.0, note: "Did that" }
+        entry_ids = arrange_owned_entries([row, row])
+
+        expect_owner_state!
+        send_request :post, api_v1_invoices_path(
+          invoice: {
+            client_id: client.id,
+            invoice_number: "INV-AGGREGATE-001",
+            issue_date: Date.current.iso8601,
+            due_date: 30.days.from_now.to_date.iso8601,
+            status: "draft",
+            currency: company.base_currency,
+            invoice_line_items_attributes: [
+              {
+                name: project.name,
+                description: "Aggregated project work",
+                date: Date.current.iso8601,
+                rate: 100,
+                quantity: row.fetch(:duration) * entry_ids.size,
+                linked_timesheet_entry_ids: entry_ids
+              }
+            ]
+          }), headers: auth_headers(user)
+
+        expect(response).to have_http_status(:ok)
+
+        invoice = Invoice.find_by!(invoice_number: "INV-AGGREGATE-001")
+        line_item = invoice.invoice_line_items.last
+
+        expect(line_item.name).to eq("Platform Build")
+        expect(line_item.timesheet_entry_id).to be_nil
+        expect(line_item.linked_timesheet_entry_ids).to match_array(entry_ids)
+        expect(entry_ids.map { |id| owned_entry(id)["locked"] }).to all(be(true))
+      end
+
+      it "rejects timesheet entries from another company" do
+        other_company = create(:company)
+        other_client = create(:client, company: other_company)
+        other_project = create(:project, client: other_client)
+        other_user = create(
+          :user,
+          email: "invoice-create-other-company@example.com",
+          current_workspace_id: other_company.id
+        )
+        create(:employment, company: other_company, user: other_user)
+        work_date = Date.current
+        other_timesheet_entry_id, = arrange_owned_entries([
+          { company: other_company, user: other_user, project: other_project, work_date:, duration: 60,
+            note: "Did that", bill_status: "non_billable" }
+        ])
+
+        expect_owner_state!
+        send_request :post, api_v1_invoices_path(
+          invoice: {
+            client_id: client.id,
+            invoice_number: "INV-CROSS-WORKSPACE-001",
+            issue_date: Date.current.iso8601,
+            due_date: 30.days.from_now.to_date.iso8601,
+            status: "draft",
+            currency: company.base_currency,
+            invoice_line_items_attributes: [
+              {
+                name: "Cross workspace entry",
+                description: "Should fail",
+                date: work_date.iso8601,
+                rate: 100,
+                quantity: 60,
+                timesheet_entry_id: other_timesheet_entry_id
+              }
+            ]
+          }), headers: auth_headers(user)
+
+        expect(response).to have_http_status(:unprocessable_content)
+        expect(response.body).to include("not found")
+      end
+    end
   end
 end
 
@@ -789,7 +834,7 @@ RSpec.describe "Api::V1::Invoices#create line items linked to an owned entry", t
 end
 
 # Generated by Descant: acceptance tests below.
-RSpec.describe "Api::V1::Invoices#create timesheet entry company scope", type: :request do
+RSpec.describe "Api::V1::Invoices#create timesheet entry company scope", type: :request, committed_data: true do
   # Missing ids, other companies' ids and entries with no company must all get the same 422 "not found",
   # so no response reveals that another company's entry exists.
   let(:scope_company) { create(:company, base_currency: "USD") }
@@ -807,30 +852,48 @@ RSpec.describe "Api::V1::Invoices#create timesheet entry company scope", type: :
     sign_in scope_admin
   end
 
-  let!(:own_entry) do
-    create(:timesheet_entry, user: scope_admin, project: scope_project, bill_status: :unbilled, locked: false,
-      work_date: Date.current, duration: 60)
+  def company_scope_row(company:, user:, project:)
+    { company:, user:, project:, bill_status: "unbilled", locked: false, work_date: Date.current, duration: 60,
+      note: "Did that" }
   end
-  let!(:foreign_entry) do
-    create(:timesheet_entry, user: other_user, project: other_project, bill_status: :unbilled, locked: false,
-      work_date: Date.current, duration: 60)
+
+  let!(:scope_entry_ids) do
+    arrange_owned_entries([
+      company_scope_row(company: scope_company, user: scope_admin, project: scope_project),
+      company_scope_row(company: other_company, user: other_user, project: other_project)
+    ])
   end
-  let!(:null_company_entry) do
-    entry = create(:timesheet_entry, user: scope_admin, project: scope_project, bill_status: :unbilled, locked: false,
-      work_date: Date.current, duration: 60)
+  let(:own_entry_id) { scope_entry_ids.first }
+  let(:foreign_entry_id) { scope_entry_ids.last }
+  # entries.company_id is NOT NULL in Timekeeping and in the prepared store, so an entry with no
+  # company can exist only as a timesheet_entries row. It is arranged in the legacy store in every
+  # state, so in the timekeeping and rollback states this case does not reach the owning store.
+  let!(:null_company_entry_id) do
+    entry_id, = arrange_owned_entries(
+      [company_scope_row(company: scope_company, user: scope_admin, project: scope_project)], state: "legacy"
+    )
     # update_column skips the save callback that would refill company_id from the project.
-    entry.update_column(:company_id, nil)
-    entry
+    TimesheetEntry.unscoped.find(entry_id).update_column(:company_id, nil)
+    entry_id
   end
-  let(:missing_id) { TimesheetEntry.maximum(:id).to_i + 1_000 }
+  # Absent from the owning store and from timesheet_entries, so no state can find it.
+  let(:missing_id) do
+    known_ids = owned_entries(include_discarded: true).pluck("id") << TimesheetEntry.unscoped.maximum(:id).to_i
+    known_ids.max + 1_000
+  end
+
+  def company_scope_locks(*entry_ids)
+    entry_ids.map { |entry_id| owned_entry(entry_id)["locked"] }
+  end
 
   # Every example compares against this seeded state. If the setup drifts, the examples fail here
   # instead of passing on two trivially equal responses.
   before do
-    expect(foreign_entry.reload.company_id).to eq(other_company.id)
-    expect(null_company_entry.reload.company_id).to be_nil
-    expect(TimesheetEntry.exists?(missing_id)).to be(false)
-    expect([own_entry.reload.locked, foreign_entry.reload.locked, null_company_entry.reload.locked])
+    expect(owned_entry(foreign_entry_id)["company_id"]).to eq(other_company.id)
+    expect(TimesheetEntry.unscoped.find(null_company_entry_id).company_id).to be_nil
+    expect(owned_entries(include_discarded: true).pluck("id")).not_to include(missing_id)
+    expect(TimesheetEntry.unscoped.exists?(missing_id)).to be(false)
+    expect(company_scope_locks(own_entry_id, foreign_entry_id) << owned_entry(null_company_entry_id, state: "legacy")["locked"])
       .to eq([false, false, false])
   end
 
@@ -855,8 +918,9 @@ RSpec.describe "Api::V1::Invoices#create timesheet entry company scope", type: :
 
   it "answers a foreign direct timesheet_entry_id exactly like a missing one and writes nothing" do
     foreign_result = nil
+    expect_owner_state!
     expect do
-      foreign_result = post_company_scope_invoice(timesheet_entry_id: foreign_entry.id)
+      foreign_result = post_company_scope_invoice(timesheet_entry_id: foreign_entry_id)
     end.to not_change(Invoice, :count)
       .and not_change(InvoiceLineItem, :count)
       .and not_change(InvoiceLineItemTimeEntry, :count)
@@ -866,16 +930,17 @@ RSpec.describe "Api::V1::Invoices#create timesheet entry company scope", type: :
     expect(foreign_result).to eq(missing_result)
     expect(JSON.parse(foreign_result.last)["errors"]).to include("not found")
     expect(foreign_result.last).not_to include("same company")
-    expect(foreign_result.last).not_to include(foreign_entry.id.to_s)
-    expect(foreign_entry.reload.locked).to be(false)
+    expect(foreign_result.last).not_to include(foreign_entry_id.to_s)
+    expect(company_scope_locks(foreign_entry_id)).to eq([false])
   end
 
   it "answers a foreign linked id beside an own entry exactly like a missing one, without echoing either id" do
     foreign_result = nil
     missing_result = nil
+    expect_owner_state!
     expect do
-      foreign_result = post_company_scope_invoice(linked_timesheet_entry_ids: [own_entry.id, foreign_entry.id])
-      missing_result = post_company_scope_invoice(linked_timesheet_entry_ids: [own_entry.id, missing_id])
+      foreign_result = post_company_scope_invoice(linked_timesheet_entry_ids: [own_entry_id, foreign_entry_id])
+      missing_result = post_company_scope_invoice(linked_timesheet_entry_ids: [own_entry_id, missing_id])
     end.to not_change(Invoice, :count)
       .and not_change(InvoiceLineItem, :count)
       .and not_change(InvoiceLineItemTimeEntry, :count)
@@ -883,21 +948,23 @@ RSpec.describe "Api::V1::Invoices#create timesheet entry company scope", type: :
     expect(foreign_result.first).to eq(422)
     expect(foreign_result).to eq(missing_result)
     expect(JSON.parse(foreign_result.last)["errors"]).to include("not found")
-    expect(foreign_result.last).not_to include(foreign_entry.id.to_s)
+    expect(foreign_result.last).not_to include(foreign_entry_id.to_s)
     expect(missing_result.last).not_to include(missing_id.to_s)
-    expect([own_entry.reload.locked, foreign_entry.reload.locked]).to eq([false, false])
+    expect(company_scope_locks(own_entry_id, foreign_entry_id)).to eq([false, false])
   end
 
   it "writes nothing when one request names a foreign direct entry and a foreign linked entry" do
-    foreign_linked_entry = create(:timesheet_entry, user: other_user, project: other_project, bill_status: :unbilled,
-      locked: false, work_date: Date.current, duration: 60)
-    expect(foreign_linked_entry.reload.locked).to be(false)
+    foreign_linked_entry_id, = arrange_owned_entries([
+      company_scope_row(company: other_company, user: other_user, project: other_project)
+    ])
+    expect(company_scope_locks(foreign_linked_entry_id)).to eq([false])
 
     result = nil
+    expect_owner_state!
     expect do
       result = post_company_scope_invoice(
-        { timesheet_entry_id: foreign_entry.id },
-        { linked_timesheet_entry_ids: [foreign_linked_entry.id] }
+        { timesheet_entry_id: foreign_entry_id },
+        { linked_timesheet_entry_ids: [foreign_linked_entry_id] }
       )
     end.to not_change(Invoice, :count)
       .and not_change(InvoiceLineItem, :count)
@@ -905,14 +972,15 @@ RSpec.describe "Api::V1::Invoices#create timesheet entry company scope", type: :
 
     expect(result.first).to eq(422)
     expect(JSON.parse(result.last)["errors"]).to include("not found")
-    expect([foreign_entry.reload.locked, foreign_linked_entry.reload.locked]).to eq([false, false])
+    expect(company_scope_locks(foreign_entry_id, foreign_linked_entry_id)).to eq([false, false])
   end
 
   it "refuses the same foreign linked request identically when it is sent again" do
     results = Array.new(2) do
       result = nil
+      expect_owner_state!
       expect do
-        result = post_company_scope_invoice(linked_timesheet_entry_ids: [foreign_entry.id])
+        result = post_company_scope_invoice(linked_timesheet_entry_ids: [foreign_entry_id])
       end.to not_change(Invoice, :count)
         .and not_change(InvoiceLineItem, :count)
         .and not_change(InvoiceLineItemTimeEntry, :count)
@@ -922,16 +990,17 @@ RSpec.describe "Api::V1::Invoices#create timesheet entry company scope", type: :
     expect(results.uniq.size).to eq(1)
     expect(results.first.first).to eq(422)
     expect(JSON.parse(results.first.last)["errors"]).to include("not found")
-    expect(results.first.last).not_to include(foreign_entry.id.to_s)
-    expect(foreign_entry.reload.locked).to be(false)
+    expect(results.first.last).not_to include(foreign_entry_id.to_s)
+    expect(company_scope_locks(foreign_entry_id)).to eq([false])
   end
 
   it "answers a NULL-company entry, direct or linked, exactly like a missing id and leaves it unlocked" do
     direct_result = nil
     linked_result = nil
+    expect_owner_state!
     expect do
-      direct_result = post_company_scope_invoice(timesheet_entry_id: null_company_entry.id)
-      linked_result = post_company_scope_invoice(linked_timesheet_entry_ids: [null_company_entry.id])
+      direct_result = post_company_scope_invoice(timesheet_entry_id: null_company_entry_id)
+      linked_result = post_company_scope_invoice(linked_timesheet_entry_ids: [null_company_entry_id])
     end.to not_change(Invoice, :count)
       .and not_change(InvoiceLineItem, :count)
       .and not_change(InvoiceLineItemTimeEntry, :count)
@@ -941,6 +1010,6 @@ RSpec.describe "Api::V1::Invoices#create timesheet entry company scope", type: :
     expect(linked_result.first).to eq(422)
     expect(linked_result).to eq(post_company_scope_invoice(linked_timesheet_entry_ids: [missing_id]))
     expect(JSON.parse(direct_result.last)["errors"]).to include("not found")
-    expect(null_company_entry.reload.locked).to be(false)
+    expect(owned_entry(null_company_entry_id, state: "legacy")["locked"]).to be(false)
   end
 end
