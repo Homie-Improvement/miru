@@ -12,7 +12,13 @@ require "rails_helper"
 #   entry (see the L4 examples in invoice_entry_locking_spec.rb);
 # - the invoice PDF prints a subtotal rounded to 3 places and an unrounded total, while
 #   the stored `amount` is rounded to 2 places.
-RSpec.describe "Characterization: entry lookups and PDF totals", type: :model do
+#
+# Entries are arranged in the store that owns them in the selected ownership state, all
+# in one arrange_owned_entries call before the first invoice line: in the timekeeping
+# state a later arrangement reloads the live store and would drop the reservations the
+# lines made. The live Timekeeping app reads company, user and project rows on its own
+# connections, so the rows are committed.
+RSpec.describe "Characterization: entry lookups and PDF totals", type: :model, committed_data: true do
   def lookup_spec_workspace
     company = create(:company)
     client = create(:client, company:)
@@ -21,17 +27,20 @@ RSpec.describe "Characterization: entry lookups and PDF totals", type: :model do
     { company:, client:, project:, user: }
   end
 
-  def lookup_spec_entry(workspace)
-    create(:timesheet_entry, user: workspace[:user], project: workspace[:project], bill_status: "unbilled")
+  def lookup_spec_row(workspace)
+    { company: workspace[:company], user: workspace[:user], project: workspace[:project],
+      bill_status: "unbilled", locked: false, work_date: Date.current, duration: 60 }
   end
 
-  # A draft invoice with one direct line and one project aggregate line of two linked entries.
-  def lookup_spec_allocated_lines(workspace)
+  # A draft invoice with one direct line on the first entry and one project aggregate line
+  # linking the other two.
+  def lookup_spec_allocated_lines(workspace, entry_ids)
+    direct_entry_id, *linked_entry_ids = entry_ids
     invoice = create(:invoice, company: workspace[:company], client: workspace[:client])
-    direct_line = create(:invoice_line_item, invoice:, timesheet_entry: lookup_spec_entry(workspace))
+    direct_line = create(:invoice_line_item, invoice:, timesheet_entry_id: direct_entry_id)
     aggregate_line = create(:invoice_line_item, invoice:, timesheet_entry: nil)
-    2.times do
-      create(:invoice_line_item_time_entry, invoice_line_item: aggregate_line, timesheet_entry: lookup_spec_entry(workspace))
+    linked_entry_ids.each do |entry_id|
+      create(:invoice_line_item_time_entry, invoice_line_item: aggregate_line, timesheet_entry_id: entry_id)
     end
     [direct_line, aggregate_line]
   end
@@ -40,10 +49,14 @@ RSpec.describe "Characterization: entry lookups and PDF totals", type: :model do
     it "give the same allocated entry ids, and the picker shows only the unallocated entry" do
       first = lookup_spec_workspace
       second = lookup_spec_workspace
-      first_lines = lookup_spec_allocated_lines(first)
-      second_lines = lookup_spec_allocated_lines(second)
-      free_entry = lookup_spec_entry(first)
+      entry_ids = arrange_owned_entries(
+        Array.new(3) { lookup_spec_row(first) } + Array.new(3) { lookup_spec_row(second) } + [lookup_spec_row(first)]
+      )
+      first_lines = lookup_spec_allocated_lines(first, entry_ids[0, 3])
+      second_lines = lookup_spec_allocated_lines(second, entry_ids[3, 3])
+      free_entry_id = entry_ids.last
 
+      expect_owner_state!
       x1_ids = first_lines.flat_map do |line|
         fresh_line = InvoiceLineItem.find(line.id)
         TimesheetEntry.where(id: fresh_line.send(:associated_timesheet_entry_ids)).ids
@@ -60,21 +73,23 @@ RSpec.describe "Characterization: entry lookups and PDF totals", type: :model do
       expect(x1_ids & second_company_ids).to be_empty
 
       shown_ids = service.process[:new_line_item_entries].pluck(:timesheet_entry_id)
-      expect(shown_ids).to eq([free_entry.id])
+      expect(shown_ids).to eq([free_entry_id])
     end
   end
 
   describe "invoice PDF totals against the stored amount (M1)" do
     it "prints a 3-place subtotal and an unrounded total while the stored amount has 2 places" do
       workspace = lookup_spec_workspace
+      entry_id, = arrange_owned_entries([lookup_spec_row(workspace)])
       invoice = create(:invoice, company: workspace[:company], client: workspace[:client], currency: "USD", tax: BigDecimal("0.01"), discount: 0)
       # One minute at rate 1 costs 1/60 = 0.01666..., which rounds to 0.017 (PDF) and 0.02 (stored).
       # With 0.01 tax the PDF total stays 0.027, while the stored amount is (0.02 + 0.01) = 0.03.
-      create(:invoice_line_item, invoice:, timesheet_entry: lookup_spec_entry(workspace), quantity: 1, rate: 1)
+      create(:invoice_line_item, invoice:, timesheet_entry_id: entry_id, quantity: 1, rate: 1)
 
       invoice.reload
       expect(invoice.amount).to eq(BigDecimal("0.03"))
 
+      expect_owner_state!
       pdf_service = PdfGeneration::InvoiceService.new(invoice)
       expect(pdf_service.send(:calculate_subtotal)).to eq(BigDecimal("0.017"))
       expect(pdf_service.send(:calculate_total)).to eq(BigDecimal("0.027"))
@@ -85,14 +100,16 @@ RSpec.describe "Characterization: entry lookups and PDF totals", type: :model do
 
     it "renders a grand total that differs from the stored amount when the 3-place subtotal ends in 5" do
       workspace = lookup_spec_workspace
+      entry_id, = arrange_owned_entries([lookup_spec_row(workspace)])
       invoice = create(:invoice, company: workspace[:company], client: workspace[:client], currency: "USD", tax: BigDecimal("0.02"), discount: 0)
       # 3 minutes at rate 0.5 costs exactly 0.025. The stored amount rounds it half up:
       # 0.03 + 0.02 = 0.05. The PDF keeps 0.025 + 0.02 = 0.045, which prints as $0.04.
-      create(:invoice_line_item, invoice:, timesheet_entry: lookup_spec_entry(workspace), quantity: 3, rate: BigDecimal("0.5"))
+      create(:invoice_line_item, invoice:, timesheet_entry_id: entry_id, quantity: 3, rate: BigDecimal("0.5"))
 
       invoice.reload
       expect(invoice.amount).to eq(BigDecimal("0.05"))
 
+      expect_owner_state!
       pdf_service = PdfGeneration::InvoiceService.new(invoice)
       expect(pdf_service.send(:calculate_subtotal)).to eq(BigDecimal("0.025"))
       expect(pdf_service.send(:calculate_total)).to eq(BigDecimal("0.045"))
