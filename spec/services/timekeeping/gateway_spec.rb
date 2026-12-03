@@ -2643,7 +2643,7 @@ RSpec.describe Timekeeping::Gateway do
 
       refused_events = timesheet_entries_created_events do
         refusal = Timekeeping::LocalOwner::Outcome.new(status: 422, body: { "reason" => "refused" }, replayed: false)
-        expect { import_answered.call(refusal) }.to raise_error(StandardError)
+        expect { import_answered.call(refusal) }.to raise_error(Timekeeping::EntryWriteClient::Rejected)
       end
       retry_events = timesheet_entries_created_events do
         import_answered.call(Timekeeping::LocalOwner::Outcome.new(status: 201, body:, replayed: false))
