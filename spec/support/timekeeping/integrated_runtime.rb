@@ -376,7 +376,10 @@ RSpec.configure do |config|
       seeded: TestDatabaseCleanup.seeded_committed?(example.metadata), owner_state:, env: ENV.to_h
     )
     example.metadata[:integrated_runtime_resets_allowed] = false
-    @integrated_runtime = IntegratedRuntime.start(root: Rails.root.to_s, env: ENV.to_h, owner_state:)
+    # :independent_launchers starts one launcher per application
+    # (spec/support/timekeeping/integrated_runtime_independent.rb).
+    runtime_class = example.metadata[:independent_launchers] ? IndependentRuntime : IntegratedRuntime
+    @integrated_runtime = runtime_class.start(root: Rails.root.to_s, env: ENV.to_h, owner_state:)
     example.metadata[:integrated_runtime_resets_allowed] = true
   end
 
