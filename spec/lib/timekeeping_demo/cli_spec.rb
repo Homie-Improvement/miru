@@ -681,6 +681,8 @@ RSpec.describe TimekeepingDemo::CLI, "proof" do
   it "proof hands every row to the given runner and never builds a supervisor" do
     calls = []
     runner = lambda do |run, env:, argv:|
+      next true unless argv.first == "rspec"
+
       calls << run
       File.write(argv[argv.index("--out") + 1],
                  JSON.generate(summary: { example_count: 1, failure_count: 0, pending_count: 0 }))
@@ -725,7 +727,7 @@ RSpec.describe TimekeepingDemo::CLI, "proof" do
     runner = described_class.default_proof_runner(root:, caller_env:)
 
     TimekeepingDemo::Proof::CONTRACT_RUNS.each do |run|
-      expect(runner.call(run, env: { "TIMEKEEPING_LIVE" => "1" }, argv: ["spec"])).to be(true)
+      expect(runner.call(run, env: { "TIMEKEEPING_LIVE" => "1" }, argv: %w[rspec spec])).to be(true)
     end
 
     expect(seen.map { |call| call[:opts][:chdir] }).to eq(["/srv/app", "/srv/app/timekeeping"])

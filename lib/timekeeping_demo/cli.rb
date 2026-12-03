@@ -152,7 +152,8 @@ module TimekeepingDemo
     # directory and bundle, and both database URLs are checked first, because
     # the live specs and the Timekeeping contract specs empty the databases
     # they are given. Timekeeping has no default database, so its URL must
-    # be set. The child's values win over the caller's.
+    # be set. The child's values win over the caller's. argv is the command
+    # after `bundle exec`: rspec, or a run's setup command.
     def default_proof_runner(root:, caller_env:)
       database_url = caller_env.fetch(RuntimePlan::MONOLITH_DATABASE_URL, "")
       require_test_database_url!(database_url)
@@ -166,7 +167,7 @@ module TimekeepingDemo
       lambda do |run, env:, argv:|
         directory = application_directory(root, run.app)
         child_env = base_env.merge(env, "BUNDLE_GEMFILE" => File.join(directory, "Gemfile"))
-        with_unbundled_env { system(child_env, "bundle", "exec", "rspec", *argv, chdir: directory) }
+        with_unbundled_env { system(child_env, "bundle", "exec", *argv, chdir: directory) }
       end
     end
 

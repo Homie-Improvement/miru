@@ -28,24 +28,29 @@ module TimekeepingDemo
     # required: a file that must exist for the run to start, because a
     #   directory with no spec files in it would run nothing.
     # tag: an rspec tag filter, or nil.
-    Run = Data.define(:label, :app, :paths, :required, :tag) do
+    # setup: a command run first in the same bundle, or nil; the run fails
+    #   without starting rspec when it fails.
+    Run = Data.define(:label, :app, :paths, :required, :tag, :setup) do
       def argv(report_path)
         filter = tag ? ["--tag", tag] : []
         # The json formatter replaces the default one, so progress is named
         # again to keep rspec's failure details on stdout.
-        [*paths, *filter, "--format", "json", "--out", report_path, "--format", "progress"]
+        ["rspec", *paths, *filter, "--format", "json", "--out", report_path, "--format", "progress"]
       end
     end
     Row = Data.define(:id, :criterion, :runs)
 
-    def self.run_of(label, paths, app: :monolith, required: Array(paths).first, tag: nil)
-      Run.new(label:, app:, paths: Array(paths), required:, tag:)
+    def self.run_of(label, paths, app: :monolith, required: Array(paths).first, tag: nil, setup: nil)
+      Run.new(label:, app:, paths: Array(paths), required:, tag:, setup:)
     end
 
     RESTART_SPEC = "spec/integration/timekeeping/independent_restart_spec.rb"
+    # Timekeeping's own suite starts from its schema with no rows, as its CI
+    # job gives it, while a live example leaves the Timekeeping test database
+    # fenced at a later generation, so the schema is loaded again first.
     CONTRACT_RUNS = [
       run_of("monolith contract suite", "spec/contracts/timekeeping"),
-      run_of("Timekeeping contract suite", "spec/contracts", app: :timekeeping)
+      run_of("Timekeeping contract suite", "spec/contracts", app: :timekeeping, setup: %w[rails db:schema:load])
     ].freeze
 
     # One row per section 13 criterion, with the specs its "Shown by" column
@@ -88,11 +93,11 @@ module TimekeepingDemo
     LEDGER_FILE = "queue_ledger.json"
     REPORT_FILE = "report.json"
     # Live examples run only with TIMEKEEPING_LIVE=1, and some skip theirs
-    # while TIMEKEEPING_REGRESSION is set, so that key goes out empty. Each
-    # live example sets its own owner state, so a caller's state is sent
-    # empty too: config/application.rb deletes an empty value after dotenv
-    # loads, so a local .env cannot fill it back in.
-    CHILD_ENV = { "TIMEKEEPING_LIVE" => "1", "TIMEKEEPING_REGRESSION" => "", OWNER_STATE_KEY => "" }.freeze
+    # while TIMEKEEPING_REGRESSION is set. Each live example names its own
+    # owner state, and an empty one is refused outside a regression run, so
+    # both keys are removed from the child (a nil value unsets an inherited
+    # key in Process.spawn and system).
+    CHILD_ENV = { "TIMEKEEPING_LIVE" => "1", "TIMEKEEPING_REGRESSION" => nil, OWNER_STATE_KEY => nil }.freeze
 
     # What one run showed. reason is nil for a green run.
     Outcome = Data.define(:label, :reason) do
@@ -102,9 +107,10 @@ module TimekeepingDemo
     module_function
 
     # Runs every row in order and answers EX_OK only when every row is green.
-    # The runner is called as runner.call(run, env:, argv:) and counts a run
-    # as passed only by returning true. exists answers whether a path,
-    # relative to the run's application, is on disk.
+    # The runner is called as runner.call(run, env:, argv:), runs
+    # `bundle exec *argv` in the run's application, and counts as passed only
+    # by returning true. exists answers whether a path, relative to the run's
+    # application, is on disk.
     def run(runner:, exists:, rows: ROWS, out: $stdout)
       greens = rows.map do |row|
         outcomes = row.runs.map { |run| run_once(run, runner:, exists:) }
@@ -118,8 +124,13 @@ module TimekeepingDemo
       return Outcome.new(label: run.label, reason: "missing #{run.required}") unless exists.call(run.app, run.required)
 
       Dir.mktmpdir("timekeeping-proof") do |dir|
+        env = child_env(dir)
+        if run.setup && !runner.call(run, env:, argv: run.setup).equal?(true)
+          next Outcome.new(label: run.label, reason: "#{run.setup.join(' ')} failed")
+        end
+
         report_path = File.join(dir, REPORT_FILE)
-        passed = runner.call(run, env: child_env(dir), argv: run.argv(report_path)).equal?(true)
+        passed = runner.call(run, env:, argv: run.argv(report_path)).equal?(true)
         Outcome.new(label: run.label, reason: verdict(passed, read_summary(report_path)))
       end
     end
