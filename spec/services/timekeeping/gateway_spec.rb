@@ -1422,7 +1422,7 @@ RSpec.describe Timekeeping::Gateway do
     expect(live.reload.project_id).to eq(source.id)
   end
 
-  it "replays a partial prepared bulk move whose forwarded receipt a rollback carried in under the sent-ids key",
+  it "refuses a partial prepared bulk move whose forwarded receipt a rollback carried in under the sent-ids key",
      committed_data: true do
     TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
     company = create(:company)
@@ -1452,12 +1452,10 @@ RSpec.describe Timekeeping::Gateway do
     rows_before = timekeeping_row_counts
 
     # "A retry of a write stored under the other owner's receipt is refused or answered, never written a second time"
-    # The same request values rebuild the body the receipt hashed, so the stored answer replays.
-    result = gateway.bulk_move(entry_ids: [live.id, missing_id], project: target, check: ->(_entries) { },
-                               expected_generation: 2)
-
-    expect(result.refusal).to be_nil
-    expect(result.written).to be(true)
+    expect do
+      gateway.bulk_move(entry_ids: [live.id, missing_id], project: target, check: ->(_entries) { },
+                        expected_generation: 2)
+    end.to raise_error(Timekeeping::EntryWriteClient::Rejected)
     expect(timekeeping_row_counts).to eq(rows_before)
     expect(live.reload.project_id).to eq(source.id)
   end
@@ -1475,7 +1473,7 @@ RSpec.describe Timekeeping::Gateway do
     )
   end
 
-  it "replays a carried partial bulk move retry after a skipped entry becomes movable and leaves the later edits",
+  it "refuses a carried partial bulk move retry after a skipped entry becomes movable and leaves the later edits",
      committed_data: true do
     TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
     company = create(:company)
@@ -1499,18 +1497,16 @@ RSpec.describe Timekeeping::Gateway do
     rows_before = timekeeping_row_counts
 
     # "A retry of a write stored under the other owner's receipt is refused or answered, never written a second time"
-    # The stored partial answer replays; the now-movable entry is not moved.
-    result = gateway.bulk_move(entry_ids: [moved.id, skipped.id], project: target, check: ->(_entries) { },
-                               expected_generation: 2)
-
-    expect(result.refusal).to be_nil
-    expect(result.written).to be(true)
+    expect do
+      gateway.bulk_move(entry_ids: [moved.id, skipped.id], project: target, check: ->(_entries) { },
+                        expected_generation: 2)
+    end.to raise_error(Timekeeping::EntryWriteClient::Rejected)
     expect(timekeeping_row_counts).to eq(rows_before)
     expect([moved.reload, skipped.reload].map { |entry| [entry.project_id, entry.version] })
       .to eq([[source.id, moved.version], [source.id, skipped.version]])
   end
 
-  it "replays a carried bulk delete retry whose sent entries are gone from its stored answer and deletes nothing",
+  it "refuses a carried bulk delete retry whose sent entries are gone, even though nothing is found to delete",
      committed_data: true do
     TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
     company = create(:company)
@@ -1524,10 +1520,9 @@ RSpec.describe Timekeeping::Gateway do
     rows_before = timekeeping_row_counts
 
     # "A retry of a write stored under the other owner's receipt is refused or answered, never written a second time"
-    result = gateway.bulk_delete(entry_ids: [deleted_id, missing_id], check: ->(_entries) { }, expected_generation: 2)
-
-    expect(result.refusal).to be_nil
-    expect(result.written).to be(true)
+    expect do
+      gateway.bulk_delete(entry_ids: [deleted_id, missing_id], check: ->(_entries) { }, expected_generation: 2)
+    end.to raise_error(Timekeeping::EntryWriteClient::Rejected)
     expect(timekeeping_row_counts).to eq(rows_before)
   end
 
@@ -2540,8 +2535,11 @@ RSpec.describe Timekeeping::Gateway do
                                                 work_date: Date.current, duration: 30.0, note: "skipped before rollback",
                                                 bill_status: "unbilled")
       client_key = "carried-partial-replay-#{SecureRandom.hex(4)}"
+      # Timekeeping was sent the one movable entry and stored the fingerprint the gateway named: the digest of
+      # the requested ids and project, which the helper takes as its body.
       carry_forwarded_bulk_receipt(company:, user:, client_key:, operation: :bulk_move, sent_ids: [moved.id],
-                                   body: { "entry_ids" => [moved.id], "project_id" => target.id }, result: "moved")
+                                   body: { "entry_ids" => [moved.id, skipped.id].sort, "project_id" => target.id },
+                                   result: "moved")
       # Later edits: the moved entry goes back, and the skipped one becomes movable.
       moved.update_columns(project_id: source.id)
       skipped.update_columns(bill_status: "non_billable")
@@ -2711,12 +2709,15 @@ RSpec.describe Timekeeping::Gateway do
                                                 bill_status: "unbilled")
       client_key = "carried-partial-bulk-replay-#{SecureRandom.hex(4)}"
       # Stands for the receipt Timekeeping stored for the forwarded move of the one movable entry, carried in by a
-      # rollback: keyed over the ids it sent, fingerprinted over the body it received, answering each sent id.
+      # rollback: keyed over the ids it sent, holding the fingerprint the gateway named for the requested ids and
+      # project, answering each sent id.
       Timekeeping::LocalOwner::Receipt.create!(
         company_id: company.id, actor_type: "user", actor_id: user.id, operation: "bulk_move ",
         key: Timekeeping::EntryWriteClient.bulk_idempotency_key(request_id: client_key, operation: "bulk_move",
                                                                  entry_ids: [moved.id]),
-        fingerprint: Digest::SHA256.hexdigest(JSON.generate({ "entry_ids" => [moved.id], "project_id" => target.id })),
+        fingerprint: TimekeepingRules::RequestFingerprint.digest(
+          { "entry_ids" => [moved.id, skipped.id].sort, "project_id" => target.id }
+        ),
         status: 200, body: JSON.generate({ "results" => [{ "entry_id" => moved.id, "result" => "moved" }] }),
         created_at: Time.current
       )
@@ -6546,6 +6547,32 @@ RSpec.describe Timekeeping::Gateway, "legacy update and delete receipts by idemp
                                                         check: ->(_entries) { }, expected_generation: 3)
       end.to raise_error(Timekeeping::EntryWriteClient::KeyReused)
       expect(timekeeping_row_counts).to eq(rows_before)
+    end
+
+    it "refuses a bulk move retry naming more ids against a receipt stored under the key derived over the first ids",
+       committed_data: true do
+      cross_owner_flip_to_prepared
+      target = create(:project, billable: true, client: cross_owner_project.client)
+      moved = cross_owner_local_entry(note: "moved first", project_id: target.id)
+      added = cross_owner_local_entry(note: "named only by the retry")
+      client_key = "cross-owner-bulk-derived-superset-#{SecureRandom.hex(4)}"
+      # Stands for the receipt a bulk move of [moved] stored under the agreed rule, by either owner: keyed over
+      # the requested ids, with the fingerprint of those ids and the project.
+      cross_owner_carry_receipt(
+        operation: "bulk_move ", status: 200,
+        key: Timekeeping::EntryWriteClient.bulk_idempotency_key(request_id: client_key, operation: "bulk_move",
+                                                                 entry_ids: [moved.id]),
+        fingerprint: TimekeepingRules::RequestFingerprint.digest({ "entry_ids" => [moved.id], "project_id" => target.id }),
+        answer: { "results" => [{ "entry_id" => moved.id, "result" => "moved" }] }
+      )
+      rows_before = timekeeping_row_counts
+
+      expect do
+        cross_owner_retry_gateway(client_key).bulk_move(entry_ids: [moved.id, added.id], project: target,
+                                                        check: ->(_entries) { }, expected_generation: 3)
+      end.to raise_error(Timekeeping::EntryWriteClient::KeyReused)
+      expect(timekeeping_row_counts).to eq(rows_before)
+      expect(added.reload.project_id).to eq(cross_owner_project.id)
     end
   end
 end

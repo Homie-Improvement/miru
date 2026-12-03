@@ -553,26 +553,25 @@ module Timekeeping
       # entries as they are now, so the receipt is found by its own stored
       # answer instead: a receipt of this actor and operation whose key is
       # this request's client key derived over the ids its answer lists. It
-      # is then replayed as any receipt is: Timekeeping stored the fingerprint
-      # of the requested ids the gateway named, or, before it took the named
-      # fingerprint, the digest of the body it received, which is rebuilt from
-      # the ids the answer lists when they are some of the requested ids (see
-      # bulk_body_from_answer). A retry with the same requested ids and
-      # project is answered from it, even when a skipped entry has become
-      # movable since, and is never written again. A retry under the same key
-      # that names none of the answer's ids, or not all of them, or another
-      # project, is refused as a reused key. A retry that names the answer's
-      # ids and more cannot be told from a first attempt whose extra ids were
-      # not found or skipped, so it is answered from the receipt.
+      # is then replayed as any receipt is, by the request values alone.
+      # Timekeeping stored the fingerprint of the requested ids and project
+      # the gateway named, so a retry with the same values is answered from
+      # it, even when a skipped entry has become movable since, and is never
+      # written again. Other values are refused as a reused key.
+      #
+      # A receipt Timekeeping stored before it took the named fingerprint
+      # holds the digest of the body it received, the sent ids and project.
+      # That digest is the same as the named fingerprint of a request for
+      # exactly those ids, so a body rebuilt from the answer would also match
+      # a retry that names more ids, and report them written. Such a receipt
+      # is therefore matched only when every requested id was sent; a retry
+      # of a partial one is refused as a reused key rather than written again.
       def replay_carried_bulk(ownership:, operation:, identity:)
         return if context.idempotency_key.nil?
 
         stored = local_owner.stored_bulk_receipts(operation:, company_id: context.company.id, actor: local_actor)
         carried = stored.find { |receipt| receipt.key == bulk_request_key(operation, receipt.entry_ids) }
-        return unless carried
-
-        replay_local(ownership:, operation:, identity:, keys: [carried.key],
-                     forwarded_body_for: bulk_body_from_answer(identity))
+        replay_local(ownership:, operation:, identity:, keys: [carried.key]) if carried
       end
 
       # The ids of the entries the legacy save would not skip.
@@ -703,7 +702,7 @@ module Timekeeping
       # value the request gave comes from the request, so a retry that changes
       # one rebuilds another body and is refused. Only a value that body read
       # from state at the time (a billing default, an entry's stored source
-      # field, the ids sent) comes from the answer, so the rebuilt body
+      # field) comes from the answer, so the rebuilt body
       # matches whatever that state is now. Each one builds the body with the
       # same code the forward path uses, so the key order the digest depends
       # on is the same.
@@ -743,21 +742,6 @@ module Timekeeping
           end
           as_json_value(EntryWriteClient.forwarded_fields(fields.merge("project_id" => project.id),
                                                           actor_kind: context.actor_kind, operation: :update))
-        end
-      end
-
-      # A forwarded bulk write sends the requested ids still found or movable,
-      # so the ids its answer lists are some of the requested ones, never
-      # others. A receipt whose answer lists an id this request does not name,
-      # or every id it names (a body over all of them hashes as the identity
-      # does), rebuilds nothing, so only the identity can match it.
-      def bulk_body_from_answer(identity)
-        requested = identity.fetch("entry_ids")
-        lambda do |answer|
-          ids = Array(answer["results"]).filter_map { |result| ENTRY_ID_TYPE.cast(result["entry_id"]) }
-          next unless ids.size < requested.size && (ids - requested).empty?
-
-          EntryWriteClient.bulk_body(entry_ids: ids, project_id: identity["project_id"])
         end
       end
 
