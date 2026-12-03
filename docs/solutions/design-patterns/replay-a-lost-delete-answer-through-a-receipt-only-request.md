@@ -50,7 +50,7 @@ One trade-off is deliberate. Re-running a policy on the replay (`authorize_repla
 
 ## Evidence
 
-- PR #210, `app/services/timekeeping/gateway.rb`: `destroy` rescues `RecordNotFound` only when `owner == :timekeeping`. `replay_timekeeping_destroy` calls `EntryLookup.replayed` and then the policy; it now calls `authorize_replay`, which defaults to `authorize`.
+- PR #210, `app/services/timekeeping/gateway.rb`: `destroy` rescues `RecordNotFound` only when `owner == :timekeeping`. `replay_timekeeping_destroy` calls `EntryLookup.replayed` and then the policy. In the current code that policy is `authorize_replay`, which defaults to `authorize`.
 - PR #210, `app/services/timekeeping/entry_lookup.rb`: `replayed` and `find` both call `check_target`.
 - PR #210, `timekeeping/app/services/timekeeping/entry_command.rb`: `REPLAY_ROUTES = %i[destroy]` and `replay_only?`. `timekeeping/app/services/timekeeping/entry_writer.rb`: `return WriteOutcome.refusal(:not_found) if command.replay_only` after the receipt read.
 - PR #210, `spec/support/timekeeping/fake_timekeeping.rb`: the generation check moved inside `@receipts.answer`, after the replay-only check.

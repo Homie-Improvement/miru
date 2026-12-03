@@ -3077,765 +3077,765 @@ RSpec.describe Timekeeping::Gateway do
   end
 
   context "more tests 48" do
-  let(:archived_replay_company) { create(:company) }
-  let(:archived_replay_project) do
-    create(:project, billable: true, client: create(:client, company: archived_replay_company))
-  end
-  let(:archived_replay_admin) { timekeeping_member(archived_replay_company, "admin") }
-
-  def archived_replay_gateway(request_id, key)
-    described_class.new(
-      context: Timekeeping::WriteContext.new(company: archived_replay_company, actor: archived_replay_admin,
-                                             actor_kind: "user", request_id:, idempotency_key: key),
-      write_client: instance_double(Timekeeping::EntryWriteClient),
-      read_client: instance_double(Timekeeping::EntryApiClient)
-    )
-  end
-
-  it "a prepared update retried with the same key after its project was archived is answered only once authorize_replay approves" do
-    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
-    entry = Timekeeping::LocalEntry.create!(company_id: archived_replay_company.id, user_id: archived_replay_admin.id,
-                                            project_id: archived_replay_project.id, work_date: Date.current,
-                                            duration: 30.0, note: "before", bill_status: "unbilled")
-    project_param = archived_replay_project.id.to_s
-    resolved = []
-    resolve = lambda do
-      resolved << project_param
-      archived_replay_company.projects.kept.find(project_param)
+    let(:archived_replay_company) { create(:company) }
+    let(:archived_replay_project) do
+      create(:project, billable: true, client: create(:client, company: archived_replay_company))
     end
-    update = lambda do |request_id, authorize_replay|
-      archived_replay_gateway(request_id, "archived-replay-update-key").update(
-        entry_id: entry.id.to_s, requested_project_id: project_param, attributes: { note: "after" },
-        authorize: ->(_entry) { }, authorize_replay:
-      ) { resolve.call }
+    let(:archived_replay_admin) { timekeeping_member(archived_replay_company, "admin") }
+
+    def archived_replay_gateway(request_id, key)
+      described_class.new(
+        context: Timekeeping::WriteContext.new(company: archived_replay_company, actor: archived_replay_admin,
+                                               actor_kind: "user", request_id:, idempotency_key: key),
+        write_client: instance_double(Timekeeping::EntryWriteClient),
+        read_client: instance_double(Timekeeping::EntryApiClient)
+      )
     end
 
-    expect(update.call("req-archived-update-1", ->(_entry) { }).note).to eq("after")
-    archived_replay_project.discard
-    resolved.clear
-    rows_after_first = timekeeping_row_counts
+    it "a prepared update retried with the same key after its project was archived is answered only once authorize_replay approves" do
+      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
+      entry = Timekeeping::LocalEntry.create!(company_id: archived_replay_company.id, user_id: archived_replay_admin.id,
+                                              project_id: archived_replay_project.id, work_date: Date.current,
+                                              duration: 30.0, note: "before", bill_status: "unbilled")
+      project_param = archived_replay_project.id.to_s
+      resolved = []
+      resolve = lambda do
+        resolved << project_param
+        archived_replay_company.projects.kept.find(project_param)
+      end
+      update = lambda do |request_id, authorize_replay|
+        archived_replay_gateway(request_id, "archived-replay-update-key").update(
+          entry_id: entry.id.to_s, requested_project_id: project_param, attributes: { note: "after" },
+          authorize: ->(_entry) { }, authorize_replay:
+        ) { resolve.call }
+      end
 
-    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-    # A caller whose read permission is refused gets no stored answer back.
-    expect { update.call("req-archived-update-2", ->(_entry) { raise Pundit::NotAuthorizedError }) }
-      .to raise_error(Pundit::NotAuthorizedError)
+      expect(update.call("req-archived-update-1", ->(_entry) { }).note).to eq("after")
+      archived_replay_project.discard
+      resolved.clear
+      rows_after_first = timekeeping_row_counts
 
-    read_back = []
-    replayed = update.call("req-archived-update-3", ->(record) { read_back << record.id })
-    expect([replayed.id, replayed.note]).to eq([entry.id, "after"])
-    expect(read_back).to eq([entry.id])
-    expect(resolved).to be_empty
-    expect(timekeeping_row_counts).to eq(rows_after_first)
-    expect(entry.reload.note).to eq("after")
-  end
+      # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+      # A caller whose read permission is refused gets no stored answer back.
+      expect { update.call("req-archived-update-2", ->(_entry) { raise Pundit::NotAuthorizedError }) }
+        .to raise_error(Pundit::NotAuthorizedError)
+
+      read_back = []
+      replayed = update.call("req-archived-update-3", ->(record) { read_back << record.id })
+      expect([replayed.id, replayed.note]).to eq([entry.id, "after"])
+      expect(read_back).to eq([entry.id])
+      expect(resolved).to be_empty
+      expect(timekeeping_row_counts).to eq(rows_after_first)
+      expect(entry.reload.note).to eq("after")
+    end
   end
 
   context "more tests 49" do
-  let(:foreign_project_company) { create(:company) }
-  let(:foreign_project_project) do
-    create(:project, billable: true, client: create(:client, company: foreign_project_company))
-  end
-  let(:foreign_project_admin) { timekeeping_member(foreign_project_company, "admin") }
+    let(:foreign_project_company) { create(:company) }
+    let(:foreign_project_project) do
+      create(:project, billable: true, client: create(:client, company: foreign_project_company))
+    end
+    let(:foreign_project_admin) { timekeeping_member(foreign_project_company, "admin") }
 
-  def foreign_project_gateway(request_id)
-    described_class.new(
-      context: Timekeeping::WriteContext.new(company: foreign_project_company, actor: foreign_project_admin,
-                                             actor_kind: "user", request_id:,
-                                             idempotency_key: "foreign-project-update-key"),
-      write_client: instance_double(Timekeeping::EntryWriteClient),
-      read_client: instance_double(Timekeeping::EntryApiClient)
-    )
-  end
-
-  it "a prepared update retry naming another company's project under a stored key is refused as a reused key and never answered" do
-    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
-    entry = Timekeeping::LocalEntry.create!(company_id: foreign_project_company.id, user_id: foreign_project_admin.id,
-                                            project_id: foreign_project_project.id, work_date: Date.current,
-                                            duration: 30.0, note: "before", bill_status: "unbilled")
-    other_company = create(:company)
-    other_project = create(:project, billable: true, client: create(:client, company: other_company))
-    resolved = []
-    update = lambda do |request_id, project_param|
-      foreign_project_gateway(request_id).update(
-        entry_id: entry.id.to_s, requested_project_id: project_param, attributes: { note: "after" },
-        authorize: ->(_entry) { }, authorize_replay: ->(_entry) { }
-      ) do
-        resolved << project_param
-        foreign_project_company.projects.kept.find(project_param)
-      end
+    def foreign_project_gateway(request_id)
+      described_class.new(
+        context: Timekeeping::WriteContext.new(company: foreign_project_company, actor: foreign_project_admin,
+                                               actor_kind: "user", request_id:,
+                                               idempotency_key: "foreign-project-update-key"),
+        write_client: instance_double(Timekeeping::EntryWriteClient),
+        read_client: instance_double(Timekeeping::EntryApiClient)
+      )
     end
 
-    update.call("req-foreign-1", foreign_project_project.id.to_s)
-    foreign_project_project.discard
-    resolved.clear
-    rows_after_first = timekeeping_row_counts
+    it "a prepared update retry naming another company's project under a stored key is refused as a reused key and never answered" do
+      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
+      entry = Timekeeping::LocalEntry.create!(company_id: foreign_project_company.id, user_id: foreign_project_admin.id,
+                                              project_id: foreign_project_project.id, work_date: Date.current,
+                                              duration: 30.0, note: "before", bill_status: "unbilled")
+      other_company = create(:company)
+      other_project = create(:project, billable: true, client: create(:client, company: other_company))
+      resolved = []
+      update = lambda do |request_id, project_param|
+        foreign_project_gateway(request_id).update(
+          entry_id: entry.id.to_s, requested_project_id: project_param, attributes: { note: "after" },
+          authorize: ->(_entry) { }, authorize_replay: ->(_entry) { }
+        ) do
+          resolved << project_param
+          foreign_project_company.projects.kept.find(project_param)
+        end
+      end
 
-    # The stored receipt binds the key to the project it was written for: a retry that names a
-    # different project is refused, so the stored answer is never handed to a request it does not match.
-    expect { update.call("req-foreign-2", other_project.id.to_s) }
-      .to raise_error(Timekeeping::EntryWriteClient::Rejected)
-    expect { update.call("req-foreign-3", "not-a-project") }
-      .to raise_error(Timekeeping::EntryWriteClient::Rejected)
-    expect(resolved).to be_empty
-    expect(timekeeping_row_counts).to eq(rows_after_first)
-    expect(entry.reload.project_id).to eq(foreign_project_project.id)
-  end
+      update.call("req-foreign-1", foreign_project_project.id.to_s)
+      foreign_project_project.discard
+      resolved.clear
+      rows_after_first = timekeeping_row_counts
+
+      # The stored receipt binds the key to the project it was written for: a retry that names a
+      # different project is refused, so the stored answer is never handed to a request it does not match.
+      expect { update.call("req-foreign-2", other_project.id.to_s) }
+        .to raise_error(Timekeeping::EntryWriteClient::Rejected)
+      expect { update.call("req-foreign-3", "not-a-project") }
+        .to raise_error(Timekeeping::EntryWriteClient::Rejected)
+      expect(resolved).to be_empty
+      expect(timekeeping_row_counts).to eq(rows_after_first)
+      expect(entry.reload.project_id).to eq(foreign_project_project.id)
+    end
   end
 
   context "more tests 50" do
-  let(:delete_replay_company) { create(:company) }
-  let(:delete_replay_project) do
-    create(:project, billable: true, client: create(:client, company: delete_replay_company))
-  end
-  let(:delete_replay_admin) { timekeeping_member(delete_replay_company, "admin") }
+    let(:delete_replay_company) { create(:company) }
+    let(:delete_replay_project) do
+      create(:project, billable: true, client: create(:client, company: delete_replay_company))
+    end
+    let(:delete_replay_admin) { timekeeping_member(delete_replay_company, "admin") }
 
-  def delete_replay_gateway(request_id)
-    described_class.new(
-      context: Timekeeping::WriteContext.new(company: delete_replay_company, actor: delete_replay_admin,
-                                             actor_kind: "user", request_id:,
-                                             idempotency_key: "prepared-delete-replay-key"),
-      write_client: instance_double(Timekeeping::EntryWriteClient),
-      read_client: instance_double(Timekeeping::EntryApiClient)
-    )
-  end
+    def delete_replay_gateway(request_id)
+      described_class.new(
+        context: Timekeeping::WriteContext.new(company: delete_replay_company, actor: delete_replay_admin,
+                                               actor_kind: "user", request_id:,
+                                               idempotency_key: "prepared-delete-replay-key"),
+        write_client: instance_double(Timekeeping::EntryWriteClient),
+        read_client: instance_double(Timekeeping::EntryApiClient)
+      )
+    end
 
-  it "a prepared delete replay is confirmed through authorize_replay and a refusing authorize_replay confirms nothing" do
-    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
-    entry = Timekeeping::LocalEntry.create!(company_id: delete_replay_company.id, user_id: delete_replay_admin.id,
-                                            project_id: delete_replay_project.id, work_date: Date.current,
-                                            duration: 30.0, note: "to delete", bill_status: "unbilled")
-    expect(delete_replay_gateway("req-delete-replay-1").destroy(entry_id: entry.id, authorize: ->(_entry) { }))
-      .to be(true)
-    rows_after_first = timekeeping_row_counts
-    discarded_at = entry.reload.discarded_at
-    refuse = ->(_entry) { raise Pundit::NotAuthorizedError }
+    it "a prepared delete replay is confirmed through authorize_replay and a refusing authorize_replay confirms nothing" do
+      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
+      entry = Timekeeping::LocalEntry.create!(company_id: delete_replay_company.id, user_id: delete_replay_admin.id,
+                                              project_id: delete_replay_project.id, work_date: Date.current,
+                                              duration: 30.0, note: "to delete", bill_status: "unbilled")
+      expect(delete_replay_gateway("req-delete-replay-1").destroy(entry_id: entry.id, authorize: ->(_entry) { }))
+        .to be(true)
+      rows_after_first = timekeeping_row_counts
+      discarded_at = entry.reload.discarded_at
+      refuse = ->(_entry) { raise Pundit::NotAuthorizedError }
 
-    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-    # A caller refused read permission gets no confirmation, even when the delete policy would allow it.
-    expect do
-      delete_replay_gateway("req-delete-replay-2").destroy(entry_id: entry.id, authorize: ->(_entry) { },
-                                                           authorize_replay: refuse)
-    end.to raise_error(Pundit::NotAuthorizedError)
+      # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+      # A caller refused read permission gets no confirmation, even when the delete policy would allow it.
+      expect do
+        delete_replay_gateway("req-delete-replay-2").destroy(entry_id: entry.id, authorize: ->(_entry) { },
+                                                             authorize_replay: refuse)
+      end.to raise_error(Pundit::NotAuthorizedError)
 
-    read_back = []
-    confirmed = delete_replay_gateway("req-delete-replay-3").destroy(
-      entry_id: entry.id, authorize: refuse, authorize_replay: ->(record) { read_back << record.id }
-    )
-    expect(confirmed).to be(true)
-    expect(read_back).to eq([entry.id])
-    expect(timekeeping_row_counts).to eq(rows_after_first)
-    expect(entry.reload.discarded_at).to eq(discarded_at)
-  end
+      read_back = []
+      confirmed = delete_replay_gateway("req-delete-replay-3").destroy(
+        entry_id: entry.id, authorize: refuse, authorize_replay: ->(record) { read_back << record.id }
+      )
+      expect(confirmed).to be(true)
+      expect(read_back).to eq([entry.id])
+      expect(timekeeping_row_counts).to eq(rows_after_first)
+      expect(entry.reload.discarded_at).to eq(discarded_at)
+    end
   end
 
   context "more tests 51" do
-  let(:kept_receipt_company) { create(:company) }
-  let(:kept_receipt_project) do
-    create(:project, billable: true, client: create(:client, company: kept_receipt_company))
-  end
-  let(:kept_receipt_admin) { timekeeping_member(kept_receipt_company, "admin") }
+    let(:kept_receipt_company) { create(:company) }
+    let(:kept_receipt_project) do
+      create(:project, billable: true, client: create(:client, company: kept_receipt_company))
+    end
+    let(:kept_receipt_admin) { timekeeping_member(kept_receipt_company, "admin") }
 
-  def kept_receipt_gateway(request_id)
-    described_class.new(
-      context: Timekeeping::WriteContext.new(company: kept_receipt_company, actor: kept_receipt_admin,
-                                             actor_kind: "user", request_id:,
-                                             idempotency_key: "kept-prepared-delete-key"),
-      write_client: instance_double(Timekeeping::EntryWriteClient),
-      read_client: instance_double(Timekeeping::EntryApiClient)
-    )
-  end
+    def kept_receipt_gateway(request_id)
+      described_class.new(
+        context: Timekeeping::WriteContext.new(company: kept_receipt_company, actor: kept_receipt_admin,
+                                               actor_kind: "user", request_id:,
+                                               idempotency_key: "kept-prepared-delete-key"),
+        write_client: instance_double(Timekeeping::EntryWriteClient),
+        read_client: instance_double(Timekeeping::EntryApiClient)
+      )
+    end
 
-  it "a Timekeeping-owner retry of a kept prepared delete receipt is confirmed through authorize_replay and refused when it refuses" do
-    ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
-    ownership.update_columns(monolith_store: "prepared", generation: 2)
-    entry = Timekeeping::LocalEntry.create!(company_id: kept_receipt_company.id, user_id: kept_receipt_admin.id,
-                                            project_id: kept_receipt_project.id, work_date: Date.current,
-                                            duration: 30.0, note: "to delete", bill_status: "unbilled")
-    expect(kept_receipt_gateway("req-kept-delete-1").destroy(entry_id: entry.id, authorize: ->(_entry) { }))
-      .to be(true)
-    ownership.update_columns(owner: "timekeeping", generation: 3)
-    rows_before = timekeeping_row_counts
-    refuse = ->(_entry) { raise Pundit::NotAuthorizedError }
+    it "a Timekeeping-owner retry of a kept prepared delete receipt is confirmed through authorize_replay and refused when it refuses" do
+      ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
+      ownership.update_columns(monolith_store: "prepared", generation: 2)
+      entry = Timekeeping::LocalEntry.create!(company_id: kept_receipt_company.id, user_id: kept_receipt_admin.id,
+                                              project_id: kept_receipt_project.id, work_date: Date.current,
+                                              duration: 30.0, note: "to delete", bill_status: "unbilled")
+      expect(kept_receipt_gateway("req-kept-delete-1").destroy(entry_id: entry.id, authorize: ->(_entry) { }))
+        .to be(true)
+      ownership.update_columns(owner: "timekeeping", generation: 3)
+      rows_before = timekeeping_row_counts
+      refuse = ->(_entry) { raise Pundit::NotAuthorizedError }
 
-    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-    expect do
-      kept_receipt_gateway("req-kept-delete-2").destroy(entry_id: entry.id, authorize: ->(_entry) { },
-                                                        authorize_replay: refuse)
-    end.to raise_error(Pundit::NotAuthorizedError)
+      # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+      expect do
+        kept_receipt_gateway("req-kept-delete-2").destroy(entry_id: entry.id, authorize: ->(_entry) { },
+                                                          authorize_replay: refuse)
+      end.to raise_error(Pundit::NotAuthorizedError)
 
-    read_back = []
-    confirmed = kept_receipt_gateway("req-kept-delete-3").destroy(
-      entry_id: entry.id, authorize: refuse, authorize_replay: ->(record) { read_back << record.id }
-    )
-    expect(confirmed).to be(true)
-    expect(read_back).to eq([entry.id])
-    expect(timekeeping_row_counts).to eq(rows_before)
-  end
+      read_back = []
+      confirmed = kept_receipt_gateway("req-kept-delete-3").destroy(
+        entry_id: entry.id, authorize: refuse, authorize_replay: ->(record) { read_back << record.id }
+      )
+      expect(confirmed).to be(true)
+      expect(read_back).to eq([entry.id])
+      expect(timekeeping_row_counts).to eq(rows_before)
+    end
   end
 
   context "more tests 56" do
-  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-  it "replays a prepared update receipt stored with a resolved project when the archived-project retry sends the project id as a string" do
-    company = create(:company)
-    project = create(:project, billable: true, client: create(:client, company:))
-    admin = timekeeping_member(company, "admin", user: create(:user, current_workspace_id: company.id))
-    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
-    stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
-                                             work_date: Date.current, duration: 30.0, note: "prepared",
-                                             bill_status: "unbilled")
-    gateway_for = lambda do |request_id|
-      context = Timekeeping::WriteContext.new(company:, actor: admin, actor_kind: "user", request_id:,
-                                              idempotency_key: "prepared-update-archived-key")
-      # Doubles with no allowed methods: a forwarded write or a remote lookup fails the example.
-      described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-                          read_client: instance_double(Timekeeping::EntryApiClient))
+    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+    it "replays a prepared update receipt stored with a resolved project when the archived-project retry sends the project id as a string" do
+      company = create(:company)
+      project = create(:project, billable: true, client: create(:client, company:))
+      admin = timekeeping_member(company, "admin", user: create(:user, current_workspace_id: company.id))
+      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
+      stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                               work_date: Date.current, duration: 30.0, note: "prepared",
+                                               bill_status: "unbilled")
+      gateway_for = lambda do |request_id|
+        context = Timekeeping::WriteContext.new(company:, actor: admin, actor_kind: "user", request_id:,
+                                                idempotency_key: "prepared-update-archived-key")
+        # Doubles with no allowed methods: a forwarded write or a remote lookup fails the example.
+        described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                            read_client: instance_double(Timekeeping::EntryApiClient))
+      end
+
+      first = gateway_for.call("req-archived-update-1").update(
+        entry_id: stored.id, project:, attributes: { note: "edited" }, authorize: ->(_entry) { }
+      )
+      row_after_first = stored.reload.attributes
+      counts_after_first = timekeeping_row_counts
+
+      project.discard
+      read_back = []
+      replayed = gateway_for.call("req-archived-update-2").update(
+        entry_id: stored.id.to_s, requested_project_id: project.id.to_s, attributes: { note: "edited" },
+        authorize: ->(_entry) { raise Pundit::NotAuthorizedError },
+        authorize_replay: ->(entry) { read_back << entry.id }
+      ) { Project.kept.find(project.id) }
+
+      expect(replayed.id).to eq(first.id)
+      expect(replayed.note).to eq("edited")
+      expect(read_back).to eq([stored.id])
+      expect(stored.reload.attributes).to eq(row_after_first)
+      expect(timekeeping_row_counts).to eq(counts_after_first)
     end
-
-    first = gateway_for.call("req-archived-update-1").update(
-      entry_id: stored.id, project:, attributes: { note: "edited" }, authorize: ->(_entry) { }
-    )
-    row_after_first = stored.reload.attributes
-    counts_after_first = timekeeping_row_counts
-
-    project.discard
-    read_back = []
-    replayed = gateway_for.call("req-archived-update-2").update(
-      entry_id: stored.id.to_s, requested_project_id: project.id.to_s, attributes: { note: "edited" },
-      authorize: ->(_entry) { raise Pundit::NotAuthorizedError },
-      authorize_replay: ->(entry) { read_back << entry.id }
-    ) { Project.kept.find(project.id) }
-
-    expect(replayed.id).to eq(first.id)
-    expect(replayed.note).to eq("edited")
-    expect(read_back).to eq([stored.id])
-    expect(stored.reload.attributes).to eq(row_after_first)
-    expect(timekeeping_row_counts).to eq(counts_after_first)
-  end
   end
 
   context "more tests 57" do
-  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-  it "replays a kept prepared update receipt after re-cutover when its project was archived and forwards nothing" do
-    company = create(:company)
-    project = create(:project, billable: true, client: create(:client, company:))
-    admin = timekeeping_member(company, "admin", user: create(:user, current_workspace_id: company.id))
-    ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
-    ownership.update_columns(monolith_store: "prepared", generation: 2)
-    stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
-                                             work_date: Date.current, duration: 30.0, note: "prepared",
-                                             bill_status: "unbilled")
-    gateway_for = lambda do |request_id|
-      context = Timekeeping::WriteContext.new(company:, actor: admin, actor_kind: "user", request_id:,
-                                              idempotency_key: "kept-update-archived-key")
-      # Doubles with no allowed methods: a forwarded write or a remote lookup fails the example.
-      described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-                          read_client: instance_double(Timekeeping::EntryApiClient))
+    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+    it "replays a kept prepared update receipt after re-cutover when its project was archived and forwards nothing" do
+      company = create(:company)
+      project = create(:project, billable: true, client: create(:client, company:))
+      admin = timekeeping_member(company, "admin", user: create(:user, current_workspace_id: company.id))
+      ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
+      ownership.update_columns(monolith_store: "prepared", generation: 2)
+      stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                               work_date: Date.current, duration: 30.0, note: "prepared",
+                                               bill_status: "unbilled")
+      gateway_for = lambda do |request_id|
+        context = Timekeeping::WriteContext.new(company:, actor: admin, actor_kind: "user", request_id:,
+                                                idempotency_key: "kept-update-archived-key")
+        # Doubles with no allowed methods: a forwarded write or a remote lookup fails the example.
+        described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                            read_client: instance_double(Timekeeping::EntryApiClient))
+      end
+
+      first = gateway_for.call("req-kept-update-1").update(
+        entry_id: stored.id, project:, attributes: { note: "edited" }, authorize: ->(_entry) { }
+      )
+      row_after_first = stored.reload.attributes
+      ownership.update_columns(owner: "timekeeping", generation: 3)
+      counts_before_retry = timekeeping_row_counts
+      project.discard
+
+      replayed = gateway_for.call("req-kept-update-2").update(
+        entry_id: stored.id, requested_project_id: project.id.to_s, attributes: { note: "edited" },
+        authorize: ->(_entry) { }
+      ) { Project.kept.find(project.id) }
+
+      expect(replayed.id).to eq(first.id)
+      expect(replayed.note).to eq("edited")
+      expect(stored.reload.attributes).to eq(row_after_first)
+      expect(timekeeping_row_counts).to eq(counts_before_retry)
     end
-
-    first = gateway_for.call("req-kept-update-1").update(
-      entry_id: stored.id, project:, attributes: { note: "edited" }, authorize: ->(_entry) { }
-    )
-    row_after_first = stored.reload.attributes
-    ownership.update_columns(owner: "timekeeping", generation: 3)
-    counts_before_retry = timekeeping_row_counts
-    project.discard
-
-    replayed = gateway_for.call("req-kept-update-2").update(
-      entry_id: stored.id, requested_project_id: project.id.to_s, attributes: { note: "edited" },
-      authorize: ->(_entry) { }
-    ) { Project.kept.find(project.id) }
-
-    expect(replayed.id).to eq(first.id)
-    expect(replayed.note).to eq("edited")
-    expect(stored.reload.attributes).to eq(row_after_first)
-    expect(timekeeping_row_counts).to eq(counts_before_retry)
-  end
   end
 
   context "more tests 58" do
-  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-  it "reads back a prepared same-key delete replay with authorize_replay, not the delete policy, and writes nothing more" do
-    company = create(:company)
-    project = create(:project, billable: true, client: create(:client, company:))
-    admin = timekeeping_member(company, "admin", user: create(:user, current_workspace_id: company.id))
-    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
-    stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
-                                             work_date: Date.current, duration: 30.0, note: "prepared",
-                                             bill_status: "unbilled")
-    gateway_for = lambda do |request_id|
-      context = Timekeeping::WriteContext.new(company:, actor: admin, actor_kind: "user", request_id:,
-                                              idempotency_key: "prepared-delete-read-back-key")
-      described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-                          read_client: instance_double(Timekeeping::EntryApiClient))
+    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+    it "reads back a prepared same-key delete replay with authorize_replay, not the delete policy, and writes nothing more" do
+      company = create(:company)
+      project = create(:project, billable: true, client: create(:client, company:))
+      admin = timekeeping_member(company, "admin", user: create(:user, current_workspace_id: company.id))
+      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
+      stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                               work_date: Date.current, duration: 30.0, note: "prepared",
+                                               bill_status: "unbilled")
+      gateway_for = lambda do |request_id|
+        context = Timekeeping::WriteContext.new(company:, actor: admin, actor_kind: "user", request_id:,
+                                                idempotency_key: "prepared-delete-read-back-key")
+        described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                            read_client: instance_double(Timekeeping::EntryApiClient))
+      end
+
+      expect(gateway_for.call("req-read-back-del-1").destroy(entry_id: stored.id, authorize: ->(_entry) { })).to be(true)
+      discarded_at = stored.reload.discarded_at
+      counts_after_first = timekeeping_row_counts
+      read_back = []
+
+      replayed = gateway_for.call("req-read-back-del-2").destroy(
+        entry_id: stored.id, authorize: ->(_entry) { raise Pundit::NotAuthorizedError },
+        authorize_replay: ->(entry) { read_back << entry.id }
+      )
+
+      expect(replayed).to be(true)
+      expect(read_back).to eq([stored.id])
+      expect(stored.reload.discarded_at).to eq(discarded_at)
+      expect(timekeeping_row_counts).to eq(counts_after_first)
     end
-
-    expect(gateway_for.call("req-read-back-del-1").destroy(entry_id: stored.id, authorize: ->(_entry) { })).to be(true)
-    discarded_at = stored.reload.discarded_at
-    counts_after_first = timekeeping_row_counts
-    read_back = []
-
-    replayed = gateway_for.call("req-read-back-del-2").destroy(
-      entry_id: stored.id, authorize: ->(_entry) { raise Pundit::NotAuthorizedError },
-      authorize_replay: ->(entry) { read_back << entry.id }
-    )
-
-    expect(replayed).to be(true)
-    expect(read_back).to eq([stored.id])
-    expect(stored.reload.discarded_at).to eq(discarded_at)
-    expect(timekeeping_row_counts).to eq(counts_after_first)
-  end
   end
 
   context "more tests 59" do
-  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-  it "confirms nothing and changes no row when authorize_replay refuses a prepared delete replay the delete policy allows" do
-    company = create(:company)
-    project = create(:project, billable: true, client: create(:client, company:))
-    admin = timekeeping_member(company, "admin", user: create(:user, current_workspace_id: company.id))
-    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
-    stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
-                                             work_date: Date.current, duration: 30.0, note: "prepared",
-                                             bill_status: "unbilled")
-    gateway_for = lambda do |request_id|
-      context = Timekeeping::WriteContext.new(company:, actor: admin, actor_kind: "user", request_id:,
-                                              idempotency_key: "prepared-delete-refused-read-key")
-      described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-                          read_client: instance_double(Timekeeping::EntryApiClient))
-    end
-    gateway_for.call("req-refused-read-del-1").destroy(entry_id: stored.id, authorize: ->(_entry) { })
-    discarded_at = stored.reload.discarded_at
-    counts_after_first = timekeeping_row_counts
+    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+    it "confirms nothing and changes no row when authorize_replay refuses a prepared delete replay the delete policy allows" do
+      company = create(:company)
+      project = create(:project, billable: true, client: create(:client, company:))
+      admin = timekeeping_member(company, "admin", user: create(:user, current_workspace_id: company.id))
+      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
+      stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                               work_date: Date.current, duration: 30.0, note: "prepared",
+                                               bill_status: "unbilled")
+      gateway_for = lambda do |request_id|
+        context = Timekeeping::WriteContext.new(company:, actor: admin, actor_kind: "user", request_id:,
+                                                idempotency_key: "prepared-delete-refused-read-key")
+        described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                            read_client: instance_double(Timekeeping::EntryApiClient))
+      end
+      gateway_for.call("req-refused-read-del-1").destroy(entry_id: stored.id, authorize: ->(_entry) { })
+      discarded_at = stored.reload.discarded_at
+      counts_after_first = timekeeping_row_counts
 
-    expect do
-      gateway_for.call("req-refused-read-del-2").destroy(
-        entry_id: stored.id, authorize: ->(_entry) { },
-        authorize_replay: ->(_entry) { raise Pundit::NotAuthorizedError }
-      )
-    end.to raise_error(Pundit::NotAuthorizedError)
-    expect(stored.reload.discarded_at).to eq(discarded_at)
-    expect(timekeeping_row_counts).to eq(counts_after_first)
-  end
+      expect do
+        gateway_for.call("req-refused-read-del-2").destroy(
+          entry_id: stored.id, authorize: ->(_entry) { },
+          authorize_replay: ->(_entry) { raise Pundit::NotAuthorizedError }
+        )
+      end.to raise_error(Pundit::NotAuthorizedError)
+      expect(stored.reload.discarded_at).to eq(discarded_at)
+      expect(timekeeping_row_counts).to eq(counts_after_first)
+    end
   end
 
   context "more tests 60" do
-  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-  it "reads back a kept prepared delete receipt after re-cutover with authorize_replay and forwards nothing" do
-    company = create(:company)
-    project = create(:project, billable: true, client: create(:client, company:))
-    admin = timekeeping_member(company, "admin", user: create(:user, current_workspace_id: company.id))
-    ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
-    ownership.update_columns(monolith_store: "prepared", generation: 2)
-    stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
-                                             work_date: Date.current, duration: 30.0, note: "prepared",
-                                             bill_status: "unbilled")
-    gateway_for = lambda do |request_id|
-      context = Timekeeping::WriteContext.new(company:, actor: admin, actor_kind: "user", request_id:,
-                                              idempotency_key: "kept-delete-read-back-key")
-      # Doubles with no allowed methods: a forwarded DELETE or a remote lookup fails the example.
-      described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-                          read_client: instance_double(Timekeeping::EntryApiClient))
+    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+    it "reads back a kept prepared delete receipt after re-cutover with authorize_replay and forwards nothing" do
+      company = create(:company)
+      project = create(:project, billable: true, client: create(:client, company:))
+      admin = timekeeping_member(company, "admin", user: create(:user, current_workspace_id: company.id))
+      ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
+      ownership.update_columns(monolith_store: "prepared", generation: 2)
+      stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                               work_date: Date.current, duration: 30.0, note: "prepared",
+                                               bill_status: "unbilled")
+      gateway_for = lambda do |request_id|
+        context = Timekeeping::WriteContext.new(company:, actor: admin, actor_kind: "user", request_id:,
+                                                idempotency_key: "kept-delete-read-back-key")
+        # Doubles with no allowed methods: a forwarded DELETE or a remote lookup fails the example.
+        described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                            read_client: instance_double(Timekeeping::EntryApiClient))
+      end
+      gateway_for.call("req-kept-del-1").destroy(entry_id: stored.id, authorize: ->(_entry) { })
+      discarded_at = stored.reload.discarded_at
+      ownership.update_columns(owner: "timekeeping", generation: 3)
+      counts_before_retry = timekeeping_row_counts
+      read_back = []
+
+      replayed = gateway_for.call("req-kept-del-2").destroy(
+        entry_id: stored.id, authorize: ->(_entry) { raise Pundit::NotAuthorizedError },
+        authorize_replay: ->(entry) { read_back << entry.id }
+      )
+
+      expect(replayed).to be(true)
+      expect(read_back).to eq([stored.id])
+      expect(stored.reload.discarded_at).to eq(discarded_at)
+      expect(timekeeping_row_counts).to eq(counts_before_retry)
     end
-    gateway_for.call("req-kept-del-1").destroy(entry_id: stored.id, authorize: ->(_entry) { })
-    discarded_at = stored.reload.discarded_at
-    ownership.update_columns(owner: "timekeeping", generation: 3)
-    counts_before_retry = timekeeping_row_counts
-    read_back = []
-
-    replayed = gateway_for.call("req-kept-del-2").destroy(
-      entry_id: stored.id, authorize: ->(_entry) { raise Pundit::NotAuthorizedError },
-      authorize_replay: ->(entry) { read_back << entry.id }
-    )
-
-    expect(replayed).to be(true)
-    expect(read_back).to eq([stored.id])
-    expect(stored.reload.discarded_at).to eq(discarded_at)
-    expect(timekeeping_row_counts).to eq(counts_before_retry)
-  end
   end
 
   context "more tests 61" do
-  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-  it "a prepared update retried with the same key and the project id as a String replays after the project was archived" do
-    prepare_local_ownership!
-    company = create(:company)
-    owner = timekeeping_member(company, "owner")
-    project = create(:project, billable: true, client: create(:client, company:))
-    stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
-                                             work_date: Date.current, duration: 30.0, note: "before", bill_status: "unbilled")
-    gateway_for = lambda do |request_id|
-      context = Timekeeping::WriteContext.new(company:, actor: owner, actor_kind: "user", request_id:,
-                                              idempotency_key: "prepared-update-string-project-id")
-      # Doubles with no allowed methods: any forwarded call or remote lookup fails the example.
-      described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-                                    read_client: instance_double(Timekeeping::EntryApiClient))
+    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+    it "a prepared update retried with the same key and the project id as a String replays after the project was archived" do
+      prepare_local_ownership!
+      company = create(:company)
+      owner = timekeeping_member(company, "owner")
+      project = create(:project, billable: true, client: create(:client, company:))
+      stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
+                                               work_date: Date.current, duration: 30.0, note: "before", bill_status: "unbilled")
+      gateway_for = lambda do |request_id|
+        context = Timekeeping::WriteContext.new(company:, actor: owner, actor_kind: "user", request_id:,
+                                                idempotency_key: "prepared-update-string-project-id")
+        # Doubles with no allowed methods: any forwarded call or remote lookup fails the example.
+        described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                                      read_client: instance_double(Timekeeping::EntryApiClient))
+      end
+      attributes = { note: "edited before archive" }
+
+      # The first attempt is written with a project the block resolved from the database (an Integer id).
+      first = gateway_for.call("req-prepared-update-1").update(
+        entry_id: stored.id, requested_project_id: project.id.to_s, attributes:, authorize: ->(_) { }
+      ) { company.projects.kept.find(project.id.to_s) }
+      counts_after_first = timekeeping_row_counts
+      project.discard
+      resolved = []
+
+      replayed = gateway_for.call("req-prepared-update-2").update(
+        entry_id: stored.id, requested_project_id: project.id.to_s, attributes:, authorize: ->(_) { },
+        authorize_replay: ->(_) { }
+      ) { resolved << :called && company.projects.kept.find(project.id.to_s) }
+
+      expect([replayed.id, replayed.note]).to eq([first.id, "edited before archive"])
+      expect(timekeeping_row_counts).to eq(counts_after_first)
+      expect(Timekeeping::LocalEntry.find(stored.id).note).to eq("edited before archive")
     end
-    attributes = { note: "edited before archive" }
-
-    # The first attempt is written with a project the block resolved from the database (an Integer id).
-    first = gateway_for.call("req-prepared-update-1").update(
-      entry_id: stored.id, requested_project_id: project.id.to_s, attributes:, authorize: ->(_) { }
-    ) { company.projects.kept.find(project.id.to_s) }
-    counts_after_first = timekeeping_row_counts
-    project.discard
-    resolved = []
-
-    replayed = gateway_for.call("req-prepared-update-2").update(
-      entry_id: stored.id, requested_project_id: project.id.to_s, attributes:, authorize: ->(_) { },
-      authorize_replay: ->(_) { }
-    ) { resolved << :called && company.projects.kept.find(project.id.to_s) }
-
-    expect([replayed.id, replayed.note]).to eq([first.id, "edited before archive"])
-    expect(timekeeping_row_counts).to eq(counts_after_first)
-    expect(Timekeeping::LocalEntry.find(stored.id).note).to eq("edited before archive")
-  end
   end
 
   context "more tests 62" do
-  # The owner's scope note: "rollback and re-cutover keep every idempotency receipt".
-  it "after re-cutover a kept prepared update receipt answers the same-key retry with the project archived and forwards nothing" do
-    ownership = prepare_local_ownership!
-    company = create(:company)
-    owner = timekeeping_member(company, "owner")
-    project = create(:project, billable: true, client: create(:client, company:))
-    stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
-                                             work_date: Date.current, duration: 30.0, note: "before", bill_status: "unbilled")
-    gateway_for = lambda do |request_id|
-      context = Timekeeping::WriteContext.new(company:, actor: owner, actor_kind: "user", request_id:,
-                                              idempotency_key: "kept-prepared-update-recutover")
-      # Doubles with no allowed methods: a forwarded update or a remote lookup fails the example.
-      described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-                                    read_client: instance_double(Timekeeping::EntryApiClient))
+    # The owner's scope note: "rollback and re-cutover keep every idempotency receipt".
+    it "after re-cutover a kept prepared update receipt answers the same-key retry with the project archived and forwards nothing" do
+      ownership = prepare_local_ownership!
+      company = create(:company)
+      owner = timekeeping_member(company, "owner")
+      project = create(:project, billable: true, client: create(:client, company:))
+      stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
+                                               work_date: Date.current, duration: 30.0, note: "before", bill_status: "unbilled")
+      gateway_for = lambda do |request_id|
+        context = Timekeeping::WriteContext.new(company:, actor: owner, actor_kind: "user", request_id:,
+                                                idempotency_key: "kept-prepared-update-recutover")
+        # Doubles with no allowed methods: a forwarded update or a remote lookup fails the example.
+        described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                                      read_client: instance_double(Timekeeping::EntryApiClient))
+      end
+      attributes = { note: "edited in the prepared store" }
+      first = gateway_for.call("req-kept-update-1").update(
+        entry_id: stored.id, requested_project_id: project.id.to_s, attributes:, authorize: ->(_) { }
+      ) { company.projects.kept.find(project.id.to_s) }
+      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
+                          .update_columns(owner: "timekeeping", generation: ownership.reload.generation + 1)
+      project.discard
+      counts_before = timekeeping_row_counts
+
+      replayed = gateway_for.call("req-kept-update-2").update(
+        entry_id: stored.id, requested_project_id: project.id.to_s, attributes:, authorize: ->(_) { },
+        authorize_replay: ->(_) { }
+      ) { company.projects.kept.find(project.id.to_s) }
+
+      expect([replayed.id, replayed.note]).to eq([first.id, "edited in the prepared store"])
+      expect(timekeeping_row_counts).to eq(counts_before)
     end
-    attributes = { note: "edited in the prepared store" }
-    first = gateway_for.call("req-kept-update-1").update(
-      entry_id: stored.id, requested_project_id: project.id.to_s, attributes:, authorize: ->(_) { }
-    ) { company.projects.kept.find(project.id.to_s) }
-    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
-                        .update_columns(owner: "timekeeping", generation: ownership.reload.generation + 1)
-    project.discard
-    counts_before = timekeeping_row_counts
-
-    replayed = gateway_for.call("req-kept-update-2").update(
-      entry_id: stored.id, requested_project_id: project.id.to_s, attributes:, authorize: ->(_) { },
-      authorize_replay: ->(_) { }
-    ) { company.projects.kept.find(project.id.to_s) }
-
-    expect([replayed.id, replayed.note]).to eq([first.id, "edited in the prepared store"])
-    expect(timekeeping_row_counts).to eq(counts_before)
-  end
   end
 
   context "more tests 63" do
-  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-  it "a prepared delete retried with the same Idempotency-Key is read back with authorize_replay, not the delete policy" do
-    prepare_local_ownership!
-    company = create(:company)
-    owner = timekeeping_member(company, "owner")
-    project = create(:project, billable: true, client: create(:client, company:))
-    stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
-                                             work_date: Date.current, duration: 30.0, note: "n", bill_status: "unbilled")
-    gateway_for = lambda do |request_id|
-      context = Timekeeping::WriteContext.new(company:, actor: owner, actor_kind: "user", request_id:,
-                                              idempotency_key: "prepared-delete-read-back")
-      described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-                                    read_client: instance_double(Timekeeping::EntryApiClient))
+    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+    it "a prepared delete retried with the same Idempotency-Key is read back with authorize_replay, not the delete policy" do
+      prepare_local_ownership!
+      company = create(:company)
+      owner = timekeeping_member(company, "owner")
+      project = create(:project, billable: true, client: create(:client, company:))
+      stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
+                                               work_date: Date.current, duration: 30.0, note: "n", bill_status: "unbilled")
+      gateway_for = lambda do |request_id|
+        context = Timekeeping::WriteContext.new(company:, actor: owner, actor_kind: "user", request_id:,
+                                                idempotency_key: "prepared-delete-read-back")
+        described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                                      read_client: instance_double(Timekeeping::EntryApiClient))
+      end
+      expect(gateway_for.call("req-prepared-delete-1").destroy(entry_id: stored.id, authorize: ->(_) { })).to be(true)
+      counts_after_first = timekeeping_row_counts
+      read_back = []
+
+      expect(gateway_for.call("req-prepared-delete-2").destroy(
+        entry_id: stored.id, authorize: ->(_) { raise Pundit::NotAuthorizedError },
+        authorize_replay: ->(replayed) { read_back << replayed.id }
+      )).to be(true)
+
+      expect(read_back).to eq([stored.id])
+      expect(timekeeping_row_counts).to eq(counts_after_first)
     end
-    expect(gateway_for.call("req-prepared-delete-1").destroy(entry_id: stored.id, authorize: ->(_) { })).to be(true)
-    counts_after_first = timekeeping_row_counts
-    read_back = []
-
-    expect(gateway_for.call("req-prepared-delete-2").destroy(
-      entry_id: stored.id, authorize: ->(_) { raise Pundit::NotAuthorizedError },
-      authorize_replay: ->(replayed) { read_back << replayed.id }
-    )).to be(true)
-
-    expect(read_back).to eq([stored.id])
-    expect(timekeeping_row_counts).to eq(counts_after_first)
-  end
   end
 
   context "more tests 64" do
-  # The retry has no client key, so it is answered by the replay-only local write after the prepared lookup misses.
-  it "a prepared delete retried without a client key after the lookup misses is read back with authorize_replay" do
-    prepare_local_ownership!
-    company = create(:company)
-    owner = timekeeping_member(company, "owner")
-    project = create(:project, billable: true, client: create(:client, company:))
-    stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
-                                             work_date: Date.current, duration: 30.0, note: "n", bill_status: "unbilled")
-    gateway = lambda do
-      context = Timekeeping::WriteContext.new(company:, actor: owner, actor_kind: "user",
-                                              request_id: "req-prepared-lost-delete")
-      described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-                                    read_client: instance_double(Timekeeping::EntryApiClient))
+    # The retry has no client key, so it is answered by the replay-only local write after the prepared lookup misses.
+    it "a prepared delete retried without a client key after the lookup misses is read back with authorize_replay" do
+      prepare_local_ownership!
+      company = create(:company)
+      owner = timekeeping_member(company, "owner")
+      project = create(:project, billable: true, client: create(:client, company:))
+      stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
+                                               work_date: Date.current, duration: 30.0, note: "n", bill_status: "unbilled")
+      gateway = lambda do
+        context = Timekeeping::WriteContext.new(company:, actor: owner, actor_kind: "user",
+                                                request_id: "req-prepared-lost-delete")
+        described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                                      read_client: instance_double(Timekeeping::EntryApiClient))
+      end
+      expect(gateway.call.destroy(entry_id: stored.id, authorize: ->(_) { })).to be(true)
+      counts_after_first = timekeeping_row_counts
+      read_back = []
+
+      expect(gateway.call.destroy(
+        entry_id: stored.id, authorize: ->(_) { raise Pundit::NotAuthorizedError },
+        authorize_replay: ->(replayed) { read_back << replayed.id }
+      )).to be(true)
+
+      expect(read_back).to eq([stored.id])
+      expect(timekeeping_row_counts).to eq(counts_after_first)
     end
-    expect(gateway.call.destroy(entry_id: stored.id, authorize: ->(_) { })).to be(true)
-    counts_after_first = timekeeping_row_counts
-    read_back = []
-
-    expect(gateway.call.destroy(
-      entry_id: stored.id, authorize: ->(_) { raise Pundit::NotAuthorizedError },
-      authorize_replay: ->(replayed) { read_back << replayed.id }
-    )).to be(true)
-
-    expect(read_back).to eq([stored.id])
-    expect(timekeeping_row_counts).to eq(counts_after_first)
-  end
   end
 
   context "more tests 65" do
-  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-  it "a Timekeeping delete replayed from its receipt after the lookup misses is read back with authorize_replay" do
-    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(owner: "timekeeping", generation: 2)
-    company = create(:company)
-    admin = timekeeping_member(company, "admin")
-    project = create(:project, billable: true, client: create(:client, company:))
-    context = Timekeeping::WriteContext.new(company:, actor: admin, actor_kind: "user", request_id: "req-tk-lost-delete")
-    replayed_row = {
-      "id" => 4_747, "company_id" => company.id, "version" => 2, "project_id" => project.id,
-      "user_id" => admin.id, "work_date" => Date.current.iso8601, "duration" => 60.0, "note" => "Gone",
-      "bill_status" => "unbilled", "review_status" => "not_required", "source" => "manual", "source_metadata" => {},
-      "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil, "locked" => false
-    }
-    read_client = instance_double(Timekeeping::EntryApiClient)
-    allow(read_client).to receive(:show_entry)
-      .and_raise(ActiveRecord::RecordNotFound.new("Couldn't find TimesheetEntry", "TimesheetEntry"))
-    write_client = instance_double(Timekeeping::EntryWriteClient)
-    allow(write_client).to receive(:replay_destroy_entry).and_return(replayed_row)
-    read_back = []
+    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+    it "a Timekeeping delete replayed from its receipt after the lookup misses is read back with authorize_replay" do
+      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(owner: "timekeeping", generation: 2)
+      company = create(:company)
+      admin = timekeeping_member(company, "admin")
+      project = create(:project, billable: true, client: create(:client, company:))
+      context = Timekeeping::WriteContext.new(company:, actor: admin, actor_kind: "user", request_id: "req-tk-lost-delete")
+      replayed_row = {
+        "id" => 4_747, "company_id" => company.id, "version" => 2, "project_id" => project.id,
+        "user_id" => admin.id, "work_date" => Date.current.iso8601, "duration" => 60.0, "note" => "Gone",
+        "bill_status" => "unbilled", "review_status" => "not_required", "source" => "manual", "source_metadata" => {},
+        "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil, "locked" => false
+      }
+      read_client = instance_double(Timekeeping::EntryApiClient)
+      allow(read_client).to receive(:show_entry)
+        .and_raise(ActiveRecord::RecordNotFound.new("Couldn't find TimesheetEntry", "TimesheetEntry"))
+      write_client = instance_double(Timekeeping::EntryWriteClient)
+      allow(write_client).to receive(:replay_destroy_entry).and_return(replayed_row)
+      read_back = []
 
-    expect(described_class.new(context:, write_client:, read_client:).destroy(
-      entry_id: 4_747, authorize: ->(_) { raise Pundit::NotAuthorizedError },
-      authorize_replay: ->(replayed) { read_back << replayed.id }
-    )).to be(true)
+      expect(described_class.new(context:, write_client:, read_client:).destroy(
+        entry_id: 4_747, authorize: ->(_) { raise Pundit::NotAuthorizedError },
+        authorize_replay: ->(replayed) { read_back << replayed.id }
+      )).to be(true)
 
-    expect(read_back).to eq([4_747])
-    expect(write_client).to have_received(:replay_destroy_entry).once
-  end
+      expect(read_back).to eq([4_747])
+      expect(write_client).to have_received(:replay_destroy_entry).once
+    end
   end
 
   context "more tests 66" do
-  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-  it "after re-cutover a kept prepared delete receipt is read back with authorize_replay and forwards nothing" do
-    ownership = prepare_local_ownership!
-    company = create(:company)
-    owner = timekeeping_member(company, "owner")
-    project = create(:project, billable: true, client: create(:client, company:))
-    stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
-                                             work_date: Date.current, duration: 30.0, note: "n", bill_status: "unbilled")
-    gateway_for = lambda do |request_id|
-      context = Timekeeping::WriteContext.new(company:, actor: owner, actor_kind: "user", request_id:,
-                                              idempotency_key: "kept-prepared-delete-recutover")
-      # Doubles with no allowed methods: a forwarded delete or a remote lookup fails the example.
-      described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-                                    read_client: instance_double(Timekeeping::EntryApiClient))
+    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+    it "after re-cutover a kept prepared delete receipt is read back with authorize_replay and forwards nothing" do
+      ownership = prepare_local_ownership!
+      company = create(:company)
+      owner = timekeeping_member(company, "owner")
+      project = create(:project, billable: true, client: create(:client, company:))
+      stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
+                                               work_date: Date.current, duration: 30.0, note: "n", bill_status: "unbilled")
+      gateway_for = lambda do |request_id|
+        context = Timekeeping::WriteContext.new(company:, actor: owner, actor_kind: "user", request_id:,
+                                                idempotency_key: "kept-prepared-delete-recutover")
+        # Doubles with no allowed methods: a forwarded delete or a remote lookup fails the example.
+        described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                                      read_client: instance_double(Timekeeping::EntryApiClient))
+      end
+      expect(gateway_for.call("req-kept-delete-1").destroy(entry_id: stored.id, authorize: ->(_) { })).to be(true)
+      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
+                          .update_columns(owner: "timekeeping", generation: ownership.reload.generation + 1)
+      counts_before = timekeeping_row_counts
+      read_back = []
+
+      expect(gateway_for.call("req-kept-delete-2").destroy(
+        entry_id: stored.id, authorize: ->(_) { raise Pundit::NotAuthorizedError },
+        authorize_replay: ->(replayed) { read_back << replayed.id }
+      )).to be(true)
+
+      expect(read_back).to eq([stored.id])
+      expect(timekeeping_row_counts).to eq(counts_before)
     end
-    expect(gateway_for.call("req-kept-delete-1").destroy(entry_id: stored.id, authorize: ->(_) { })).to be(true)
-    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
-                        .update_columns(owner: "timekeeping", generation: ownership.reload.generation + 1)
-    counts_before = timekeeping_row_counts
-    read_back = []
-
-    expect(gateway_for.call("req-kept-delete-2").destroy(
-      entry_id: stored.id, authorize: ->(_) { raise Pundit::NotAuthorizedError },
-      authorize_replay: ->(replayed) { read_back << replayed.id }
-    )).to be(true)
-
-    expect(read_back).to eq([stored.id])
-    expect(timekeeping_row_counts).to eq(counts_before)
-  end
   end
 
   context "more tests 67" do
-  # The read permission still decides a replay: a caller it refuses gets no confirmation of the delete.
-  it "a prepared delete replay that authorize_replay refuses confirms nothing and changes no row" do
-    prepare_local_ownership!
-    company = create(:company)
-    owner = timekeeping_member(company, "owner")
-    project = create(:project, billable: true, client: create(:client, company:))
-    stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
-                                             work_date: Date.current, duration: 30.0, note: "n", bill_status: "unbilled")
-    gateway_for = lambda do |request_id|
-      context = Timekeeping::WriteContext.new(company:, actor: owner, actor_kind: "user", request_id:,
-                                              idempotency_key: "prepared-delete-refused-read-back")
-      described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-                                    read_client: instance_double(Timekeeping::EntryApiClient))
+    # The read permission still decides a replay: a caller it refuses gets no confirmation of the delete.
+    it "a prepared delete replay that authorize_replay refuses confirms nothing and changes no row" do
+      prepare_local_ownership!
+      company = create(:company)
+      owner = timekeeping_member(company, "owner")
+      project = create(:project, billable: true, client: create(:client, company:))
+      stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
+                                               work_date: Date.current, duration: 30.0, note: "n", bill_status: "unbilled")
+      gateway_for = lambda do |request_id|
+        context = Timekeeping::WriteContext.new(company:, actor: owner, actor_kind: "user", request_id:,
+                                                idempotency_key: "prepared-delete-refused-read-back")
+        described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                                      read_client: instance_double(Timekeeping::EntryApiClient))
+      end
+      expect(gateway_for.call("req-refused-delete-1").destroy(entry_id: stored.id, authorize: ->(_) { })).to be(true)
+      counts_after_first = timekeeping_row_counts
+      checked = []
+
+      expect do
+        gateway_for.call("req-refused-delete-2").destroy(
+          entry_id: stored.id, authorize: ->(_) { },
+          authorize_replay: lambda do |replayed|
+            checked << replayed.id
+            raise Pundit::NotAuthorizedError
+          end
+        )
+      end.to raise_error(Pundit::NotAuthorizedError)
+
+      expect(checked).to eq([stored.id])
+      expect(timekeeping_row_counts).to eq(counts_after_first)
     end
-    expect(gateway_for.call("req-refused-delete-1").destroy(entry_id: stored.id, authorize: ->(_) { })).to be(true)
-    counts_after_first = timekeeping_row_counts
-    checked = []
-
-    expect do
-      gateway_for.call("req-refused-delete-2").destroy(
-        entry_id: stored.id, authorize: ->(_) { },
-        authorize_replay: lambda do |replayed|
-          checked << replayed.id
-          raise Pundit::NotAuthorizedError
-        end
-      )
-    end.to raise_error(Pundit::NotAuthorizedError)
-
-    expect(checked).to eq([stored.id])
-    expect(timekeeping_row_counts).to eq(counts_after_first)
-  end
   end
 
   context "more tests 68" do
-  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-  # Scenario: the same retry is delivered twice after the archive; each must replay, and neither may reach the project lookup or write.
-  it "replays a prepared update retried twice after its project was archived without resolving the project or writing again" do
-    prepare_local_ownership!
-    company = create(:company)
-    project = create(:project, billable: true, client: create(:client, company:))
-    user = timekeeping_member(company, "admin")
-    entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: project.id,
-                                            work_date: Date.current, duration: 30.0, note: "before",
-                                            bill_status: "unbilled")
-    attributes = { duration: 45, work_date: Date.current, note: "archived later", bill_status: "unbilled" }
-    resolved = []
-    update_once = lambda do |request_id|
-      context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user", request_id:,
-                                              idempotency_key: "prepared-archived-update-twice")
-      # Doubles with no allowed methods: any forwarded call or remote lookup fails the example.
-      described_class.new(
-        context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-        read_client: instance_double(Timekeeping::EntryApiClient)
-      ).update(entry_id: entry.id.to_s, requested_project_id: project.id.to_s, attributes:,
-               authorize: ->(_entry) { }, authorize_replay: ->(_entry) { }) do
-        resolved << request_id
-        Project.kept.find(project.id.to_s)
+    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+    # Scenario: the same retry is delivered twice after the archive; each must replay, and neither may reach the project lookup or write.
+    it "replays a prepared update retried twice after its project was archived without resolving the project or writing again" do
+      prepare_local_ownership!
+      company = create(:company)
+      project = create(:project, billable: true, client: create(:client, company:))
+      user = timekeeping_member(company, "admin")
+      entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: project.id,
+                                              work_date: Date.current, duration: 30.0, note: "before",
+                                              bill_status: "unbilled")
+      attributes = { duration: 45, work_date: Date.current, note: "archived later", bill_status: "unbilled" }
+      resolved = []
+      update_once = lambda do |request_id|
+        context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user", request_id:,
+                                                idempotency_key: "prepared-archived-update-twice")
+        # Doubles with no allowed methods: any forwarded call or remote lookup fails the example.
+        described_class.new(
+          context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+          read_client: instance_double(Timekeeping::EntryApiClient)
+        ).update(entry_id: entry.id.to_s, requested_project_id: project.id.to_s, attributes:,
+                 authorize: ->(_entry) { }, authorize_replay: ->(_entry) { }) do
+          resolved << request_id
+          Project.kept.find(project.id.to_s)
+        end
       end
+
+      first = update_once.call("req-archived-twice-1")
+      after_first = timekeeping_row_counts
+      stored_after_first = Timekeeping::LocalEntry.find(entry.id).attributes
+      project.discard
+
+      second = update_once.call("req-archived-twice-2")
+      third = update_once.call("req-archived-twice-3")
+
+      expect([second.id, second.note]).to eq([first.id, "archived later"])
+      expect([third.id, third.note]).to eq([first.id, "archived later"])
+      expect(resolved).to eq(["req-archived-twice-1"])
+      expect(timekeeping_row_counts).to eq(after_first)
+      expect(Timekeeping::LocalEntry.find(entry.id).attributes).to eq(stored_after_first)
     end
-
-    first = update_once.call("req-archived-twice-1")
-    after_first = timekeeping_row_counts
-    stored_after_first = Timekeeping::LocalEntry.find(entry.id).attributes
-    project.discard
-
-    second = update_once.call("req-archived-twice-2")
-    third = update_once.call("req-archived-twice-3")
-
-    expect([second.id, second.note]).to eq([first.id, "archived later"])
-    expect([third.id, third.note]).to eq([first.id, "archived later"])
-    expect(resolved).to eq(["req-archived-twice-1"])
-    expect(timekeeping_row_counts).to eq(after_first)
-    expect(Timekeeping::LocalEntry.find(entry.id).attributes).to eq(stored_after_first)
-  end
   end
 
   context "more tests 69" do
-  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-  # Scenario: a wrong project id under the stored key. Only the same key and body replay; a changed project id must be
-  # refused as a reused key from the stored receipt, never replayed, never resolved and never written.
-  it "refuses a prepared update retry that names another project under the stored key after the archive as a reused key and writes nothing" do
-    prepare_local_ownership!
-    company = create(:company)
-    project = create(:project, billable: true, client: create(:client, company:))
-    other_project = create(:project, billable: true, client: create(:client, company:))
-    user = timekeeping_member(company, "admin")
-    entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: project.id,
-                                            work_date: Date.current, duration: 30.0, note: "before",
-                                            bill_status: "unbilled")
-    attributes = { duration: 45, work_date: Date.current, note: "first answer", bill_status: "unbilled" }
-    resolved = []
-    update_with = lambda do |request_id, requested_project_id|
-      context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user", request_id:,
-                                              idempotency_key: "prepared-archived-other-project")
-      # Doubles with no allowed methods: any forwarded call or remote lookup fails the example.
-      described_class.new(
-        context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-        read_client: instance_double(Timekeeping::EntryApiClient)
-      ).update(entry_id: entry.id.to_s, requested_project_id:, attributes:,
-               authorize: ->(_entry) { }, authorize_replay: ->(_entry) { }) do
-        resolved << requested_project_id
-        Project.kept.find(requested_project_id)
+    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+    # Scenario: a wrong project id under the stored key. Only the same key and body replay; a changed project id must be
+    # refused as a reused key from the stored receipt, never replayed, never resolved and never written.
+    it "refuses a prepared update retry that names another project under the stored key after the archive as a reused key and writes nothing" do
+      prepare_local_ownership!
+      company = create(:company)
+      project = create(:project, billable: true, client: create(:client, company:))
+      other_project = create(:project, billable: true, client: create(:client, company:))
+      user = timekeeping_member(company, "admin")
+      entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: project.id,
+                                              work_date: Date.current, duration: 30.0, note: "before",
+                                              bill_status: "unbilled")
+      attributes = { duration: 45, work_date: Date.current, note: "first answer", bill_status: "unbilled" }
+      resolved = []
+      update_with = lambda do |request_id, requested_project_id|
+        context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user", request_id:,
+                                                idempotency_key: "prepared-archived-other-project")
+        # Doubles with no allowed methods: any forwarded call or remote lookup fails the example.
+        described_class.new(
+          context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+          read_client: instance_double(Timekeeping::EntryApiClient)
+        ).update(entry_id: entry.id.to_s, requested_project_id:, attributes:,
+                 authorize: ->(_entry) { }, authorize_replay: ->(_entry) { }) do
+          resolved << requested_project_id
+          Project.kept.find(requested_project_id)
+        end
       end
+
+      update_with.call("req-other-project-1", project.id.to_s)
+      after_first = timekeeping_row_counts
+      stored_after_first = Timekeeping::LocalEntry.find(entry.id).attributes
+      project.discard
+
+      expect { update_with.call("req-other-project-2", other_project.id.to_s) }
+        .to raise_error(Timekeeping::EntryWriteClient::Rejected)
+      expect(resolved).to eq([project.id.to_s])
+      expect(timekeeping_row_counts).to eq(after_first)
+      expect(Timekeeping::LocalEntry.find(entry.id).attributes).to eq(stored_after_first)
     end
-
-    update_with.call("req-other-project-1", project.id.to_s)
-    after_first = timekeeping_row_counts
-    stored_after_first = Timekeeping::LocalEntry.find(entry.id).attributes
-    project.discard
-
-    expect { update_with.call("req-other-project-2", other_project.id.to_s) }
-      .to raise_error(Timekeeping::EntryWriteClient::Rejected)
-    expect(resolved).to eq([project.id.to_s])
-    expect(timekeeping_row_counts).to eq(after_first)
-    expect(Timekeeping::LocalEntry.find(entry.id).attributes).to eq(stored_after_first)
-  end
   end
 
   context "more tests 70" do
-  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-  # Scenario: the delete is delivered three times. The second arrives once the delete policy refuses (for example a
-  # closed edit window) and must be read back with authorize_replay; the third comes from a caller authorize_replay
-  # refuses and must confirm nothing and change nothing.
-  it "confirms a prepared delete retried after the delete policy turned refusing through authorize_replay and confirms nothing when authorize_replay refuses" do
-    prepare_local_ownership!
-    company = create(:company)
-    project = create(:project, billable: true, client: create(:client, company:))
-    user = timekeeping_member(company, "admin")
-    entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: project.id,
-                                            work_date: Date.current, duration: 30.0, note: "to discard",
-                                            bill_status: "unbilled")
-    destroy_with = lambda do |request_id, authorize:, authorize_replay:|
-      context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user", request_id:,
-                                              idempotency_key: "prepared-delete-read-back")
-      # Doubles with no allowed methods: any forwarded call or remote lookup fails the example.
-      described_class.new(
-        context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-        read_client: instance_double(Timekeeping::EntryApiClient)
-      ).destroy(entry_id: entry.id.to_s, authorize:, authorize_replay:)
+    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+    # Scenario: the delete is delivered three times. The second arrives once the delete policy refuses (for example a
+    # closed edit window) and must be read back with authorize_replay; the third comes from a caller authorize_replay
+    # refuses and must confirm nothing and change nothing.
+    it "confirms a prepared delete retried after the delete policy turned refusing through authorize_replay and confirms nothing when authorize_replay refuses" do
+      prepare_local_ownership!
+      company = create(:company)
+      project = create(:project, billable: true, client: create(:client, company:))
+      user = timekeeping_member(company, "admin")
+      entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: project.id,
+                                              work_date: Date.current, duration: 30.0, note: "to discard",
+                                              bill_status: "unbilled")
+      destroy_with = lambda do |request_id, authorize:, authorize_replay:|
+        context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user", request_id:,
+                                                idempotency_key: "prepared-delete-read-back")
+        # Doubles with no allowed methods: any forwarded call or remote lookup fails the example.
+        described_class.new(
+          context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+          read_client: instance_double(Timekeeping::EntryApiClient)
+        ).destroy(entry_id: entry.id.to_s, authorize:, authorize_replay:)
+      end
+      refuse = ->(_entry) { raise Pundit::NotAuthorizedError }
+
+      expect(destroy_with.call("req-read-back-1", authorize: ->(_entry) { }, authorize_replay: refuse)).to be(true)
+      after_first = timekeeping_row_counts
+      read_back = []
+
+      expect(destroy_with.call("req-read-back-2", authorize: refuse,
+                                                  authorize_replay: ->(replayed) { read_back << replayed.id })).to be(true)
+      expect(read_back).to eq([entry.id])
+      expect { destroy_with.call("req-read-back-3", authorize: ->(_entry) { }, authorize_replay: refuse) }
+        .to raise_error(Pundit::NotAuthorizedError)
+      expect(timekeeping_row_counts).to eq(after_first)
     end
-    refuse = ->(_entry) { raise Pundit::NotAuthorizedError }
-
-    expect(destroy_with.call("req-read-back-1", authorize: ->(_entry) { }, authorize_replay: refuse)).to be(true)
-    after_first = timekeeping_row_counts
-    read_back = []
-
-    expect(destroy_with.call("req-read-back-2", authorize: refuse,
-                                                authorize_replay: ->(replayed) { read_back << replayed.id })).to be(true)
-    expect(read_back).to eq([entry.id])
-    expect { destroy_with.call("req-read-back-3", authorize: ->(_entry) { }, authorize_replay: refuse) }
-      .to raise_error(Pundit::NotAuthorizedError)
-    expect(timekeeping_row_counts).to eq(after_first)
-  end
   end
 
   context "more tests 71" do
-  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
-  # Scenario: an ordering across a handoff. The delete commits in the prepared store, Timekeeping takes the entries
-  # over, and only then does the retry arrive; the receipt the prepared store kept must be read back with authorize_replay.
-  it "reads back a prepared delete retried after a re-cutover with authorize_replay while the delete policy refuses and forwards nothing" do
-    ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
-    ownership.update_columns(owner: "monolith", monolith_store: "prepared", generation: 2)
-    company = create(:company)
-    project = create(:project, billable: true, client: create(:client, company:))
-    user = timekeeping_member(company, "admin")
-    entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: project.id,
-                                            work_date: Date.current, duration: 30.0, note: "to discard",
-                                            bill_status: "unbilled")
-    destroy_with = lambda do |request_id, authorize:, authorize_replay:|
-      context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user", request_id:,
-                                              idempotency_key: "recutover-delete-read-back")
-      # Doubles with no allowed methods: any forward or remote lookup fails the example.
-      described_class.new(
-        context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-        read_client: instance_double(Timekeeping::EntryApiClient)
-      ).destroy(entry_id: entry.id.to_s, authorize:, authorize_replay:)
+    # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+    # Scenario: an ordering across a handoff. The delete commits in the prepared store, Timekeeping takes the entries
+    # over, and only then does the retry arrive; the receipt the prepared store kept must be read back with authorize_replay.
+    it "reads back a prepared delete retried after a re-cutover with authorize_replay while the delete policy refuses and forwards nothing" do
+      ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
+      ownership.update_columns(owner: "monolith", monolith_store: "prepared", generation: 2)
+      company = create(:company)
+      project = create(:project, billable: true, client: create(:client, company:))
+      user = timekeeping_member(company, "admin")
+      entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: project.id,
+                                              work_date: Date.current, duration: 30.0, note: "to discard",
+                                              bill_status: "unbilled")
+      destroy_with = lambda do |request_id, authorize:, authorize_replay:|
+        context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user", request_id:,
+                                                idempotency_key: "recutover-delete-read-back")
+        # Doubles with no allowed methods: any forward or remote lookup fails the example.
+        described_class.new(
+          context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+          read_client: instance_double(Timekeeping::EntryApiClient)
+        ).destroy(entry_id: entry.id.to_s, authorize:, authorize_replay:)
+      end
+
+      expect(destroy_with.call("req-recutover-delete-1", authorize: ->(_entry) { },
+                                                         authorize_replay: ->(_entry) { })).to be(true)
+      ownership.update_columns(owner: "timekeeping", generation: 3)
+      rows_before = timekeeping_row_counts
+      read_back = []
+
+      expect(destroy_with.call("req-recutover-delete-2", authorize: ->(_entry) { raise Pundit::NotAuthorizedError },
+                                                         authorize_replay: ->(replayed) { read_back << replayed.id })).to be(true)
+      expect(read_back).to eq([entry.id])
+      expect(timekeeping_row_counts).to eq(rows_before)
     end
-
-    expect(destroy_with.call("req-recutover-delete-1", authorize: ->(_entry) { },
-                                                       authorize_replay: ->(_entry) { })).to be(true)
-    ownership.update_columns(owner: "timekeeping", generation: 3)
-    rows_before = timekeeping_row_counts
-    read_back = []
-
-    expect(destroy_with.call("req-recutover-delete-2", authorize: ->(_entry) { raise Pundit::NotAuthorizedError },
-                                                       authorize_replay: ->(replayed) { read_back << replayed.id })).to be(true)
-    expect(read_back).to eq([entry.id])
-    expect(timekeeping_row_counts).to eq(rows_before)
-  end
   end
 end
 
