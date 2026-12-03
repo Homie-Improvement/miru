@@ -351,8 +351,7 @@ module Timekeeping
       def bulk_write(operation:, identity:, entry_ids:, check:, expected_generation:, scope:)
         perform(expected_generation) do |ownership, owner|
           replayed = replay_committed(ownership:, owner:, operation:, identity:,
-                                      keys: replay_keys(local_bulk_key(operation, identity)),
-                                      forwarded_body_for: bulk_body_from_answer(identity))
+                                      keys: replay_keys(local_bulk_key(operation, identity)))
           replayed ||= replay_carried_bulk(ownership:, operation:, identity:) if owner == :prepared
           entries = bulk_entries(ownership:, entry_ids:, scope:)
           if replayed
@@ -557,10 +556,14 @@ module Timekeeping
       # is then replayed as any receipt is: Timekeeping stored the fingerprint
       # of the requested ids the gateway named, or, before it took the named
       # fingerprint, the digest of the body it received, which is rebuilt from
-      # the ids the answer lists. A retry with the same requested ids and
+      # the ids the answer lists when they are some of the requested ids (see
+      # bulk_body_from_answer). A retry with the same requested ids and
       # project is answered from it, even when a skipped entry has become
-      # movable since, and is never written again; other values are refused
-      # as a reused key.
+      # movable since, and is never written again. A retry under the same key
+      # that names none of the answer's ids, or not all of them, or another
+      # project, is refused as a reused key. A retry that names the answer's
+      # ids and more cannot be told from a first attempt whose extra ids were
+      # not found or skipped, so it is answered from the receipt.
       def replay_carried_bulk(ownership:, operation:, identity:)
         return if context.idempotency_key.nil?
 
@@ -696,12 +699,14 @@ module Timekeeping
       end
 
       # The rebuilders below give the body a forwarded write of this request
-      # sent, from the request values and the receipt's stored answer. The
-      # answer holds every value that body read from state at the time (a
-      # billing default, normalized source fields, the ids sent), so the
-      # rebuilt body matches whatever that state is now. Each one builds the
-      # body with the same code the forward path uses, so the key order the
-      # digest depends on is the same.
+      # sent, from the request values and the receipt's stored answer. Every
+      # value the request gave comes from the request, so a retry that changes
+      # one rebuilds another body and is refused. Only a value that body read
+      # from state at the time (a billing default, an entry's stored source
+      # field, the ids sent) comes from the answer, so the rebuilt body
+      # matches whatever that state is now. Each one builds the body with the
+      # same code the forward path uses, so the key order the digest depends
+      # on is the same.
 
       # The target user id is the request's own, cast as the forward path sent
       # the resolved user's id, so a retry naming another user rebuilds
@@ -711,37 +716,49 @@ module Timekeeping
         fields = EntryWriteClient.forwarded_fields(attributes, actor_kind: context.actor_kind, operation: :create)
         target_user_id = user_id.nil? ? context.actor.id : ENTRY_ID_TYPE.cast(user_id)
         lambda do |answer|
-          body = forwarded_create_body(user: context.actor, project:, fields:, copied: copied_from(answer))
+          copied = replayed_draft_values(user: context.actor, project:, attributes: fields, answer:)
+          body = forwarded_create_body(user: context.actor, project:, fields:, copied:)
           as_json_value(body.merge("user_id" => target_user_id))
         end
       end
 
       def import_body_from_answer(user:, project:, final:)
+        attributes = create_time_attributes(final)
         lambda do |answer|
-          checked = create_time_attributes(final).to_h.stringify_keys.merge(copied_from(answer))
+          checked = attributes.to_h.stringify_keys.merge(replayed_draft_values(user:, project:, attributes:, answer:))
           as_json_value(forwarded_import_body(user:, project:, final:, checked:))
         end
       end
 
+      # As normalized_update_attributes, with the answer standing in for the
+      # entry: the answer's source fields are the stored ones normalized
+      # again, and normalizing twice gives what normalizing once gives.
       def update_body_from_answer(project:, attributes:)
         lambda do |answer|
-          fields = with_source_fields(attributes) { answer.slice(*EntryWriteClient::SOURCE_FIELDS) }
+          fields = with_source_fields(attributes) do |given|
+            TimesheetEntry.normalized_source_fields(
+              source: given.fetch("source", answer["source"]),
+              source_metadata: given.fetch("source_metadata", answer["source_metadata"])
+            )
+          end
           as_json_value(EntryWriteClient.forwarded_fields(fields.merge("project_id" => project.id),
                                                           actor_kind: context.actor_kind, operation: :update))
         end
       end
 
-      # The ids the answer lists, sorted as EntryWriteClient sends them, and
-      # the target project of a move.
+      # A forwarded bulk write sends the requested ids still found or movable,
+      # so the ids its answer lists are some of the requested ones, never
+      # others. A receipt whose answer lists an id this request does not name,
+      # or every id it names (a body over all of them hashes as the identity
+      # does), rebuilds nothing, so only the identity can match it.
       def bulk_body_from_answer(identity)
+        requested = identity.fetch("entry_ids")
         lambda do |answer|
-          ids = Array(answer["results"]).filter_map { |result| result["entry_id"] }.sort_by(&:to_i)
-          { "entry_ids" => ids }.merge(identity.slice("project_id"))
-        end
-      end
+          ids = Array(answer["results"]).filter_map { |result| ENTRY_ID_TYPE.cast(result["entry_id"]) }
+          next unless ids.size < requested.size && (ids - requested).empty?
 
-      def copied_from(answer)
-        create_copied_fields.index_with { |field| answer[field] }
+          EntryWriteClient.bulk_body(entry_ids: ids, project_id: identity["project_id"])
+        end
       end
 
       # The request values of a create: the target user id as the write sends
@@ -1052,7 +1069,9 @@ module Timekeeping
         return forward_carried_create(ownership:, receipt:) if receipt
 
         identity = request_create_identity(project:, attributes:, user_id: target_user_id)
-        stored = replay_prepared_receipt(operation: :create, identity:, keys: replay_keys(request_key(:create)))
+        stored = replay_prepared_receipt(operation: :create, identity:, keys: replay_keys(request_key(:create)),
+                                         forwarded_body_for: create_body_from_answer(project:, attributes:,
+                                                                                     user_id: target_user_id))
         return hydrate(stored, user_id: stored["user_id"]) if stored
 
         target = user || resolve_user.call
@@ -1198,9 +1217,30 @@ module Timekeeping
 
       # The create_copied_fields of the validated draft.
       def draft_values(user:, project:, attributes:)
-        draft = project.timesheet_entries.new(attributes)
-        draft.user = user
+        draft = new_draft(user:, project:, attributes:)
         draft.validate!
+        copied_values(draft)
+      end
+
+      # The draft_values a create of these attributes sent, for a stored
+      # answer to it. Each copied value follows from the attributes alone,
+      # except a bill_status they leave out: the draft took that from the
+      # project's billing default at the time, and the answer holds it. The
+      # draft is checked with valid?, not validate!, because the project may
+      # have changed since, and a check that now fails must not stop a replay.
+      def replayed_draft_values(user:, project:, attributes:, answer:)
+        draft = new_draft(user:, project:, attributes:)
+        defaulted_bill_status = draft.bill_status.blank?
+        draft.valid?
+        values = copied_values(draft)
+        defaulted_bill_status ? values.merge("bill_status" => answer["bill_status"]) : values
+      end
+
+      def new_draft(user:, project:, attributes:)
+        project.timesheet_entries.new(attributes).tap { |draft| draft.user = user }
+      end
+
+      def copied_values(draft)
         create_copied_fields.index_with { |field| draft.read_attribute(field) }
       end
 

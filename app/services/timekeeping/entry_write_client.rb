@@ -179,6 +179,14 @@ module Timekeeping
         .merge(source.to_h.deep_stringify_keys.slice("source", "source_metadata"))
     end
 
+    # The body of one bulk call. Timekeeping fingerprints a body sent with no
+    # Idempotency-Fingerprint as serialized, so the ids go in the order the
+    # key reads them and project_id, for a move, comes last: a resend that
+    # names the same entries in another order then sends the same body.
+    def self.bulk_body(entry_ids:, project_id: nil)
+      { "entry_ids" => entry_ids.sort_by(&:to_i), "project_id" => project_id }.compact
+    end
+
     # The EDIT_FIELDS of attributes, as sent.
     def self.edit_fields(attributes)
       forwarded_fields(attributes, actor_kind: "user", operation: :update)
@@ -240,10 +248,9 @@ module Timekeeping
     # :reek:LongParameterList
     def bulk_move(context:, generation:, entry_ids:, project_id:, fingerprint: nil)
       path = format(BULK_MOVE_PATH, company_id: context.company.id)
-      ids = bulk_body_ids(entry_ids)
+      body = self.class.bulk_body(entry_ids:, project_id:)
       forward(Net::HTTP::Post, path, operation: "bulk_move", context:, generation:, fingerprint:,
-                                     idempotency_key: bulk_key(context, "bulk_move", ids),
-                                     body: { "entry_ids" => ids, "project_id" => project_id })
+                                     idempotency_key: bulk_key(context, "bulk_move", entry_ids), body:)
     end
 
     # Discards the entries in one call and returns Timekeeping's answer, whose
@@ -251,10 +258,9 @@ module Timekeeping
     # rules as bulk_move apply to entry_ids and to a stale generation.
     def bulk_delete(context:, generation:, entry_ids:, fingerprint: nil)
       path = format(BULK_DELETE_PATH, company_id: context.company.id)
-      ids = bulk_body_ids(entry_ids)
       forward(Net::HTTP::Post, path, operation: "bulk_delete", context:, generation:, fingerprint:,
-                                     idempotency_key: bulk_key(context, "bulk_delete", ids),
-                                     body: { "entry_ids" => ids })
+                                     idempotency_key: bulk_key(context, "bulk_delete", entry_ids),
+                                     body: self.class.bulk_body(entry_ids:))
     end
 
     # Returns the stored answer of a destroy this request's key already committed.
@@ -274,11 +280,10 @@ module Timekeeping
     # call: with no stored answer it answers 404, raised as RecordNotFound.
     def replay_bulk_delete(context:, entry_ids:, fingerprint: nil)
       path = format(BULK_DELETE_PATH, company_id: context.company.id)
-      ids = bulk_body_ids(entry_ids)
       forward(Net::HTTP::Post, path, operation: "bulk_delete", context:, generation: REPLAY_ONLY_GENERATION,
                                      fingerprint:,
-                                     idempotency_key: bulk_key(context, "bulk_delete", ids),
-                                     body: { "entry_ids" => ids }, replay_only: true)
+                                     idempotency_key: bulk_key(context, "bulk_delete", entry_ids),
+                                     body: self.class.bulk_body(entry_ids:), replay_only: true)
     end
 
     private
@@ -293,13 +298,6 @@ module Timekeeping
       # one client key never names two different forwarded writes.
       def key_seed(context)
         context.idempotency_key || context.request_id
-      end
-
-      # Timekeeping fingerprints the body as serialized, so the ids go in the
-      # same order the key reads them: a resend that names the same entries in
-      # another order then sends the same body and is replayed.
-      def bulk_body_ids(entry_ids)
-        entry_ids.sort_by(&:to_i)
       end
 
       def bulk_key(context, operation, entry_ids)

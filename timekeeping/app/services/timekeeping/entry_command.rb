@@ -114,9 +114,12 @@ module Timekeeping
 
     # Whether a stored receipt was stored for this request: under the
     # fingerprint this command stores, or under the body digest, which every
-    # receipt stored before the header existed holds. Request values and a
-    # body serialize to different JSON, so neither digest of one request
-    # equals a digest of another.
+    # receipt stored before the header existed holds. For a create or an
+    # update the request values and the body serialize to different JSON.
+    # For a bulk route they share one shape ({"entry_ids", "project_id"}), so
+    # one request's named fingerprint can equal another request's body
+    # digest; only the key, which the gateway derives over the ids it sends,
+    # keeps those two receipts apart.
     def matches_fingerprint?(stored)
       [fingerprint, body_fingerprint].include?(stored)
     end

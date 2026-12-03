@@ -161,7 +161,8 @@ module Timekeeping
     # request values is refused as idempotency_key_reused.
     #
     # forwarded_body_for, when given, maps a receipt's stored answer to the
-    # body a forwarded write of this request sent. A receipt Timekeeping
+    # body a forwarded write of this request sent, or to nil when no such
+    # write could have stored that answer. A receipt Timekeeping
     # stored before it took the gateway's named fingerprint holds the digest
     # of that body, so it also matches when the rebuilt body hashes the same.
     # :reek:LongParameterList
@@ -451,11 +452,13 @@ module Timekeeping
 
       # The request values match, or the body a forwarded write of this
       # request sent, rebuilt from the stored answer, hashes as the receipt.
+      # A forwarded_body_for that returns nil rebuilds no body for that
+      # answer, so only the request values can match it.
       def same_request?(stored_fingerprint, answer)
         return true if stored_fingerprint == fingerprint
-        return false if forwarded_body_for.nil?
 
-        stored_fingerprint == TimekeepingRules::RequestFingerprint.digest(forwarded_body_for.call(answer))
+        forwarded_body = forwarded_body_for&.call(answer)
+        !forwarded_body.nil? && stored_fingerprint == TimekeepingRules::RequestFingerprint.digest(forwarded_body)
       end
 
       def store_receipt(outcome)

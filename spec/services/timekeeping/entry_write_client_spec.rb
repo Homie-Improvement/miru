@@ -20,6 +20,12 @@ RSpec.describe Timekeeping::EntryWriteClient do
                                   request_id: "req-security-1")
   end
 
+  it "builds a bulk body with the ids in key order and the project last, and no project for a delete" do
+    expect(JSON.generate(described_class.bulk_body(entry_ids: [12, 3], project_id: 7)))
+      .to eq('{"entry_ids":[3,12],"project_id":7}')
+    expect(JSON.generate(described_class.bulk_body(entry_ids: [12, 3]))).to eq('{"entry_ids":[3,12]}')
+  end
+
   it "raises errors whose messages never carry the Timekeeping answer body or the bearer token" do
     tokens = []
     [401, 403, 409, 422, 500].each do |status|

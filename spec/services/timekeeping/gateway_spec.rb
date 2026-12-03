@@ -6396,5 +6396,156 @@ RSpec.describe Timekeeping::Gateway, "legacy update and delete receipts by idemp
       expect(timekeeping_row_counts).to eq(rows_before)
       expect(entry.reload.source).to eq("manual")
     end
+
+    it "refuses a CLI create retry that changes only bill_status or only source_metadata against a body-hash receipt",
+       committed_data: true do
+      cross_owner_ownership.update_columns(owner: "timekeeping", generation: 2)
+      client_key = "cross-owner-body-hash-changed-#{SecureRandom.hex(4)}"
+      attributes = { duration: 30, work_date: Date.current.iso8601, note: "CLI row", bill_status: "unbilled",
+                     source: "cli", source_metadata: { "tool" => "miru-cli" } }
+      sent_body = nil
+      answer = nil
+      write_client = instance_double(Timekeeping::EntryWriteClient)
+      allow(write_client).to receive(:create_entry) do |**arguments|
+        sent_body = JSON.parse(JSON.generate(arguments.fetch(:body)))
+        answer = cross_owner_create_answer(9_320_004, sent_body)
+        Timekeeping::EntryWriteClient::CreateAnswer.new(row: answer, replayed: false)
+      end
+      described_class.new(context: cross_owner_context(client_key, actor_kind: "cli"), write_client:)
+                     .create(user: cross_owner_user, project: cross_owner_project, attributes:)
+      # Stands for a receipt an older Timekeeping stored, fingerprinted over the body it received.
+      cross_owner_carry_receipt(
+        operation: "create ", status: 201, answer:, fingerprint: Digest::SHA256.hexdigest(JSON.generate(sent_body)),
+        key: Timekeeping::EntryWriteClient.idempotency_key(request_id: client_key, operation: "create")
+      )
+      cross_owner_flip_to_prepared
+      rows_before = timekeeping_row_counts
+      retry_with = lambda do |values|
+        cross_owner_retry_gateway(client_key, actor_kind: "cli")
+          .create(user: cross_owner_user, project: cross_owner_project, attributes: values)
+      end
+
+      # The values the stored answer holds are the first attempt's; a retry that gives others is not the same request.
+      expect { retry_with.call(attributes.merge(bill_status: "non_billable")) }
+        .to raise_error(Timekeeping::EntryWriteClient::KeyReused)
+      expect { retry_with.call(attributes.merge(source_metadata: { "tool" => "other-cli" })) }
+        .to raise_error(Timekeeping::EntryWriteClient::KeyReused)
+      expect(timekeeping_row_counts).to eq(rows_before)
+      expect(retry_with.call(attributes).id).to eq(9_320_004)
+    end
+
+    it "refuses a CLI update retry that changes only source_metadata against a body-hash receipt", committed_data: true do
+      cross_owner_ownership.update_columns(owner: "timekeeping", generation: 2)
+      entry = cross_owner_local_entry(source: "cli", source_metadata: { "tool" => "miru-cli" })
+      client_key = "cross-owner-cli-update-changed-#{SecureRandom.hex(4)}"
+      attributes = { source_metadata: { "tool" => "miru-cli-edit" } }
+      read_client = instance_double(Timekeeping::EntryApiClient)
+      allow(read_client).to receive(:show_entry) { cross_owner_entry_answer(entry.reload) }
+      sent_body = nil
+      answer = nil
+      write_client = instance_double(Timekeeping::EntryWriteClient)
+      allow(write_client).to receive(:update_entry) do |**arguments|
+        sent_body = JSON.parse(JSON.generate(Timekeeping::EntryWriteClient.forwarded_fields(
+                                               arguments.fetch(:body), actor_kind: "cli", operation: :update
+                                             )))
+        answer = cross_owner_entry_answer(entry).merge(sent_body.except("project_id"))
+                                                   .merge("version" => entry.version + 1)
+      end
+      described_class.new(context: cross_owner_context(client_key, actor_kind: "cli"), write_client:, read_client:)
+                     .update(entry_id: entry.id, project: cross_owner_project, attributes:, authorize: ->(_) { })
+      cross_owner_carry_receipt(
+        operation: "update #{entry.id}", status: 200, answer:,
+        fingerprint: Digest::SHA256.hexdigest(JSON.generate(sent_body)),
+        key: Timekeeping::EntryWriteClient.idempotency_key(request_id: client_key, operation: "update", entry_id: entry.id)
+      )
+      cross_owner_flip_to_prepared
+      rows_before = timekeeping_row_counts
+
+      expect do
+        cross_owner_retry_gateway(client_key, actor_kind: "cli").update(
+          entry_id: entry.id, project: cross_owner_project, attributes: { source_metadata: { "tool" => "other-cli" } },
+          authorize: ->(_) { }
+        )
+      end.to raise_error(Timekeeping::EntryWriteClient::KeyReused)
+      expect(timekeeping_row_counts).to eq(rows_before)
+      expect(entry.reload.source_metadata).to eq({ "tool" => "miru-cli" })
+    end
+
+    it "answers a same-values create retried after a re-cutover from a body-hash receipt the prepared store kept",
+       committed_data: true do
+      cross_owner_ownership.update_columns(owner: "timekeeping", generation: 4)
+      client_key = "cross-owner-recutover-body-hash-#{SecureRandom.hex(4)}"
+      # No bill_status: the body read the project's billing default.
+      attributes = { duration: 30, work_date: Date.current.iso8601, note: "Kept receipt" }
+      sent_body = Timekeeping::EntryWriteClient.create_body(
+        user: cross_owner_user, project: cross_owner_project,
+        attributes: attributes.stringify_keys.merge("bill_status" => "unbilled")
+      )
+      # Stands for a receipt an older Timekeeping stored over the body it received, which a rollback carried into
+      # the prepared store and the re-cutover left there.
+      cross_owner_carry_receipt(
+        operation: "create ", status: 201, answer: cross_owner_create_answer(9_320_005, JSON.parse(JSON.generate(sent_body))),
+        fingerprint: Digest::SHA256.hexdigest(JSON.generate(sent_body)),
+        key: Timekeeping::EntryWriteClient.idempotency_key(request_id: client_key, operation: "create")
+      )
+      cross_owner_project.update_columns(billable: false)
+      rows_before = timekeeping_row_counts
+
+      # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
+      replayed = cross_owner_retry_gateway(client_key)
+                 .create(user: cross_owner_user, project: cross_owner_project, attributes:)
+
+      expect(replayed.id).to eq(9_320_005)
+      expect(timekeeping_row_counts).to eq(rows_before)
+      expect do
+        cross_owner_retry_gateway(client_key)
+          .create(user: cross_owner_user, project: cross_owner_project, attributes: attributes.merge(note: "Changed"))
+      end.to raise_error(Timekeeping::EntryWriteClient::KeyReused)
+      expect(timekeeping_row_counts).to eq(rows_before)
+    end
+
+    it "refuses a bulk delete retry naming other ids against a carried body-hash receipt and writes nothing",
+       committed_data: true do
+      cross_owner_flip_to_prepared
+      deleted_id = 9_420_001
+      client_key = "cross-owner-bulk-other-ids-#{SecureRandom.hex(4)}"
+      # The first attempt named deleted_id and a missing id, and Timekeeping was sent deleted_id alone.
+      cross_owner_carry_receipt(
+        operation: "bulk_delete ", status: 200,
+        key: Timekeeping::EntryWriteClient.bulk_idempotency_key(request_id: client_key, operation: "bulk_delete",
+                                                                 entry_ids: [deleted_id]),
+        fingerprint: Digest::SHA256.hexdigest(JSON.generate({ "entry_ids" => [deleted_id] })),
+        answer: { "results" => [{ "entry_id" => deleted_id, "result" => "deleted" }] }
+      )
+      rows_before = timekeeping_row_counts
+
+      expect do
+        cross_owner_retry_gateway(client_key)
+          .bulk_delete(entry_ids: [9_420_002, 9_420_003], check: ->(_entries) { }, expected_generation: 3)
+      end.to raise_error(Timekeeping::EntryWriteClient::KeyReused)
+      expect(timekeeping_row_counts).to eq(rows_before)
+    end
+
+    it "refuses a bulk move retry naming more ids against a prepared receipt stored under the raw client key",
+       committed_data: true do
+      cross_owner_flip_to_prepared
+      target = create(:project, billable: true, client: cross_owner_project.client)
+      first_ids = [9_430_001, 9_430_002]
+      client_key = "cross-owner-bulk-superset-#{SecureRandom.hex(4)}"
+      # Stands for a receipt the prepared store wrote before keys were derived: under the raw client key, with the
+      # fingerprint of the requested ids and project, answering every one of them.
+      cross_owner_carry_receipt(
+        operation: "bulk_move ", key: client_key, status: 200,
+        fingerprint: TimekeepingRules::RequestFingerprint.digest({ "entry_ids" => first_ids, "project_id" => target.id }),
+        answer: { "results" => first_ids.map { |id| { "entry_id" => id, "result" => "moved" } } }
+      )
+      rows_before = timekeeping_row_counts
+
+      expect do
+        cross_owner_retry_gateway(client_key).bulk_move(entry_ids: first_ids + [9_430_003], project: target,
+                                                        check: ->(_entries) { }, expected_generation: 3)
+      end.to raise_error(Timekeeping::EntryWriteClient::KeyReused)
+      expect(timekeeping_row_counts).to eq(rows_before)
+    end
   end
 end
