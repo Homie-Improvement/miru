@@ -19,6 +19,10 @@ class TimesheetEntry < ApplicationRecord
   SOURCE_METADATA_MAX_LENGTH = 100
   PROOF_METADATA_MAX_KEYS = 20
   PROOF_METADATA_MAX_LENGTH = 200
+  # A6: what an employee's edit of a locked entry is refused with, by this
+  # model's validation and, after cutover, by the gateway for Timekeeping's
+  # and the prepared store's entry_locked refusal.
+  LOCKED_EDIT_MESSAGE = "Cannot edit a locked timesheet entry. Please contact admin."
   SOURCE_LABELS = {
     "manual" => "Manual",
     "cli" => "CLI",
@@ -237,7 +241,7 @@ class TimesheetEntry < ApplicationRecord
       return if Current.user.nil?
 
       if locked && Current.user.primary_role(Current.company) == "employee"
-        errors.add(:base, "Cannot edit a locked timesheet entry. Please contact admin.")
+        errors.add(:base, LOCKED_EDIT_MESSAGE)
       end
     end
 

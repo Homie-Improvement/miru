@@ -148,7 +148,7 @@ RSpec.describe TimekeepingContract::FakeTimekeeping, "in token mode" do
     expect(response.status).to eq(404)
   end
 
-  it "refuses an employee-first admin's update of a reserved entry through the locked-entry rule" do
+  it "refuses an employee-first admin's update of a reserved entry through the locked-entry rule with entry_locked" do
     employee_first_admin = token_mode_member(:employee, extra_role: :admin)
     entry = token_mode_fake.add_entry(company_id: token_mode_company.id, user_id: employee_first_admin.id,
                                       project_id: token_mode_project.id, work_date: Date.current.iso8601)
@@ -158,7 +158,8 @@ RSpec.describe TimekeepingContract::FakeTimekeeping, "in token mode" do
                                     headers: token_mode_headers(token_mode_token(employee_first_admin)),
                                     body: { "note" => "edited while locked" })
 
-    expect(response.status).to eq(403)
+    locked = TimekeepingContract.load(:entry_api).fetch("errors").fetch("entry_locked")
+    expect([response.status, response.body]).to eq([locked.fetch("status"), locked.fetch("body")])
     expect(token_mode_fake.stored_entry(entry.fetch("id"))["note"]).not_to eq("edited while locked")
   end
 

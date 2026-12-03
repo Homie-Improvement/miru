@@ -272,22 +272,25 @@ RSpec.describe "Entry write routes" do
       end
     end
 
-    # A reserved entry is refused only for an update: the rules let an
+    # A reserved entry is refused only for an update, with the locked refusal
+    # the monolith renders as its legacy 422 (section 9.4): the rules let an
     # employee delete it.
     {
-      "a colleague's entry" => [-> { timekeeping_arrange.entry(company:, user: colleague, project:) }, %i[patch delete]],
-      "an own billed entry" => [-> { own_entry(bill_status: "billed") }, %i[patch delete]],
-      "an own entry outside the edit window" => [-> { own_entry(work_date: "2026-01-02") }, %i[patch delete]],
-      "an own reserved entry" => [-> { reserved_own_entry }, %i[patch]]
-    }.each do |target, (arrange_entry, methods)|
+      "a colleague's entry" => [-> { timekeeping_arrange.entry(company:, user: colleague, project:) }, %i[patch delete],
+                                [403, "forbidden"]],
+      "an own billed entry" => [-> { own_entry(bill_status: "billed") }, %i[patch delete], [403, "forbidden"]],
+      "an own entry outside the edit window" => [-> { own_entry(work_date: "2026-01-02") }, %i[patch delete],
+                                                 [403, "forbidden"]],
+      "an own reserved entry" => [-> { reserved_own_entry }, %i[patch], [422, "entry_locked"]]
+    }.each do |target, (arrange_entry, methods, answer)|
       methods.each do |method|
-        it "answers #{method.upcase} of #{target} with 403 forbidden and writes nothing" do
+        it "answers #{method.upcase} of #{target} with #{answer.join(' ')} and writes nothing" do
           id = instance_exec(&arrange_entry)
           before = entry_write_counts
 
           send_write(method, "#{entries_path}/#{id}", employee_token, method == :patch ? { "note" => "x" } : nil)
 
-          expect([response.status, reason]).to eq([403, "forbidden"])
+          expect([response.status, reason]).to eq(answer)
           expect(entry_write_counts).to eq(before)
         end
       end

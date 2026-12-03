@@ -31,9 +31,18 @@ RSpec.describe TimekeepingRules::EntryRules, ".change_decision and .refusing_rul
   end
 
   describe "A6 locked entries and the A8 background skip" do
-    it "refuses a user-delegated employee updating their own locked entry" do
+    it "refuses a user-delegated employee updating their own locked entry with the locked refusal" do
       expect(rules(entry: entry(locked: true))).to eq([:a6])
-      expect(decide(entry: entry(locked: true))).to eq(:forbidden)
+      expect(decide(entry: entry(locked: true))).to eq(:entry_locked)
+    end
+
+    # The monolith's policy (A2 to A4) runs before the model's locked check,
+    # so a locked entry the policy already refuses is refused by the policy.
+    it "answers forbidden when a policy rule refuses a locked entry too" do
+      stale_locked = entry(locked: true, work_date: today - edit_days - 1)
+      expect(rules(entry: stale_locked)).to eq(%i[a3 a6])
+      expect(decide(entry: stale_locked)).to eq(:forbidden)
+      expect(decide(entry: entry(locked: true, user_id: 2))).to eq(:forbidden)
     end
 
     it "allows an admin to update a locked entry" do
@@ -173,13 +182,15 @@ RSpec.describe TimekeepingRules::EntryRules, ".change_decision and .refusing_rul
     it "does not mutate its arguments" do
       frozen_entry = entry(locked: true).freeze
       frozen_change = update(bill_status: "billed").freeze
-      expect(decide(entry: frozen_entry, change: frozen_change)).to eq(:forbidden)
+      expect(decide(entry: frozen_entry, change: frozen_change)).to eq(:entry_locked)
     end
   end
 
   it "keeps the change rule table and each of its rows frozen" do
     expect(TimekeepingRules::EntryRules::CHANGE_RULES).to be_frozen
     expect(TimekeepingRules::EntryRules::CHANGE_RULES).to all(be_frozen)
+    expect(TimekeepingRules::EntryRules::CHANGE_REFUSALS).to be_frozen
+    expect(TimekeepingRules::EntryRules::CHANGE_REFUSALS).to all(be_frozen)
   end
 end
 
@@ -195,7 +206,7 @@ RSpec.describe TimekeepingRules::EntryRules, ".change_decision with a raised rol
       acting_user_id: 1, entry: locked_colleague_entry, edit_days: 7, today:
     }
 
-    expect(described_class.change_decision(**inputs, primary_role: "employee")).to eq(:forbidden)
+    expect(described_class.change_decision(**inputs, primary_role: "employee")).to eq(:entry_locked)
     expect(described_class.change_decision(**inputs, entry: locked_colleague_entry.merge(locked: false),
                                                      primary_role: "employee")).to eq(:ok)
     expect(described_class.refusing_rules(**inputs, primary_role: "employee")).to eq([:a6])
