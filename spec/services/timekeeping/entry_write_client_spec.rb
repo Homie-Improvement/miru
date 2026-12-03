@@ -66,6 +66,80 @@ RSpec.describe Timekeeping::EntryWriteClient do
       expect(answers.map { |answer| answer.row["id"] }).to eq([4242, 4242])
     end
   end
+
+  context "more tests 3" do
+  it "sends the request fingerprint as the Idempotency-Fingerprint header only when one is given" do
+    row = { "id" => 4343, "company_id" => write_client_company.id, "user_id" => write_client_admin.id }
+    sent_headers = []
+    stub_request(:post, write_client_create_url).to_return do |request|
+      sent_headers << request.headers
+      { status: 201, body: row.to_json, headers: { "Content-Type" => "application/json" } }
+    end
+    body = { "project_id" => 1, "work_date" => Date.current.iso8601, "duration" => 30, "note" => "x",
+             "source" => "manual", "source_metadata" => {} }
+    fingerprint = "c" * 64
+
+    with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV, timekeeping_key_pair.to_pem) do
+      client = described_class.new(base_url: write_client_base_url)
+      client.create_entry(context: write_client_context, generation: 2, body:, fingerprint:)
+      client.create_entry(context: write_client_context, generation: 2, body:)
+    end
+
+    expect(sent_headers.size).to eq(2)
+    expect(sent_headers.first["Idempotency-Fingerprint"]).to eq(fingerprint)
+    expect(sent_headers.last.keys.map(&:downcase)).not_to include("idempotency-fingerprint")
+  end
+  end
+
+  context "more tests 4" do
+  it "sends the update's request fingerprint as the Idempotency-Fingerprint header and none when no fingerprint is given" do
+    url = "#{write_client_base_url}/v1/companies/#{write_client_company.id}/entries/77"
+    fingerprint = TimekeepingRules::RequestFingerprint.digest({ "project_id" => 1, "fields" => { "note" => "x" } })
+    sent = []
+    stub_request(:patch, url).to_return do |request|
+      sent << request.headers.transform_keys(&:downcase)["idempotency-fingerprint"]
+      { status: 200, body: { "id" => 77 }.to_json, headers: { "Content-Type" => "application/json" } }
+    end
+
+    with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV, timekeeping_key_pair.to_pem) do
+      client = described_class.new(base_url: write_client_base_url)
+      body = { "note" => "x", "project_id" => 1 }
+      client.update_entry(context: write_client_context, generation: 2, entry_id: 77, version: 3, body:, fingerprint:)
+      client.update_entry(context: write_client_context, generation: 2, entry_id: 77, version: 3, body:)
+    end
+
+    # "because both compute the same fingerprint"
+    expect(sent).to eq([fingerprint, nil])
+  end
+  end
+
+  context "more tests 5" do
+  it "sends the bulk request fingerprint as the Idempotency-Fingerprint header on bulk move, bulk delete and replay-only bulk delete" do
+    entries_url = "#{write_client_base_url}/v1/companies/#{write_client_company.id}/entries"
+    move_fingerprint = TimekeepingRules::RequestFingerprint.digest({ "entry_ids" => [5, 9], "project_id" => 3 })
+    delete_fingerprint = TimekeepingRules::RequestFingerprint.digest({ "entry_ids" => [5, 9] })
+    sent = []
+    answer = { status: 200, body: { "results" => [] }.to_json, headers: { "Content-Type" => "application/json" } }
+    %w[bulk-move bulk-delete].each do |route|
+      stub_request(:post, "#{entries_url}/#{route}").to_return do |request|
+        sent << [route, request.headers.transform_keys(&:downcase)["idempotency-fingerprint"]]
+        answer
+      end
+    end
+
+    with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV, timekeeping_key_pair.to_pem) do
+      client = described_class.new(base_url: write_client_base_url)
+      client.bulk_move(context: write_client_context, generation: 2, entry_ids: [5], project_id: 3,
+                       fingerprint: move_fingerprint)
+      client.bulk_delete(context: write_client_context, generation: 2, entry_ids: [5], fingerprint: delete_fingerprint)
+      client.replay_bulk_delete(context: write_client_context, entry_ids: [5, 9], fingerprint: delete_fingerprint)
+    end
+
+    # "because both compute the same fingerprint"
+    expect(sent).to eq([["bulk-move", move_fingerprint], ["bulk-delete", delete_fingerprint],
+                        ["bulk-delete", delete_fingerprint]])
+  end
+  end
 end
 
 RSpec.describe Timekeeping::EntryWriteClient do

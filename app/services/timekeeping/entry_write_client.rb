@@ -196,13 +196,21 @@ module Timekeeping
       number.nil? ? fields : fields.merge("duration" => number)
     end
 
+    # Every write below takes fingerprint, the digest of the request values
+    # the body was built from (TimekeepingRules::RequestFingerprint). It is
+    # sent as the Idempotency-Fingerprint header, so Timekeeping stores the
+    # same fingerprint the prepared monolith's local owner computes and a
+    # receipt either owner stored matches a retry after ownership moves.
+    # With no fingerprint no header is sent, and Timekeeping hashes the body.
+
     # Returns a CreateAnswer. idempotency_key replaces the key derived from
     # the request, for a caller whose retries run under a new request id,
     # such as an import rerun, and must still be recognised as the same
     # create.
-    def create_entry(context:, generation:, body:, idempotency_key: nil)
+    # :reek:LongParameterList
+    def create_entry(context:, generation:, body:, idempotency_key: nil, fingerprint: nil)
       path = format(ENTRIES_PATH, company_id: context.company.id)
-      response = send_forward(Net::HTTP::Post, path, operation: "create", context:, generation:, body:,
+      response = send_forward(Net::HTTP::Post, path, operation: "create", context:, generation:, body:, fingerprint:,
                                                      idempotency_key: idempotency_key || request_key(context, "create"))
       CreateAnswer.new(row: parse_answer(response, operation: "create"),
                        replayed: response[REPLAYED_HEADER] == REPLAYED_VALUE)
@@ -210,10 +218,11 @@ module Timekeeping
 
     # Returns the updated entry Hash. Only the fields the context's writer may
     # forward on update are sent.
-    def update_entry(context:, generation:, entry_id:, version:, body:)
+    # :reek:LongParameterList
+    def update_entry(context:, generation:, entry_id:, version:, body:, fingerprint: nil)
       path = format(ENTRY_PATH, company_id: context.company.id, entry_id:)
       fields = self.class.forwarded_fields(body, actor_kind: context.actor_kind, operation: :update)
-      forward(Net::HTTP::Patch, path, operation: "update", context:, generation:, version:,
+      forward(Net::HTTP::Patch, path, operation: "update", context:, generation:, version:, fingerprint:,
                                       idempotency_key: request_key(context, "update", entry_id), body: fields)
     end
 
@@ -228,10 +237,11 @@ module Timekeeping
     # answer, whose "results" list each entry id as "moved" or "not_found".
     # entry_ids are ids the caller already resolved inside the company, never
     # raw params. A stale generation refuses the whole call.
-    def bulk_move(context:, generation:, entry_ids:, project_id:)
+    # :reek:LongParameterList
+    def bulk_move(context:, generation:, entry_ids:, project_id:, fingerprint: nil)
       path = format(BULK_MOVE_PATH, company_id: context.company.id)
       ids = bulk_body_ids(entry_ids)
-      forward(Net::HTTP::Post, path, operation: "bulk_move", context:, generation:,
+      forward(Net::HTTP::Post, path, operation: "bulk_move", context:, generation:, fingerprint:,
                                      idempotency_key: bulk_key(context, "bulk_move", ids),
                                      body: { "entry_ids" => ids, "project_id" => project_id })
     end
@@ -239,10 +249,10 @@ module Timekeeping
     # Discards the entries in one call and returns Timekeeping's answer, whose
     # "results" list each entry id as "deleted" or "not_found". The same
     # rules as bulk_move apply to entry_ids and to a stale generation.
-    def bulk_delete(context:, generation:, entry_ids:)
+    def bulk_delete(context:, generation:, entry_ids:, fingerprint: nil)
       path = format(BULK_DELETE_PATH, company_id: context.company.id)
       ids = bulk_body_ids(entry_ids)
-      forward(Net::HTTP::Post, path, operation: "bulk_delete", context:, generation:,
+      forward(Net::HTTP::Post, path, operation: "bulk_delete", context:, generation:, fingerprint:,
                                      idempotency_key: bulk_key(context, "bulk_delete", ids),
                                      body: { "entry_ids" => ids })
     end
@@ -262,10 +272,11 @@ module Timekeeping
     # bulk_delete sends for the same ids, so only a first attempt that named
     # these ids has a receipt to replay. Timekeeping never deletes on this
     # call: with no stored answer it answers 404, raised as RecordNotFound.
-    def replay_bulk_delete(context:, entry_ids:)
+    def replay_bulk_delete(context:, entry_ids:, fingerprint: nil)
       path = format(BULK_DELETE_PATH, company_id: context.company.id)
       ids = bulk_body_ids(entry_ids)
       forward(Net::HTTP::Post, path, operation: "bulk_delete", context:, generation: REPLAY_ONLY_GENERATION,
+                                     fingerprint:,
                                      idempotency_key: bulk_key(context, "bulk_delete", ids),
                                      body: { "entry_ids" => ids }, replay_only: true)
     end
@@ -298,9 +309,9 @@ module Timekeeping
       # Returns the answered Hash of a successful call.
       # :reek:LongParameterList
       def forward(request_class, path, operation:, context:, generation:, idempotency_key:, version: nil, body: nil,
-                  replay_only: false)
+                  replay_only: false, fingerprint: nil)
         response = send_forward(request_class, path, operation:, context:, generation:, idempotency_key:, version:,
-                                                     body:, replay_only:)
+                                                     body:, replay_only:, fingerprint:)
         parse_answer(response, operation:)
       end
 
@@ -308,7 +319,7 @@ module Timekeeping
       # headers as well as its body.
       # :reek:LongParameterList
       def send_forward(request_class, path, operation:, context:, generation:, idempotency_key:, version: nil,
-                       body: nil, replay_only: false)
+                       body: nil, replay_only: false, fingerprint: nil)
         raise Error, "#{EntryApiClient::BASE_URL_ENV} is not set" if @base_url.blank?
 
         request = request_class.new(URI.join(@base_url, path))
@@ -316,8 +327,7 @@ module Timekeeping
         request["Ownership-Generation"] = generation.to_s
         request["Idempotency-Key"] = idempotency_key
         request["X-Request-Id"] = context.request_id.to_s
-        request["If-Match"] = version.to_s unless version.nil?
-        request[REPLAY_ONLY_HEADER] = REPLAY_ONLY_VALUE if replay_only
+        optional_headers(version:, replay_only:, fingerprint:).each { |name, value| request[name] = value }
         unless body.nil?
           request["Content-Type"] = "application/json"
           request.body = JSON.generate(body)
@@ -329,6 +339,15 @@ module Timekeeping
         response
       rescue SystemCallError, IOError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError, Net::ProtocolError => error
         raise Error, "Timekeeping entry #{operation} failed: #{error.class}"
+      end
+
+      # The headers a call sends only when it has their value.
+      def optional_headers(version:, replay_only:, fingerprint:)
+        {
+          "If-Match" => version&.to_s,
+          REPLAY_ONLY_HEADER => (REPLAY_ONLY_VALUE if replay_only),
+          TimekeepingRules::RequestFingerprint::HEADER => fingerprint
+        }.compact
       end
 
       def parse_answer(response, operation:)

@@ -185,7 +185,8 @@ module Timekeeping
           import_legacy(user:, project:, final:)
         when :prepared
           identity = create_identity(user_id: user.id, project:, fields: final)
-          row = replay_local(ownership:, operation: :create, identity:, keys: [idempotency_key].compact) ||
+          row = replay_local(ownership:, operation: :create, identity:, keys: [idempotency_key].compact,
+                             forwarded_body_for: import_body_from_answer(user:, project:, final:)) ||
                 local_write(ownership:, operation: :create, body: import_body(user:, project:, final:), identity:,
                             idempotency_key:)
           hydrate(row, user_id: user.id)
@@ -232,13 +233,14 @@ module Timekeeping
 
         target = resolve_target.call
         identity = update_identity(project: target, attributes:)
-        replayed = replay_committed(ownership:, owner:, operation: :update, entry_id:, identity:)
+        replayed = replay_committed(ownership:, owner:, operation: :update, entry_id:, identity:,
+                                    forwarded_body_for: update_body_from_answer(project: target, attributes:))
         next replayed_update(replayed, entry_id:, authorize_replay:, scope:) if replayed
 
         found = find_authorized(ownership:, entry_id:, authorize:, scope:)
         case owner
         when :prepared then local_update(ownership:, found:, project: target, attributes:, identity:)
-        when :timekeeping then forward_update(ownership:, found:, project: target, attributes:)
+        when :timekeeping then forward_update(ownership:, found:, project: target, attributes:, identity:)
         end
       end
     end
@@ -310,7 +312,7 @@ module Timekeeping
         when :prepared
           local_bulk_move(ownership:, entries:, project:, identity:)
         when :timekeeping
-          forward_bulk_move(ownership:, entries:, project:)
+          forward_bulk_move(ownership:, entries:, project:, identity:)
         end
       end
     end
@@ -328,7 +330,7 @@ module Timekeeping
         when :prepared
           local_bulk_delete(ownership:, entries:, identity:)
         when :timekeeping
-          forward_bulk_delete(ownership:, entries:, entry_ids:)
+          forward_bulk_delete(ownership:, entries:, entry_ids:, identity:)
         end
       end
     end
@@ -349,7 +351,8 @@ module Timekeeping
       def bulk_write(operation:, identity:, entry_ids:, check:, expected_generation:, scope:)
         perform(expected_generation) do |ownership, owner|
           replayed = replay_committed(ownership:, owner:, operation:, identity:,
-                                      keys: replay_keys(local_bulk_key(operation, identity)))
+                                      keys: replay_keys(local_bulk_key(operation, identity)),
+                                      forwarded_body_for: bulk_body_from_answer(identity))
           replayed ||= replay_carried_bulk(ownership:, operation:, identity:) if owner == :prepared
           entries = bulk_entries(ownership:, entry_ids:, scope:)
           if replayed
@@ -400,16 +403,18 @@ module Timekeeping
       # do after a skipped save, so both branches render the same rows. The
       # call is sent even when every entry is skipped, so Timekeeping still
       # refuses a stale generation instead of the request answering 200.
-      def forward_bulk_move(ownership:, entries:, project:)
+      def forward_bulk_move(ownership:, entries:, project:, identity:)
         answer = write_client.bulk_move(context:, generation: ownership.generation,
-                                        entry_ids: movable_entry_ids(entries, project), project_id: project.id)
+                                        entry_ids: movable_entry_ids(entries, project), project_id: project.id,
+                                        fingerprint: request_fingerprint(identity))
         reported?(answer, MOVED_RESULT)
       end
 
-      def forward_bulk_delete(ownership:, entries:, entry_ids:)
-        return replay_timekeeping_bulk_delete(entry_ids) if entries.empty?
+      def forward_bulk_delete(ownership:, entries:, entry_ids:, identity:)
+        return replay_timekeeping_bulk_delete(entry_ids, identity) if entries.empty?
 
-        answer = write_client.bulk_delete(context:, generation: ownership.generation, entry_ids: entries.map(&:id))
+        answer = write_client.bulk_delete(context:, generation: ownership.generation, entry_ids: entries.map(&:id),
+                                          fingerprint: request_fingerprint(identity))
         reported?(answer, DELETED_RESULT)
       end
 
@@ -423,11 +428,12 @@ module Timekeeping
       # A miss (no receipt, or an older Timekeeping refusing the replay's fixed
       # generation) is rescued here, before perform would count it
       # as a refused write.
-      def replay_timekeeping_bulk_delete(entry_ids)
+      def replay_timekeeping_bulk_delete(entry_ids, identity)
         requested = self.class.requested_entry_ids(entry_ids)
         return false if context.idempotency_key.nil? || requested.empty?
 
-        answer = write_client.replay_bulk_delete(context:, entry_ids: requested)
+        answer = write_client.replay_bulk_delete(context:, entry_ids: requested,
+                                                 fingerprint: request_fingerprint(identity))
         self.class.all_reported?(answer, entry_ids: requested, result: DELETED_RESULT)
       rescue ActiveRecord::RecordNotFound, StaleGeneration, EntryWriteClient::Conflict
         false
@@ -453,7 +459,9 @@ module Timekeeping
         return local_carried_create(ownership:, receipt:) if receipt
 
         identity = request_create_identity(project:, attributes:, user_id: target_user_id)
-        replayed_row = replay_local(ownership:, operation: :create, identity:)
+        replayed_row = replay_local(ownership:, operation: :create, identity:,
+                                    forwarded_body_for: create_body_from_answer(project:, attributes:,
+                                                                                user_id: target_user_id))
         return hydrate(replayed_row, user_id: replayed_row["user_id"]) if replayed_row
 
         draft_user = user || context.actor
@@ -500,11 +508,11 @@ module Timekeeping
       end
 
       # Sends the update to Timekeeping at the version the lookup read.
-      def forward_update(ownership:, found:, project:, attributes:)
+      def forward_update(ownership:, found:, project:, attributes:, identity:)
         entry = found.entry
         body = normalized_update_attributes(entry, attributes).merge("project_id" => project.id)
         row = write_client.update_entry(context:, generation: ownership.generation, entry_id: entry.id,
-                                        version: found.version, body:)
+                                        version: found.version, body:, fingerprint: request_fingerprint(identity))
         hydrate(row, user_id: entry.user_id)
       end
 
@@ -546,14 +554,22 @@ module Timekeeping
       # entries as they are now, so the receipt is found by its own stored
       # answer instead: a receipt of this actor and operation whose key is
       # this request's client key derived over the ids its answer lists. It
-      # is then replayed as any receipt is; its fingerprint is Timekeeping's,
-      # so a retry is refused as a reused key rather than written again.
+      # is then replayed as any receipt is: Timekeeping stored the fingerprint
+      # of the requested ids the gateway named, or, before it took the named
+      # fingerprint, the digest of the body it received, which is rebuilt from
+      # the ids the answer lists. A retry with the same requested ids and
+      # project is answered from it, even when a skipped entry has become
+      # movable since, and is never written again; other values are refused
+      # as a reused key.
       def replay_carried_bulk(ownership:, operation:, identity:)
         return if context.idempotency_key.nil?
 
         stored = local_owner.stored_bulk_receipts(operation:, company_id: context.company.id, actor: local_actor)
         carried = stored.find { |receipt| receipt.key == bulk_request_key(operation, receipt.entry_ids) }
-        replay_local(ownership:, operation:, identity:, keys: [carried.key]) if carried
+        return unless carried
+
+        replay_local(ownership:, operation:, identity:, keys: [carried.key],
+                     forwarded_body_for: bulk_body_from_answer(identity))
       end
 
       # The ids of the entries the legacy save would not skip.
@@ -594,9 +610,12 @@ module Timekeeping
       # stored answer wins, a key-reused refusal included, so a refusal never
       # falls through to a later key or to a write. body is sent only when
       # identity is nil, for a receipt that fingerprints the body itself.
+      # forwarded_body_for rebuilds, from a stored answer, the body a
+      # forwarded write of this request sent, so a receipt Timekeeping stored
+      # with that body's digest before a rollback also answers the retry.
       # :reek:LongParameterList
       def replay_local(ownership:, operation:, identity:, entry_id: nil, body: nil,
-                       keys: replay_keys(request_key(operation, entry_id)))
+                       keys: replay_keys(request_key(operation, entry_id)), forwarded_body_for: nil)
         params = { "entry_id" => entry_id }
         params["body"] = as_json_value(body) unless body.nil?
         json_identity = identity.nil? ? nil : as_json_value(identity)
@@ -604,7 +623,7 @@ module Timekeeping
         keys.each do |key|
           outcome = local_owner.replay(
             operation:, company_id: context.company.id, generation: ownership.generation, actor: local_actor,
-            params: params.merge("idempotency_key" => key), identity: json_identity
+            params: params.merge("idempotency_key" => key), identity: json_identity, forwarded_body_for:
           )
           return local_answer(operation, outcome) unless outcome.nil?
         end
@@ -618,10 +637,10 @@ module Timekeeping
       # carried_legacy_create, carried_legacy_update and carried_legacy_destroy.
       # :reek:LongParameterList
       def replay_committed(ownership:, owner:, operation:, identity:, entry_id: nil,
-                           keys: replay_keys(request_key(operation, entry_id)))
+                           keys: replay_keys(request_key(operation, entry_id)), forwarded_body_for: nil)
         case owner
-        when :prepared then replay_local(ownership:, operation:, identity:, entry_id:, keys:)
-        when :timekeeping then replay_prepared_receipt(operation:, identity:, entry_id:, keys:)
+        when :prepared then replay_local(ownership:, operation:, identity:, entry_id:, keys:, forwarded_body_for:)
+        when :timekeeping then replay_prepared_receipt(operation:, identity:, entry_id:, keys:, forwarded_body_for:)
         end
       end
 
@@ -633,12 +652,13 @@ module Timekeeping
       # would write it again. The local owner's generation fence refuses every
       # request while Timekeeping owns the entries, so this read skips it; it
       # never writes. As in replay_local, the first stored answer wins.
-      def replay_prepared_receipt(operation:, identity:, keys:, entry_id: nil)
+      # :reek:LongParameterList
+      def replay_prepared_receipt(operation:, identity:, keys:, entry_id: nil, forwarded_body_for: nil)
         json_identity = as_json_value(identity)
         keys.each do |key|
           outcome = local_owner.stored_answer_for(
             operation:, company_id: context.company.id, actor: local_actor,
-            params: { "idempotency_key" => key, "entry_id" => entry_id }, identity: json_identity
+            params: { "idempotency_key" => key, "entry_id" => entry_id }, identity: json_identity, forwarded_body_for:
           )
           return local_answer(operation, outcome) unless outcome.nil?
         end
@@ -666,6 +686,62 @@ module Timekeeping
 
       def as_json_value(value)
         JSON.parse(JSON.generate(value))
+      end
+
+      # The fingerprint a forwarded write names in Idempotency-Fingerprint:
+      # the digest of the same request values the local owner fingerprints,
+      # so either owner's receipt answers a retry after ownership moves.
+      def request_fingerprint(identity)
+        TimekeepingRules::RequestFingerprint.digest(as_json_value(identity))
+      end
+
+      # The rebuilders below give the body a forwarded write of this request
+      # sent, from the request values and the receipt's stored answer. The
+      # answer holds every value that body read from state at the time (a
+      # billing default, normalized source fields, the ids sent), so the
+      # rebuilt body matches whatever that state is now. Each one builds the
+      # body with the same code the forward path uses, so the key order the
+      # digest depends on is the same.
+
+      # The target user id is the request's own, cast as the forward path sent
+      # the resolved user's id, so a retry naming another user rebuilds
+      # another body. A request naming no user writes for the acting user
+      # (the entry API's target_user rule).
+      def create_body_from_answer(project:, attributes:, user_id:)
+        fields = EntryWriteClient.forwarded_fields(attributes, actor_kind: context.actor_kind, operation: :create)
+        target_user_id = user_id.nil? ? context.actor.id : ENTRY_ID_TYPE.cast(user_id)
+        lambda do |answer|
+          body = forwarded_create_body(user: context.actor, project:, fields:, copied: copied_from(answer))
+          as_json_value(body.merge("user_id" => target_user_id))
+        end
+      end
+
+      def import_body_from_answer(user:, project:, final:)
+        lambda do |answer|
+          checked = create_time_attributes(final).to_h.stringify_keys.merge(copied_from(answer))
+          as_json_value(forwarded_import_body(user:, project:, final:, checked:))
+        end
+      end
+
+      def update_body_from_answer(project:, attributes:)
+        lambda do |answer|
+          fields = with_source_fields(attributes) { answer.slice(*EntryWriteClient::SOURCE_FIELDS) }
+          as_json_value(EntryWriteClient.forwarded_fields(fields.merge("project_id" => project.id),
+                                                          actor_kind: context.actor_kind, operation: :update))
+        end
+      end
+
+      # The ids the answer lists, sorted as EntryWriteClient sends them, and
+      # the target project of a move.
+      def bulk_body_from_answer(identity)
+        lambda do |answer|
+          ids = Array(answer["results"]).filter_map { |result| result["entry_id"] }.sort_by(&:to_i)
+          { "entry_ids" => ids }.merge(identity.slice("project_id"))
+        end
+      end
+
+      def copied_from(answer)
+        create_copied_fields.index_with { |field| answer[field] }
       end
 
       # The request values of a create: the target user id as the write sends
@@ -735,8 +811,13 @@ module Timekeeping
       # an actor or company_id is dropped instead of set on the draft.
       def create_body(user:, project:, attributes:)
         fields = EntryWriteClient.forwarded_fields(attributes, actor_kind: context.actor_kind, operation: :create)
-        EntryWriteClient.create_body(user:, project:, attributes: checked_create_attributes(user:, project:,
-                                                                                           attributes: fields),
+        forwarded_create_body(user:, project:, fields:, copied: draft_values(user:, project:, attributes: fields))
+      end
+
+      # The create body for fields and the values copied from the draft (see
+      # checked_create_attributes).
+      def forwarded_create_body(user:, project:, fields:, copied:)
+        EntryWriteClient.create_body(user:, project:, attributes: fields.to_h.stringify_keys.merge(copied),
                                      actor_kind: context.actor_kind)
       end
 
@@ -970,15 +1051,14 @@ module Timekeeping
         receipt = carried_legacy_create(project:, attributes:, user_id: target_user_id)
         return forward_carried_create(ownership:, receipt:) if receipt
 
-        stored = replay_prepared_receipt(
-          operation: :create, identity: request_create_identity(project:, attributes:, user_id: target_user_id),
-          keys: replay_keys(request_key(:create))
-        )
+        identity = request_create_identity(project:, attributes:, user_id: target_user_id)
+        stored = replay_prepared_receipt(operation: :create, identity:, keys: replay_keys(request_key(:create)))
         return hydrate(stored, user_id: stored["user_id"]) if stored
 
         target = user || resolve_user.call
         answer = write_client.create_entry(context:, generation: ownership.generation,
-                                           body: create_body(user: target, project:, attributes:))
+                                           body: create_body(user: target, project:, attributes:),
+                                           fingerprint: request_fingerprint(identity))
         created_entry(hydrate(answer.row, user_id: target.id), replayed: answer.replayed)
       end
 
@@ -1034,9 +1114,13 @@ module Timekeeping
         end
       end
 
+      # The fingerprint names the identity the prepared import's receipt uses.
+      # :reek:LongParameterList
       def import_forwarded(ownership:, user:, project:, final:, idempotency_key:)
+        identity = create_identity(user_id: user.id, project:, fields: final)
         answer = write_client.create_entry(context:, generation: ownership.generation,
-                                           body: import_body(user:, project:, final:), idempotency_key:)
+                                           body: import_body(user:, project:, final:), idempotency_key:,
+                                           fingerprint: request_fingerprint(identity))
         hydrate(answer.row, user_id: user.id)
       end
 
@@ -1044,6 +1128,10 @@ module Timekeeping
       # it with, and the one create sent carries the row's final status.
       def import_body(user:, project:, final:)
         checked = checked_create_attributes(user:, project:, attributes: create_time_attributes(final))
+        forwarded_import_body(user:, project:, final:, checked:)
+      end
+
+      def forwarded_import_body(user:, project:, final:, checked:)
         checked = checked.merge("bill_status" => "billed") if billed?(final)
         EntryWriteClient.import_create_body(user:, project:, attributes: checked, source: final)
       end
@@ -1105,24 +1193,42 @@ module Timekeeping
       # the forwarded call. An agent destroy that locks the row first makes the
       # create fail validation (422); one that waits detaches the new entry.
       def checked_create_attributes(user:, project:, attributes:)
+        attributes.to_h.stringify_keys.merge(draft_values(user:, project:, attributes:))
+      end
+
+      # The create_copied_fields of the validated draft.
+      def draft_values(user:, project:, attributes:)
         draft = project.timesheet_entries.new(attributes)
         draft.user = user
         draft.validate!
-        copied = ["bill_status"] + (EntryWriteClient::FORWARDED_FIELDS.fetch(context.actor_kind).fetch(:create) -
-                                    EntryWriteClient::EDIT_FIELDS)
-        attributes.to_h.stringify_keys.merge(copied.index_with { |field| draft.read_attribute(field) })
+        create_copied_fields.index_with { |field| draft.read_attribute(field) }
+      end
+
+      # The create fields copied from the draft: bill_status, and every field
+      # the writer forwards beyond the web form's own.
+      def create_copied_fields
+        ["bill_status"] + (EntryWriteClient::FORWARDED_FIELDS.fetch(context.actor_kind).fetch(:create) -
+                           EntryWriteClient::EDIT_FIELDS)
       end
 
       # An update that sets either source field sends both as a save would
       # store them, reading the one it leaves out from the entry as it is.
       def normalized_update_attributes(entry, attributes)
+        with_source_fields(attributes) do |fields|
+          TimesheetEntry.normalized_source_fields(
+            source: fields.fetch("source", entry.source),
+            source_metadata: fields.fetch("source_metadata", entry.source_metadata)
+          )
+        end
+      end
+
+      # The update fields, with both source fields from the block when the
+      # update sets either of them.
+      def with_source_fields(attributes)
         fields = attributes.to_h.stringify_keys
         return fields unless fields.keys.intersect?(EntryWriteClient::SOURCE_FIELDS)
 
-        fields.merge(TimesheetEntry.normalized_source_fields(
-          source: fields.fetch("source", entry.source),
-          source_metadata: fields.fetch("source_metadata", entry.source_metadata)
-        ))
+        fields.merge(yield(fields))
       end
 
       def find_authorized(ownership:, entry_id:, authorize:, scope:)

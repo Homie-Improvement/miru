@@ -159,19 +159,27 @@ module Timekeeping
     # that the write itself may have changed the answer to. A stale
     # generation is still refused first, and a stored answer to different
     # request values is refused as idempotency_key_reused.
+    #
+    # forwarded_body_for, when given, maps a receipt's stored answer to the
+    # body a forwarded write of this request sent. A receipt Timekeeping
+    # stored before it took the gateway's named fingerprint holds the digest
+    # of that body, so it also matches when the rebuilt body hashes the same.
     # :reek:LongParameterList
-    def self.replay(operation:, company_id:, generation:, actor:, params:, identity: nil)
-      new(operation:, company_id:, generation:, actor:, params:, checkpoint: ->(_step) { }, identity:).stored_answer
+    def self.replay(operation:, company_id:, generation:, actor:, params:, identity: nil, forwarded_body_for: nil)
+      new(operation:, company_id:, generation:, actor:, params:, checkpoint: ->(_step) { }, identity:,
+          forwarded_body_for:).stored_answer
     end
 
     # The stored answer to an earlier entry write, read as replay reads it
     # but without the generation fence, or nil when none is stored. It lets
     # the gateway answer a retry from a receipt this store wrote before
     # Timekeeping took the entries back, while the fence refuses every
-    # request. It reads only: nothing is locked or written.
-    def self.stored_answer_for(operation:, company_id:, actor:, params:, identity: nil)
-      new(operation:, company_id:, generation: nil, actor:, params:, checkpoint: ->(_step) { }, identity:)
-        .stored_answer_without_fence
+    # request. It reads only: nothing is locked or written. forwarded_body_for
+    # is matched as in replay.
+    # :reek:LongParameterList
+    def self.stored_answer_for(operation:, company_id:, actor:, params:, identity: nil, forwarded_body_for: nil)
+      new(operation:, company_id:, generation: nil, actor:, params:, checkpoint: ->(_step) { }, identity:,
+          forwarded_body_for:).stored_answer_without_fence
     end
 
     # One stored bulk receipt: its key and the entry ids its answer lists.
@@ -191,7 +199,8 @@ module Timekeeping
     end
 
     # :reek:LongParameterList
-    def initialize(operation:, company_id:, generation:, actor:, params:, checkpoint:, identity: nil)
+    def initialize(operation:, company_id:, generation:, actor:, params:, checkpoint:, identity: nil,
+                   forwarded_body_for: nil)
       @operation = operation.to_sym
       raise ArgumentError, "unknown operation #{operation.inspect}" unless ROUTE_WRITERS.key?(@operation)
 
@@ -201,6 +210,7 @@ module Timekeeping
       @params = params
       @checkpoint = checkpoint
       @identity = identity
+      @forwarded_body_for = forwarded_body_for
       @today = Date.current
     end
 
@@ -237,7 +247,8 @@ module Timekeeping
 
     private
 
-      attr_reader :operation, :company_id, :generation, :actor, :params, :checkpoint, :identity, :today
+      attr_reader :operation, :company_id, :generation, :actor, :params, :checkpoint, :identity, :forwarded_body_for,
+                  :today
 
       # Each attempt runs in its own savepoint, so a failure rolls back this
       # write even when the caller has a transaction open and rescues the error.
@@ -432,9 +443,19 @@ module Timekeeping
       end
 
       def answer_from(receipt)
-        return Outcome.refusal(:idempotency_key_reused) unless receipt.fingerprint == fingerprint
+        answer = JSON.parse(receipt.body)
+        return Outcome.refusal(:idempotency_key_reused) unless same_request?(receipt.fingerprint, answer)
 
-        Outcome.new(status: receipt.status, body: JSON.parse(receipt.body), replayed: true)
+        Outcome.new(status: receipt.status, body: answer, replayed: true)
+      end
+
+      # The request values match, or the body a forwarded write of this
+      # request sent, rebuilt from the stored answer, hashes as the receipt.
+      def same_request?(stored_fingerprint, answer)
+        return true if stored_fingerprint == fingerprint
+        return false if forwarded_body_for.nil?
+
+        stored_fingerprint == TimekeepingRules::RequestFingerprint.digest(forwarded_body_for.call(answer))
       end
 
       def store_receipt(outcome)
