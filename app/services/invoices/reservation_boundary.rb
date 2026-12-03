@@ -136,6 +136,12 @@ module Invoices
     # The entries an invoice can hold are its own company's: an id that names
     # another company's entry is never sent across the reservation port.
     #
+    # An id outside the range a PostgreSQL bigint primary key can take (0, a
+    # negative id, one above the bigint maximum) names no entry in any store,
+    # so it is dropped under every source. The Timekeeping service rejects
+    # such an id as a malformed request rather than as not found, so sending
+    # it would turn a missing entry into a retry that can never succeed.
+    #
     # Where the monolith owns entries (the :projection source), an id the
     # company's timesheet_entries rows do not hold is dropped, so rows
     # written before validation refused such ids do not fail a save. Where
@@ -144,6 +150,10 @@ module Invoices
     # company, is dropped; an id they do not hold yet is kept, and
     # Timekeeping's prepare answer decides whether it is the company's.
     module CompanyEntries
+      # Every id a timesheet entry can have: the positive range of a
+      # PostgreSQL bigint primary key.
+      STORABLE_IDS = (1..((2**63) - 1))
+
       module_function
 
       # Every entry id the invoice's direct and grouped lines name now, read
@@ -161,6 +171,7 @@ module Invoices
       end
 
       def within(company_id, entry_ids, source:)
+        entry_ids = entry_ids.select { |entry_id| STORABLE_IDS.cover?(entry_id) }
         case source
         when :projection
           ReservationRequest.canonical_entries(TimesheetEntry.where(company_id:, id: entry_ids).pluck(:id))
@@ -507,7 +518,7 @@ module Invoices
         end
     end
 
-    private_constant :CompanyEntries, :Registration, :ReferenceState, :REFERENCE_STATE_COLUMNS, :ChangedReferences,
+    private_constant :Registration, :ReferenceState, :REFERENCE_STATE_COLUMNS, :ChangedReferences,
                      :Registry, :Flush, :InvoiceChange
   end
 end
