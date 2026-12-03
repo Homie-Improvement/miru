@@ -6,8 +6,10 @@ require "rails_helper"
 
 RSpec.describe "Internal::V1::Timekeeping::EntrySnapshots credential table", type: :request do
   # "A request with no credential, a wrong one or a user token gets 401 or 403 and writes nothing."
-  # The monolith answers 401 to all of them, so each row pins 401 exactly: a regression to 403 fails here.
-  it "answers exactly 401 to every non-service credential, owner user tokens included, writes neither the stored nor the new entry, then applies the same batch for the service token" do
+  # contracts/timekeeping/entry_snapshots.yml answers forbidden (403) to a caller it knows without the deliver
+  # operation: a user token the monolith's own signing key verifies. Every other non-service credential, a user
+  # token signed by another key included, is unauthorized (401). Each row pins its exact answer.
+  it "answers 403 to verified user tokens and 401 to every other non-service credential, writes neither the stored nor the new entry, then applies the same batch for the service token" do
     company = create(:company)
     project = create(:project, client: create(:client, company:), billable: false)
     # One user holds both user tokens and owns every entry in the batch, so the table covers a user
@@ -17,6 +19,9 @@ RSpec.describe "Internal::V1::Timekeeping::EntrySnapshots credential table", typ
     employee_token = Timekeeping::UserToken.mint(user:, company:, private_key: timekeeping_key_pair)
     user.add_role(:owner, company)
     owner_token = Timekeeping::UserToken.mint(user:, company:, private_key: timekeeping_key_pair)
+    foreign_token = Timekeeping::UserToken.mint(user:, company:, private_key: OpenSSL::PKey::RSA.generate(2048))
+    forbidden = [403, { "reason" => "forbidden" }]
+    unauthorized = [401, { "reason" => "unauthorized" }]
 
     stored = create(:timesheet_entry, project:, user:, note: "stored v1")
     stored.update_columns(version: 1, company_id: company.id)
@@ -37,23 +42,27 @@ RSpec.describe "Internal::V1::Timekeeping::EntrySnapshots credential table", typ
       post "/internal/v1/timekeeping/entry-snapshots", params: body, headers: headers
     end
 
-    with_timekeeping_service_token do |service_token|
-      { "missing" => nil, "wrong" => SecureRandom.hex(32), "service token plus suffix" => "#{service_token}x",
-        "employee user token" => employee_token, "owner user token" => owner_token }.each do |label, credential|
-        deliver.call(credential)
+    with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV, timekeeping_key_pair.to_pem) do
+      with_timekeeping_service_token do |service_token|
+        { "missing" => [nil, unauthorized], "wrong" => [SecureRandom.hex(32), unauthorized],
+          "service token plus suffix" => ["#{service_token}x", unauthorized],
+          "user token signed by another key" => [foreign_token, unauthorized],
+          "employee user token" => [employee_token, forbidden],
+          "owner user token" => [owner_token, forbidden] }.each do |label, (credential, answer)|
+          deliver.call(credential)
 
-        expect([label, response.status]).to eq([label, 401])
-        expect([label, response.parsed_body]).to eq([label, { "reason" => "unauthorized" }])
-        expect(response.body).not_to include(service_token)
-        expect([label, stored.reload.attributes]).to eq([label, fields_before])
-        expect([label, TimesheetEntry.unscoped.where(id: new_id).exists?]).to eq([label, false])
+          expect([label, response.status, response.parsed_body]).to eq([label, *answer])
+          expect(response.body).not_to include(service_token)
+          expect([label, stored.reload.attributes]).to eq([label, fields_before])
+          expect([label, TimesheetEntry.unscoped.where(id: new_id).exists?]).to eq([label, false])
+        end
+
+        # The service token sends the very body every refused row sent, so the refusals above cannot pass
+        # only because the batch itself was invalid.
+        deliver.call(service_token)
+        expect(response).to have_http_status(:ok)
+        expect(response.parsed_body).to eq("applied" => 2, "ignored" => 0)
       end
-
-      # The service token sends the very body every refused row sent, so the refusals above cannot pass
-      # only because the batch itself was invalid.
-      deliver.call(service_token)
-      expect(response).to have_http_status(:ok)
-      expect(response.parsed_body).to eq("applied" => 2, "ignored" => 0)
     end
 
     expect(stored.reload.attributes.slice("version", "note")).to eq("version" => 2, "note" => "v2")

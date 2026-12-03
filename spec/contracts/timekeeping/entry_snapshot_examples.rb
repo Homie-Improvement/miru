@@ -78,8 +78,13 @@ RSpec.shared_examples "timekeeping entry snapshot shape" do
   end
 end
 
-RSpec.shared_examples "timekeeping entry snapshot endpoint" do
+# service_identities: what the provider can hold (TimekeepingContractExampleHelpers::SERVICE_IDENTITIES).
+# A :single provider runs every example except those that need a second
+# service identity, which it cannot have.
+RSpec.shared_examples "timekeeping entry snapshot endpoint" do |service_identities: :many|
   include TimekeepingContractExampleHelpers
+
+  many_service_identities = TimekeepingContractExampleHelpers.service_identities!(service_identities) == :many
 
   let(:company) { timekeeping_arrange.company }
   let(:relay_identity) { timekeeping_arrange.service_identity(company: nil, name: "timekeeping", operations: ["deliver"]) }
@@ -150,24 +155,33 @@ RSpec.shared_examples "timekeeping entry snapshot endpoint" do
     expect(timekeeping_arrange.projected_entry(other_entry)).to be_nil
   end
 
-  it "refuses a caller without the Timekeeping service identity and applies nothing" do
+  it "refuses a caller with no credential or a user token and applies nothing" do
     user_token = timekeeping_arrange.token_for(timekeeping_arrange.user(company:, role: "owner"))
-    other_service = timekeeping_arrange.service_identity(company:, name: "reporting", operations: [])
     item = snapshot_item(entry_id:, company:, version: 1)
 
     expect(deliver(item, credential: nil).status).to eq(timekeeping_contract_error(:entry_snapshots, "unauthorized").fetch("status"))
     expect(deliver(item, credential: user_token).status).to eq(timekeeping_contract_error(:entry_snapshots, "forbidden").fetch("status"))
-    expect(deliver(item, credential: other_service).status).to eq(timekeeping_contract_error(:entry_snapshots, "forbidden").fetch("status"))
     expect(timekeeping_arrange.projected_entry(entry_id)).to be_nil
   end
 
-  it "refuses a service bound to one company that delivers another company's snapshots" do
-    other_company = timekeeping_arrange.company
-    company_bound = timekeeping_arrange.service_identity(company:, name: "company-relay", operations: ["deliver"])
+  if many_service_identities
+    it "refuses a service without the deliver operation and applies nothing" do
+      other_service = timekeeping_arrange.service_identity(company:, name: "reporting", operations: [])
 
-    response = deliver(snapshot_item(entry_id:, company: other_company, version: 1), credential: company_bound)
+      response = deliver(snapshot_item(entry_id:, company:, version: 1), credential: other_service)
 
-    expect(response.status).to eq(timekeeping_contract_error(:entry_snapshots, "forbidden").fetch("status"))
-    expect(timekeeping_arrange.projected_entry(entry_id)).to be_nil
+      expect(response.status).to eq(timekeeping_contract_error(:entry_snapshots, "forbidden").fetch("status"))
+      expect(timekeeping_arrange.projected_entry(entry_id)).to be_nil
+    end
+
+    it "refuses a service bound to one company that delivers another company's snapshots" do
+      other_company = timekeeping_arrange.company
+      company_bound = timekeeping_arrange.service_identity(company:, name: "company-relay", operations: ["deliver"])
+
+      response = deliver(snapshot_item(entry_id:, company: other_company, version: 1), credential: company_bound)
+
+      expect(response.status).to eq(timekeeping_contract_error(:entry_snapshots, "forbidden").fetch("status"))
+      expect(timekeeping_arrange.projected_entry(entry_id)).to be_nil
+    end
   end
 end

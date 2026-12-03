@@ -7,8 +7,14 @@ require_relative "contract_example_helpers"
 # idempotency_key_reused; a key or operation id from another company or actor
 # does not match. Pass the contracts a provider serves, for example
 # it_behaves_like "timekeeping idempotency contract", contracts: [:entry_api].
-RSpec.shared_examples "timekeeping idempotency contract" do |contracts: [:entry_api, :reservations, :entry_snapshots]|
+# service_identities: what the provider can hold
+# (TimekeepingContractExampleHelpers::SERVICE_IDENTITIES); a :single provider
+# has no second service to replay a key from.
+RSpec.shared_examples "timekeeping idempotency contract" do |contracts: [:entry_api, :reservations, :entry_snapshots],
+                                                              service_identities: :many|
   include TimekeepingContractExampleHelpers
+
+  many_service_identities = TimekeepingContractExampleHelpers.service_identities!(service_identities) == :many
 
   let(:key_reused) { timekeeping_contract_error(:idempotency, "key_reused") }
   let(:company) { timekeeping_arrange.company }
@@ -310,15 +316,17 @@ RSpec.shared_examples "timekeeping idempotency contract" do |contracts: [:entry_
         expect([other_company_answer.status, other_company_answer.body]).to eq([200, { "applied" => 1, "ignored" => 0 }])
       end
 
-      it "does not match the same key and batch from another service" do
-        key = new_key
-        item = snapshot_item(entry_id: 80_001, company:, version: 1)
-        second_relay = timekeeping_arrange.service_identity(company: nil, name: "timekeeping-standby", operations: ["deliver"])
-        deliver_snapshots(relay_identity, [item], key:)
+      if many_service_identities
+        it "does not match the same key and batch from another service" do
+          key = new_key
+          item = snapshot_item(entry_id: 80_001, company:, version: 1)
+          second_relay = timekeeping_arrange.service_identity(company: nil, name: "timekeeping-standby", operations: ["deliver"])
+          deliver_snapshots(relay_identity, [item], key:)
 
-        other_actor = deliver_snapshots(second_relay, [item], key:)
+          other_actor = deliver_snapshots(second_relay, [item], key:)
 
-        expect([other_actor.status, other_actor.body]).to eq([200, { "applied" => 0, "ignored" => 1 }])
+          expect([other_actor.status, other_actor.body]).to eq([200, { "applied" => 0, "ignored" => 1 }])
+        end
       end
 
       it "evaluates a batch again after a 409 under the same key instead of replaying the refusal" do

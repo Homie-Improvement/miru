@@ -76,8 +76,20 @@ RSpec.describe "Timekeeping independent restart", :integrated_runtime, :independ
           expect_fixed_side_unchanged(restart)
           expect_in_flight_kept(crashed, queued, companies)
 
+          # With the relay still held, the resumed run settles, stores the
+          # final outbox position P and is refused at freeze. The relay then
+          # delivers the queue through P, caught up as an operator would,
+          # because a handoff's drain does not wait for a relay pass the
+          # runtime's own relay job is already running, and the run resumes
+          # to the flip (as in interrupted_handoff_spec.rb).
+          expect do
+            Timekeeping::Handoff::Runner.run(direction: :rollback, resume: true, report_root:, sleeper: no_wait)
+          end.to raise_error(Timekeeping::Handoff::Runner::Refused)
+          final_position = restart_ownership.final_outbox_position
+          expect(final_position).to be >= queued.max
           receipt_baseline = ActiveRecord::Base.uncached { EntrySnapshotReceipt.maximum(:id) || 0 }
           live_handoff_resume_relay
+          live_handoff_catch_up!(through: final_position)
           expect(Timekeeping::Handoff::Runner.run(direction: :rollback, resume: true, report_root:, sleeper: no_wait))
             .to be_nil
 
