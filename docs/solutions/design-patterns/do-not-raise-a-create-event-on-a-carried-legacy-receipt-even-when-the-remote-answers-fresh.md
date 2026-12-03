@@ -36,7 +36,7 @@ In `Timekeeping::Gateway`:
 - `forward_create` (fresh branch) and `local_create` (the `local_call` branch) call `created_entry(..., replayed: ...)`.
 - The import exits of `Gateway#import` do the same: `import_forwarded` passes `answer.replayed`, and `local_import` passes `outcome.replayed` from its `local_call` branch. The legacy branch, `import_legacy`, saves a model whose `after_create` raises the event, so it never calls `created_entry`. Imports key by the row's idempotency key and never read a carried legacy receipt.
 - `forward_carried_create` calls `hydrate(answer.row, ...)` only. It must never call `created_entry`, because the legacy `after_create` already raised the event for this create.
-- `replay_local` hits return before any emit.
+- `replay_local` hits return before any emit. So do `replay_prepared_receipt` hits in `forward_create` and `import_forwarded`: after a re-cutover, a create the prepared store already committed and announced is returned through `hydrate` before anything is forwarded to Timekeeping.
 
 Before you send a new create exit through `created_entry`, ask which store raised the event for the first attempt. If that store is not the one whose replay flag you are reading, the flag cannot tell you anything about it.
 
