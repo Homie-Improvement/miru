@@ -156,7 +156,9 @@ module TimekeepingDemo
     def read_summary(path)
       return "no report at #{path}" unless File.exist?(path)
 
-      case JSON.parse(File.read(path), symbolize_names: true)
+      # rspec writes the report as UTF-8; the launcher's default encoding can
+      # be US-ASCII, which cannot read an example name holding a curly quote.
+      case JSON.parse(File.read(path, encoding: Encoding::UTF_8), symbolize_names: true)
       in { summary: { example_count: Integer } => summary } then summary
       else "#{path} has no summary"
       end
