@@ -198,6 +198,17 @@ module TimekeepingJourney
     end
   end
 
+  # Waits until Timekeeping's relay has sent every outbox snapshot written so
+  # far, so a handoff out of Timekeeping starts as an operator would start it.
+  def journey_wait_relay_drained
+    journey_wait("Timekeeping outbox drained") do
+      TimekeepingLiveHandoff.with_timekeeping_database do |connection|
+        through = connection.exec("SELECT COALESCE(MAX(outbox_position), 0) FROM outbox_snapshots").getvalue(0, 0)
+        TimekeepingLiveHandoff.unsent_outbox_positions(connection, through: Integer(through)).empty?
+      end
+    end
+  end
+
   def journey_store
     owner, monolith_store = TimekeepingOwnership.uncached do
       TimekeepingOwnership.where(id: TimekeepingOwnership::SINGLETON_ID).pick(:owner, :monolith_store)
