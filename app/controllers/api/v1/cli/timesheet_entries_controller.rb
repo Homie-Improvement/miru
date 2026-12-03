@@ -13,8 +13,10 @@ class Api::V1::Cli::TimesheetEntriesController < Api::V1::Cli::BaseController
   end
 
   def update
-    # The project is resolved only for a write, so a retry of a committed
-    # update replays even after the project was archived.
+    # The legacy and prepared stores replay a retry of a committed update
+    # before the gateway resolves the project, so it replays even after the
+    # project was archived. An update Timekeeping committed itself is replayed
+    # only after the project resolves, so its retry still needs a kept project.
     timesheet_entry = entry_gateway.update(
       entry_id: params[:id], requested_project_id: cli_timesheet_entry_params[:project_id],
       attributes: update_attributes, authorize: method(:authorize),
@@ -36,12 +38,10 @@ class Api::V1::Cli::TimesheetEntriesController < Api::V1::Cli::BaseController
 
   private
 
-    # A replayed update, or a delete replayed from a legacy-store receipt
-    # (before or after a handoff), returns a write already committed, so
-    # reading it back needs only show?: the edit policy may refuse the entry
-    # by now, such as one the edit billed or one past its edit window. The
-    # gateway's prepared and Timekeeping delete replays still check the
-    # delete policy instead.
+    # A replayed update or delete, from whichever store holds its receipt,
+    # returns a write already committed, so reading it back needs only show?:
+    # the edit policy may refuse the entry by now, such as one the edit billed
+    # or one past its edit window.
     def authorize_replayed_entry(entry)
       authorize(entry, :show?)
     end
