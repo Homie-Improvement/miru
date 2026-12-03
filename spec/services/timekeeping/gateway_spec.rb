@@ -2527,17 +2527,14 @@ RSpec.describe Timekeeping::Gateway do
   context "more tests 34" do
     # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
     it "replays a prepared create retry from a pre-change Timekeeping body-hash receipt after the project's billing default changed", committed_data: true do
-      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
-                          .update_columns(owner: "monolith", monolith_store: "prepared", generation: 3)
+      ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
+      ownership.update_columns(owner: "timekeeping", generation: 2)
       company = create(:company)
       project = create(:project, billable: true, client: create(:client, company:))
       user = timekeeping_member(company, "admin")
       client_key = "old-body-hash-create-#{SecureRandom.hex(4)}"
-      # No bill_status: the forwarded body took it from the project's billing default.
+      # No bill_status: the forwarded body takes it from the project's billing default.
       attributes = { duration: 30, work_date: Date.current.iso8601, note: "Old receipt" }
-      sent_body = Timekeeping::EntryWriteClient.create_body(
-        user:, project:, attributes: attributes.stringify_keys.merge("bill_status" => "unbilled")
-      )
       row = {
         "id" => 9_310_002, "company_id" => company.id, "version" => 1, "project_id" => project.id,
         "user_id" => user.id, "work_date" => Date.current.iso8601, "duration" => 30.0, "note" => "Old receipt",
@@ -2545,14 +2542,27 @@ RSpec.describe Timekeeping::Gateway do
         "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil, "external_run_id" => nil,
         "external_session_id" => nil, "locked" => false
       }
-      # Stands for a receipt Timekeeping stored before the change, fingerprinted over the body it received,
-      # and carried in unchanged by a rollback.
+      sent_body = nil
+      write_client = instance_double(Timekeeping::EntryWriteClient)
+      allow(write_client).to receive(:create_entry) do |**arguments|
+        sent_body = JSON.parse(JSON.generate(arguments.fetch(:body)))
+        Timekeeping::EntryWriteClient::CreateAnswer.new(row:, replayed: false)
+      end
+      context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user", request_id: SecureRandom.uuid,
+                                              idempotency_key: client_key)
+      described_class.new(context:, write_client:, read_client: instance_double(Timekeeping::EntryApiClient))
+                     .create(user:, project:, attributes:)
+      expect(sent_body.fetch("bill_status")).to eq("unbilled")
+
+      # Stands for a receipt Timekeeping stored before the change, fingerprinted over the body it actually
+      # received, and carried in unchanged by a rollback.
       Timekeeping::LocalOwner::Receipt.create!(
         company_id: company.id, actor_type: "user", actor_id: user.id, operation: "create ",
         key: Timekeeping::EntryWriteClient.idempotency_key(request_id: client_key, operation: "create"),
         fingerprint: Digest::SHA256.hexdigest(JSON.generate(sent_body)), status: 201, body: JSON.generate(row),
         created_at: Time.current
       )
+      ownership.update_columns(owner: "monolith", monolith_store: "prepared", generation: 3)
       # A body rebuilt from current state would now carry non_billable and miss the receipt.
       project.update_columns(billable: false)
       rows_before = timekeeping_row_counts
