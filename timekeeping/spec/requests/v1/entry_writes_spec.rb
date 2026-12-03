@@ -368,6 +368,198 @@ RSpec.describe "Entry write routes" do
 
     expect([replay.status, replay.headers["Idempotency-Replayed"], replay.body]).to eq([201, "true", first_body])
   end
+
+  context "more tests 10" do
+    it "refuses a create whose Idempotency-Fingerprint header is not 64 lowercase hex with 400 and writes nothing" do
+      malformed = ["ABC", "a" * 63, Digest::SHA256.hexdigest("request values").upcase, ""]
+      before = entry_write_counts
+
+      malformed.each do |fingerprint|
+        headers = write_headers(employee_token).merge("Idempotency-Fingerprint" => fingerprint)
+        process(:post, entries_path, params: JSON.generate(entry_body), headers:)
+
+        expect([fingerprint, response.status]).to eq([fingerprint, 400])
+      end
+      expect(entry_write_counts).to eq(before)
+    end
+  end
+
+  context "more tests 11" do
+    it "never replays one user's stored create to a colleague who sends the same key and the same Idempotency-Fingerprint" do
+      key = SecureRandom.uuid
+      fingerprint = Digest::SHA256.hexdigest("shared request values")
+      colleague_token = timekeeping_arrange.token_for(colleague)
+
+      process(:post, entries_path, params: JSON.generate(entry_body),
+                                   headers: write_headers(employee_token, key:).merge("Idempotency-Fingerprint" => fingerprint))
+      first = response.parsed_body
+      expect(response.status).to eq(201)
+
+      process(:post, entries_path, params: JSON.generate(entry_body),
+                                   headers: write_headers(colleague_token, key:).merge("Idempotency-Fingerprint" => fingerprint))
+
+      expect(response.status).to eq(201)
+      expect(response.headers["Idempotency-Replayed"]).to be_nil
+      expect(response.parsed_body.fetch("id")).not_to eq(first.fetch("id"))
+      expect(response.parsed_body.fetch("user_id")).to eq(colleague)
+    end
+  end
+
+  context "more tests 12" do
+    it "never replays a stored create to another company's user who sends the same key and the same Idempotency-Fingerprint" do
+      key = SecureRandom.uuid
+      fingerprint = Digest::SHA256.hexdigest("cross company request values")
+      other_company = timekeeping_arrange.company
+      other_project = timekeeping_arrange.project(company: other_company)
+      foreign_token = timekeeping_arrange.token_for(timekeeping_arrange.user(company: other_company, role: "owner"))
+
+      process(:post, entries_path, params: JSON.generate(entry_body),
+                                   headers: write_headers(employee_token, key:).merge("Idempotency-Fingerprint" => fingerprint))
+      first = response.parsed_body
+      expect(response.status).to eq(201)
+
+      process(:post, "/v1/companies/#{other_company}/entries", params: JSON.generate(entry_body(project_id: other_project)),
+                                                               headers: write_headers(foreign_token, key:).merge("Idempotency-Fingerprint" => fingerprint))
+
+      expect(response.status).to eq(201)
+      expect(response.headers["Idempotency-Replayed"]).to be_nil
+      expect(response.parsed_body.fetch("id")).not_to eq(first.fetch("id"))
+      expect(response.parsed_body.fetch("company_id")).to eq(other_company)
+    end
+  end
+
+  context "more tests 13" do
+    it "answers the same key with another Idempotency-Fingerprint with 422 idempotency_key_reused and writes nothing" do
+      key = SecureRandom.uuid
+      first_values = Digest::SHA256.hexdigest("first request values")
+      other_values = Digest::SHA256.hexdigest("other request values")
+
+      process(:post, entries_path, params: JSON.generate(entry_body),
+                                   headers: write_headers(employee_token, key:).merge("Idempotency-Fingerprint" => first_values))
+      expect(response.status).to eq(201)
+      before = entry_write_counts
+
+      # The body is unchanged, so only the named request values differ.
+      process(:post, entries_path, params: JSON.generate(entry_body),
+                                   headers: write_headers(employee_token, key:).merge("Idempotency-Fingerprint" => other_values))
+
+      expect([response.status, reason]).to eq([422, "idempotency_key_reused"])
+      expect(response.headers["Idempotency-Replayed"]).to be_nil
+      expect(entry_write_counts).to eq(before)
+    end
+  end
+
+  context "more tests 14" do
+    it "replays a create retried under the same Idempotency-Fingerprint after its built body changed and writes nothing" do
+      key = SecureRandom.uuid
+      fingerprint = Digest::SHA256.hexdigest("same request values")
+      headers = write_headers(employee_token, key:).merge("Idempotency-Fingerprint" => fingerprint)
+      process(:post, entries_path, params: JSON.generate(entry_body(bill_status: "unbilled")), headers:)
+      first_status = response.status
+      first_body = response.parsed_body
+      before = entry_write_counts
+
+      # The caller rebuilt the body from changed state (no bill_status now) but names the same request values.
+      process(:post, entries_path, params: JSON.generate(entry_body), headers:)
+
+      expect(first_status).to eq(201)
+      expect([response.status, response.parsed_body]).to eq([201, first_body])
+      expect(response.headers["Idempotency-Replayed"]).to eq("true")
+      expect(entry_write_counts).to eq(before)
+    end
+  end
+
+  context "more tests 15" do
+    it "refuses a create retried with the same key and body but another Idempotency-Fingerprint as idempotency_key_reused" do
+      key = SecureRandom.uuid
+      first_headers = write_headers(employee_token, key:)
+                      .merge("Idempotency-Fingerprint" => Digest::SHA256.hexdigest("first request values"))
+      process(:post, entries_path, params: JSON.generate(entry_body), headers: first_headers)
+      expect(response.status).to eq(201)
+      before = entry_write_counts
+
+      other_headers = write_headers(employee_token, key:)
+                      .merge("Idempotency-Fingerprint" => Digest::SHA256.hexdigest("other request values"))
+      process(:post, entries_path, params: JSON.generate(entry_body), headers: other_headers)
+
+      expect([response.status, reason]).to eq([422, "idempotency_key_reused"])
+      expect(response.headers["Idempotency-Replayed"]).to be_nil
+      expect(entry_write_counts).to eq(before)
+    end
+  end
+
+  context "more tests 16" do
+    it "replays a create whose receipt holds the body hash when the retry names a fingerprint and sends the same body" do
+      key = SecureRandom.uuid
+      # A receipt stored before the fingerprint header existed: it holds the digest of the body.
+      process(:post, entries_path, params: JSON.generate(entry_body), headers: write_headers(employee_token, key:))
+      first_body = response.parsed_body
+      expect(response.status).to eq(201)
+      before = entry_write_counts
+
+      headers = write_headers(employee_token, key:)
+                .merge("Idempotency-Fingerprint" => Digest::SHA256.hexdigest("request values after deploy"))
+      process(:post, entries_path, params: JSON.generate(entry_body), headers:)
+
+      expect([response.status, response.parsed_body]).to eq([201, first_body])
+      expect(response.headers["Idempotency-Replayed"]).to eq("true")
+      expect(entry_write_counts).to eq(before)
+    end
+  end
+
+  context "more tests 17" do
+    it "replays a PATCH retry from a receipt the monolith's local owner stored under the request-values fingerprint and refuses another fingerprint" do
+      key = SecureRandom.uuid
+      path = "#{entries_path}/#{entry_id}"
+      identity = { "project_id" => project, "fields" => { "note" => "Edited" } }
+      fingerprint = TimekeepingRules::RequestFingerprint.digest(identity)
+      stored = { "id" => entry_id, "note" => "Edited", "version" => 7 }
+      # Stands for the receipt the local owner wrote before a re-cutover, copied unchanged by the checkpoint.
+      IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: employee, operation: "update #{entry_id}",
+                                 key:, fingerprint:, status: 200, body: JSON.generate(stored), created_at: Time.current)
+      before = entry_write_counts
+      send_with = lambda do |named|
+        process(:patch, path, params: JSON.generate({ "note" => "Edited", "project_id" => project }),
+                              headers: write_headers(employee_token, key:).merge("Idempotency-Fingerprint" => named))
+        response
+      end
+
+      # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
+      replayed = send_with.call(fingerprint)
+      expect([replayed.status, replayed.parsed_body]).to eq([200, stored])
+      expect(replayed.headers["Idempotency-Replayed"]).to eq("true")
+      expect(entry_write_counts).to eq(before)
+
+      other = send_with.call(TimekeepingRules::RequestFingerprint.digest(identity.merge("fields" => { "note" => "Other" })))
+      expect([other.status, other.parsed_body.fetch("reason")]).to eq([422, "idempotency_key_reused"])
+      expect(entry_write_counts).to eq(before)
+    end
+  end
+
+  context "more tests 18" do
+    it "replays a bulk-move retry that sends fewer ids from a local-owner receipt keyed by the requested-ids fingerprint and moves nothing" do
+      key = SecureRandom.uuid
+      missing_id = entry_id + 1_000_000
+      # The local owner fingerprints the requested ids, whatever the lookup still finds.
+      fingerprint = TimekeepingRules::RequestFingerprint.digest(
+        { "entry_ids" => [entry_id, missing_id], "project_id" => other_project }
+      )
+      stored = { "results" => [{ "entry_id" => entry_id, "result" => "moved" }] }
+      IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: employee, operation: "bulk_move ",
+                                 key:, fingerprint:, status: 200, body: JSON.generate(stored), created_at: Time.current)
+      before = entry_write_counts
+
+      process(:post, "#{entries_path}/bulk-move",
+              params: JSON.generate({ "entry_ids" => [entry_id], "project_id" => other_project }),
+              headers: write_headers(employee_token, key:).merge("Idempotency-Fingerprint" => fingerprint))
+
+      # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
+      expect([response.status, response.parsed_body]).to eq([200, stored])
+      expect(response.headers["Idempotency-Replayed"]).to eq("true")
+      expect(entry_write_counts).to eq(before)
+      expect(IdempotencyReceipt.where(company_id: company, key:).count).to eq(1)
+    end
+  end
 end
 
 # Generated by Descant: acceptance tests below.

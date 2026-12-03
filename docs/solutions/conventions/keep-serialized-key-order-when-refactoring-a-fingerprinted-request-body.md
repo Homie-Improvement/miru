@@ -26,6 +26,8 @@ applies_when:
 
 Timekeeping stores an idempotency receipt for each write. A retry with the same key must send the same body to get the stored answer back. Timekeeping decides "same body" by hashing the body as serialized text: `EntryCommand.build` sets `fingerprint: Digest::SHA256.hexdigest(JSON.generate(body))`. `JSON.generate` writes keys in hash insertion order. So two bodies with equal fields but a different key order get different fingerprints. The retry is then refused as `idempotency_key_reused` instead of getting the committed answer.
 
+Since PR #656 the gateway also names the digest of the request values in an `Idempotency-Fingerprint` header, and Timekeeping stores that as the receipt fingerprint. The body digest is still computed and matched: it is what every receipt stored before the header holds, and what the monolith's local owner rebuilds to answer such a receipt after a rollback. So the serialized key order still matters.
+
 In PR #223, `EntryWriteClient.create_body` was generalised to take an `actor_kind`. The first version merged the source defaults in a different position. The web create body then serialized `source` and `source_metadata` in a new place. A web or mobile create committed before the deploy and retried after it would have been refused.
 
 ## Solution

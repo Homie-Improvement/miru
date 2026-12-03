@@ -1,7 +1,5 @@
 # frozen_string_literal: true
 
-require "digest"
-
 module Timekeeping
   # One entry write, checked and ready for Timekeeping::EntryWriter. Building
   # it checks the input, refuses a body that holds a credential and reads the
@@ -11,8 +9,8 @@ module Timekeeping
   #
   # route is one of :create, :update, :destroy, :bulk_move, :bulk_delete.
   class EntryCommand < Data.define(:route, :company_id, :actor_id, :role, :primary_role, :entry_id, :operation, :key,
-                                   :fingerprint, :body, :project_id, :generation, :if_match, :facts, :today,
-                                   :replay_only, :detach_fence)
+                                   :fingerprint, :body_fingerprint, :body, :project_id, :generation, :if_match,
+                                   :facts, :today, :replay_only, :detach_fence)
     ID = /\A[0-9]{1,19}\z/
     ACTOR_TYPE = "user"
     UNBILLED = "unbilled"
@@ -53,6 +51,15 @@ module Timekeeping
     REPLAY_ONLY_VALUE = "only"
     REPLAY_ROUTES = %i[destroy bulk_delete].freeze
 
+    # The rule both entry owners fingerprint a receipt by. The monolith
+    # gateway names the fingerprint of the request values a body was built
+    # from in the Idempotency-Fingerprint header
+    # (contracts/timekeeping/entry_api.yml rules.named_fingerprint), because
+    # the body also holds values read from state that can change between
+    # attempts. A receipt stored under it then matches the monolith's own
+    # local owner, which fingerprints the same values, after a handoff.
+    RequestFingerprint = TimekeepingRules::RequestFingerprint
+
     # Returns an EntryCommand, or the Timekeeping::WriteOutcome that refuses
     # the request. Raises ActionController::BadRequest for a body that is not
     # a JSON object or holds a value of the wrong shape.
@@ -63,6 +70,7 @@ module Timekeeping
       # whose retry could not be recognised, is never evaluated.
       return WriteOutcome.refusal(:idempotency_key_required) if key.strip.empty?
 
+      named_fingerprint = parse_named_fingerprint(headers)
       body = parse_body(raw_body)
       if CredentialScan.found?(body, bearer:, held: Timekeeping.config.service_credentials,
                                      public_key: Environment.token_public_key)
@@ -82,11 +90,11 @@ module Timekeeping
       detach_fence = ServiceCommands.detach_fence
       facts = reference_client.fetch(company_id:, project_ids:)
 
+      body_fingerprint = RequestFingerprint.digest(body)
       new(
         route:, company_id:, actor_id: identity.user_id, role: identity.role, primary_role: identity.primary_role,
-        entry_id: target_id,
-        operation: "#{route} #{target_id}", key:, fingerprint: Digest::SHA256.hexdigest(JSON.generate(body)),
-        body:, project_id:, generation: headers["Ownership-Generation"], if_match: headers["If-Match"], facts:, today:,
+        entry_id: target_id, operation: "#{route} #{target_id}", key:,
+        fingerprint: named_fingerprint || body_fingerprint, body_fingerprint:, body:, project_id:, generation: headers["Ownership-Generation"], if_match: headers["If-Match"], facts:, today:,
         replay_only: replay_only?(route, headers), detach_fence:
       )
     rescue ReferenceClient::Unavailable
@@ -102,6 +110,30 @@ module Timekeeping
 
     def bill_status_default
       body["bill_status"] || UNBILLED
+    end
+
+    # Whether a stored receipt was stored for this request: under the
+    # fingerprint this command stores, or under the body digest, which every
+    # receipt stored before the header existed holds. For a create or an
+    # update the request values and the body serialize to different JSON.
+    # For a bulk route they share one shape ({"entry_ids", "project_id"}), so
+    # one request's named fingerprint can equal another request's body
+    # digest; only the key, which the gateway derives over the ids it sends,
+    # keeps those two receipts apart.
+    def matches_fingerprint?(stored)
+      [fingerprint, body_fingerprint].include?(stored)
+    end
+
+    # The fingerprint the request names, or nil when it names none. A value
+    # that is not a digest is refused rather than stored, since a receipt
+    # stored under it could never match a later retry of the same request.
+    def self.parse_named_fingerprint(headers)
+      named = headers[RequestFingerprint::HEADER]
+      return if named.nil?
+      raise ActionController::BadRequest, "#{RequestFingerprint::HEADER} must be a SHA-256 hex digest" unless
+        RequestFingerprint::FORMAT.match?(named)
+
+      named
     end
 
     # The body as a Hash. Timekeeping::ReservationRequest reads its bodies
@@ -153,6 +185,6 @@ module Timekeeping
       raise ActionController::BadRequest, "invalid #{invalid.join(", ")}" unless invalid.empty?
     end
 
-    private_class_method :parse_entry_id, :parse_project_id, :replay_only?, :check_fields!
+    private_class_method :parse_named_fingerprint, :parse_entry_id, :parse_project_id, :replay_only?, :check_fields!
   end
 end

@@ -1,7 +1,9 @@
 # Idempotency rules shared by all three Timekeeping contracts
 # (docs/architecture/timekeeping-soa.md section 5.1).
 # Same key and body returns the same answer; same key with a new body answers
-# idempotency_key_reused; a key or operation id from another company or actor
+# idempotency_key_reused. An entry write that names its request values'
+# fingerprint (entry_api.yml rules.named_fingerprint) is matched by those
+# request values instead of its body. A key or operation id from another company or actor
 # never matches. One exception: a prepare replayed after its operation ended
 # returns the operation's terminal state, not the first prepared answer
 # (see key_sources.reservations).
