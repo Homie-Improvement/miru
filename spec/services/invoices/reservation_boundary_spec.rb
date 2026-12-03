@@ -1147,8 +1147,6 @@ RSpec.describe Invoices::ReservationBoundary do
   end
 end
 
-require "rails_helper"
-
 RSpec.describe Invoices::ReservationBoundary do
   # "In the Timekeeping owner state (`TIMEKEEPING_OWNER_STATE=timekeeping`), the example `spec/models/invoice_line_item_spec.rb` "is invalid when timesheet_entry_id is 0, which names no entry" passes, without changing the behaviour it pins."
   it "timekeeping state refuses a line naming entry id 0 as not_found before any prepare request and stores no line" do
@@ -1172,8 +1170,6 @@ RSpec.describe Invoices::ReservationBoundary do
   end
 end
 
-require "rails_helper"
-
 RSpec.describe Invoices::ReservationBoundary do
   it "timekeeping state refuses a line linking entry id 0 as not_found before any prepare request and stores no line or link" do
     TimekeepingOwnerState.apply!("timekeeping")
@@ -1193,8 +1189,6 @@ RSpec.describe Invoices::ReservationBoundary do
     expect(InvoiceLineItemTimeEntry.where(timesheet_entry_id: 0).count).to eq(0)
   end
 end
-
-require "rails_helper"
 
 RSpec.describe Invoices::ReservationBoundary do
   it "timekeeping state refuses a repeated save of entry id 0 again as not_found, never as retryable, with no prepare request" do
@@ -1218,8 +1212,6 @@ RSpec.describe Invoices::ReservationBoundary do
     expect(InvoiceOperationIntent.where(company_id: company.id, invoice_id: invoice.id).count).to eq(0)
   end
 end
-
-require "rails_helper"
 
 RSpec.describe Invoices::ReservationBoundary do
   it "CompanyEntries.within drops ids just outside the bigint range and keeps the ids on its edges" do
