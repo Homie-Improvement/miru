@@ -78,14 +78,21 @@ RSpec.describe Imports::HarvestTimeEntriesImporter, committed_data: true do
     expect(following_event[:context]).to eq(source: "cli")
   end
 
-  # TimesheetEntry's after_create is the only emitter of this event, so it
-  # fires only where the legacy store owns the entries.
-  it "reports each legacy entry it creates with the import's event context", writes_legacy_store: true do
+  # In the legacy store TimesheetEntry's after_create raises this event; where
+  # Timekeeping or the prepared store owns the entries the gateway raises it.
+  # The count covers the relay to the projection as well, which must not raise
+  # a second event for an entry.
+  it "reports each entry it creates once with the import's event context" do
     Rails.event.set_context(source: "cli")
     expect_owner_state!
-    entry_event = assert_event_reported("TimesheetEntries::Created") { run_harvest_import(data_import) }
+    entry_events = timesheet_entries_created_events { run_harvest_import(data_import) }
 
-    expect(entry_event[:context]).to include(source: "harvest_import", data_import_id: data_import.id.to_s)
+    imported_rows = data_import.reload.imported_rows
+    expect(imported_rows).to eq(11)
+    expect(entry_events.size).to eq(imported_rows)
+    entry_ids = entry_events.map { |event| event[:payload].to_h.dig(:data, :timesheet_entry_id) }
+    expect(entry_ids.compact.uniq.size).to eq(imported_rows)
+    expect(entry_events.pluck(:context)).to all(include(source: "harvest_import", data_import_id: data_import.id.to_s))
   end
 
   # Where the prepared store owns the entries, the gateway's per-row write is
