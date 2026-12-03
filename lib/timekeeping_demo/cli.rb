@@ -10,6 +10,9 @@ module TimekeepingDemo
   # Procfile.timekeeping, prepares both databases, records the running
   # versions and hands the processes to the supervisor. `regression` runs the
   # regression specs in every ownership state through TimekeepingDemo::Regression.
+  # `up monolith` or `up timekeeping` starts one application alone, so each
+  # can be stopped and started again while the other keeps running (AC4).
+  # `proof` runs every section 13 row through TimekeepingDemo::Proof.
   module CLI
     EX_OK = 0
     EX_FAILURE = 1
@@ -19,10 +22,13 @@ module TimekeepingDemo
     PROCFILE = "Procfile.timekeeping"
     DEFAULT_STATE_DIR = "tmp/timekeeping-demo"
     VERSIONS_FILE = "versions.json"
+    # The names `up` accepts for starting one application alone. bin/timekeeping-demo
+    # loads this file without Rails, so ActiveSupport's index_by is not available.
+    APPLICATIONS = RuntimePlan::APPLICATIONS.keys.to_h { |app| [app.to_s, app] }.freeze # rubocop:disable Rails/IndexBy
     PROCESS_GROUPS_FILE = "process_groups"
     DEFAULT_PORTS = { monolith: 3000, timekeeping: 3100 }.freeze
     PORT_KEYS = { monolith: "MONOLITH_PORT", timekeeping: "TIMEKEEPING_PORT" }.freeze
-    USAGE = "usage: bin/timekeeping-demo up|regression"
+    USAGE = "usage: bin/timekeeping-demo up [monolith|timekeeping]|regression|proof"
     TEST_DATABASE_SUFFIX = "_test"
     RAILS_ENV_KEY = "RAILS_ENV"
     TEST_RAILS_ENV = "test"
@@ -38,21 +44,25 @@ module TimekeepingDemo
     # `regression` is dispatched before any supervisor is built, so it never
     # creates state_dir; without a regression_runner it spawns rspec from root.
     def run(argv, root:, supervisor: nil, state_dir: DEFAULT_STATE_DIR, caller_env: ENV.to_h,
-            regression_runner: nil)
+            regression_runner: nil, proof_runner: nil)
       case argv
       in ["regression"]
         regression(root:, caller_env:, runner: regression_runner)
+      in ["proof"]
+        proof(root:, caller_env:, runner: proof_runner)
       in ["up"]
-        start(root:, supervisor:, state_dir:, caller_env:)
+        start(root:, supervisor:, state_dir:, caller_env:, app: nil)
+      in ["up", String => name] if APPLICATIONS.key?(name)
+        start(root:, supervisor:, state_dir:, caller_env:, app: APPLICATIONS.fetch(name))
       else
         usage_error
       end
     end
 
-    def start(root:, supervisor:, state_dir:, caller_env:)
+    def start(root:, supervisor:, state_dir:, caller_env:, app:)
       state_dir = File.expand_path(state_dir, root)
       supervisor ||= default_supervisor(state_dir)
-      up(root:, supervisor:, state_dir:, caller_env:)
+      up(root:, supervisor:, state_dir:, caller_env:, app:)
     rescue ConfigurationError, Supervisor::ProcessFailed, VersionRecord::GitError => e
       warn "timekeeping-demo: #{e.message}"
       e.is_a?(ConfigurationError) ? EX_CONFIG : EX_FAILURE
@@ -61,14 +71,35 @@ module TimekeepingDemo
     # A caller that holds a complete credential set, such as a test that must
     # authenticate to the started apps, gets it used; any other set is
     # replaced whole, so supplied and generated values are never mixed.
-    def up(root:, supervisor:, state_dir:, caller_env:)
+    #
+    # With an app, only that application's processes start and only its own
+    # version is recorded, in a file of its own, so two launchers, one per
+    # application, never overwrite each other's record. Both launchers must
+    # be given the same credentials and ports.
+    def up(root:, supervisor:, state_dir:, caller_env:, app: nil)
       credentials = Credentials.from_env(caller_env) || Credentials.generate
       specs = RuntimePlan.build(root:, procfile: File.read(File.join(root, PROCFILE)), caller_env:,
                                 credentials:, ports: ports(caller_env))
+                         .select { |spec| app.nil? || spec.app == app }
       supervisor.prepare(specs)
-      write_versions(state_dir, VersionRecord.capture(root:))
+      record = VersionRecord.capture(root:)
+      write_versions(state_dir, app ? record.slice(app.to_s) : record, file: versions_file(app))
       supervisor.run(specs, stop_signals: STOP_SIGNALS)
       EX_OK
+    end
+
+    # versions.json for the whole runtime; versions-<app>.json for one
+    # application started alone.
+    def versions_file(app)
+      app ? "versions-#{app}.json" : VERSIONS_FILE
+    end
+
+    def proof(root:, caller_env:, runner:)
+      Proof.run(runner: runner || default_proof_runner(root:, caller_env:),
+                exists: ->(app, path) { File.exist?(File.join(application_directory(root, app), path)) })
+    rescue ConfigurationError => e
+      warn "timekeeping-demo: #{e.message}"
+      EX_CONFIG
     end
 
     def regression(root:, caller_env:, runner:)
@@ -81,7 +112,7 @@ module TimekeepingDemo
     # Active Record reads the database from the URL path and lets a `database`
     # query parameter override it; libpq reads a `dbname` parameter. Each name
     # any of them could open must end in _test.
-    def require_test_database_url!(url)
+    def require_test_database_url!(url, key: RuntimePlan::MONOLITH_DATABASE_URL)
       return if url.strip.empty?
 
       uri = URI.parse(url)
@@ -90,10 +121,10 @@ module TimekeepingDemo
       unsafe = names.compact.reject { |name| name.empty? || name.end_with?(TEST_DATABASE_SUFFIX) }
       return if unsafe.empty?
 
-      raise ConfigurationError, "#{RuntimePlan::MONOLITH_DATABASE_URL} names #{unsafe.join(', ')}; " \
+      raise ConfigurationError, "#{key} names #{unsafe.join(', ')}; " \
                                 "the regression specs empty their database, so it must end in #{TEST_DATABASE_SUFFIX}"
     rescue URI::InvalidURIError, ArgumentError
-      raise ConfigurationError, "#{RuntimePlan::MONOLITH_DATABASE_URL} is not a valid database URL"
+      raise ConfigurationError, "#{key} is not a valid database URL"
     end
 
     # The child's values win over the caller's; a nil value makes system drop
@@ -117,6 +148,38 @@ module TimekeepingDemo
       end
     end
 
+    # Like the regression runner, but each run goes to its application's own
+    # directory and bundle, and both database URLs are checked first, because
+    # the live specs and the Timekeeping contract specs empty the databases
+    # they are given. Timekeeping has no default database, so its URL must
+    # be set. The child's values win over the caller's.
+    def default_proof_runner(root:, caller_env:)
+      database_url = caller_env.fetch(RuntimePlan::MONOLITH_DATABASE_URL, "")
+      require_test_database_url!(database_url)
+      timekeeping_url = caller_env.fetch(RuntimePlan::TIMEKEEPING_DATABASE_URL, "")
+      if timekeeping_url.strip.empty?
+        raise ConfigurationError, "#{RuntimePlan::TIMEKEEPING_DATABASE_URL} must name the Timekeeping test database"
+      end
+
+      require_test_database_url!(timekeeping_url, key: RuntimePlan::TIMEKEEPING_DATABASE_URL)
+      base_env = caller_env.merge(RuntimePlan::MONOLITH_DATABASE_URL => database_url, RAILS_ENV_KEY => TEST_RAILS_ENV)
+      lambda do |run, env:, argv:|
+        directory = application_directory(root, run.app)
+        child_env = base_env.merge(env, "BUNDLE_GEMFILE" => File.join(directory, "Gemfile"))
+        with_unbundled_env { system(child_env, "bundle", "exec", "rspec", *argv, chdir: directory) }
+      end
+    end
+
+    def application_directory(root, app)
+      File.expand_path(RuntimePlan::APPLICATIONS.fetch(app).fetch(:directory), root)
+    end
+
+    # A launcher run under `bundle exec` must not hand its own Bundler setup
+    # to a child that runs from another bundle.
+    def with_unbundled_env(&)
+      defined?(Bundler) ? Bundler.with_unbundled_env(&) : yield
+    end
+
     def default_supervisor(state_dir)
       FileUtils.mkdir_p(state_dir)
       Supervisor.new(groups_path: File.join(state_dir, PROCESS_GROUPS_FILE))
@@ -133,9 +196,9 @@ module TimekeepingDemo
     end
 
     # The record names only commits, trees and digests, never a key or URL.
-    def write_versions(state_dir, record)
+    def write_versions(state_dir, record, file: VERSIONS_FILE)
       FileUtils.mkdir_p(state_dir)
-      File.write(File.join(state_dir, VERSIONS_FILE), "#{JSON.pretty_generate(record)}\n")
+      File.write(File.join(state_dir, file), "#{JSON.pretty_generate(record)}\n")
     end
 
     def usage_error

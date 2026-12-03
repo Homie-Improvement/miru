@@ -15,12 +15,25 @@
 # timekeeping, rollback), then once more for the examples tagged
 # :switches_owner, and exits non-zero when any of those runs fails.
 #
+#   bin/timekeeping-demo up monolith
+#   bin/timekeeping-demo up timekeeping
+#
+# start one application alone, recording only its version in
+# tmp/timekeeping-demo/versions-<app>.json, so each can be restarted while the
+# other keeps running. Both launchers need the same credentials and ports.
+#
+#   bin/timekeeping-demo proof
+#
+# runs every acceptance row of section 13 as live specs, restarting each
+# application alone with the contract suite after each restart (AC4), and
+# exits 0 only when every row is green.
+#
 # Rails is not loaded here, so the launcher's files are required directly, in
 # the order they depend on each other.
 
 root = File.expand_path("..", __dir__)
 
-%w[configuration_error process_spec credentials runtime_plan version_record supervisor regression cli].each do |file|
+%w[configuration_error process_spec credentials runtime_plan version_record supervisor regression proof cli].each do |file|
   require File.join(root, "lib", "timekeeping_demo", file)
 end
 

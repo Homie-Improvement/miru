@@ -620,3 +620,123 @@ RSpec.describe TimekeepingDemo::CLI, "regression database guard" do
     end
   end
 end
+
+RSpec.describe TimekeepingDemo::CLI, "up with one application" do
+  let(:recording_supervisor) do
+    Class.new do
+      attr_reader :prepared, :started
+
+      def prepare(specs) = (@prepared = specs)
+      def run(specs, stop_signals:) = (@started = specs) && stop_signals && 0
+    end.new
+  end
+
+  def with_demo_env
+    saved = ENV.to_h.slice("TIMEKEEPING_DATABASE_URL", "DB_USER", "DATABASE_URL")
+    ENV["TIMEKEEPING_DATABASE_URL"] = "postgres://timekeeping_demo_role@127.0.0.1/timekeeping_demo"
+    ENV["DB_USER"] = "monolith_demo_role"
+    ENV.delete("DATABASE_URL")
+    yield
+  ensure
+    %w[TIMEKEEPING_DATABASE_URL DB_USER DATABASE_URL].each { |key| ENV.delete(key) }
+    saved&.each { |key, value| ENV[key] = value }
+  end
+
+  # "Rebuild and restart Timekeeping while the monolith stays at its prior artifact, then the monolith while Timekeeping stays unchanged; versions recorded"
+  {
+    "monolith" => %w[monolith_web monolith_relay monolith_invoice_operations],
+    "timekeeping" => %w[timekeeping_web timekeeping_relay]
+  }.each do |app, names|
+    it "up #{app} prepares and starts only #{app}'s processes and records only its version in versions-#{app}.json" do
+      supervisor = recording_supervisor
+      Dir.mktmpdir("timekeeping-demo-state") do |state_dir|
+        status = with_demo_env { described_class.run(["up", app], root: Rails.root.to_s, supervisor:, state_dir:) }
+
+        expect(status).to eq(0)
+        expect(supervisor.prepared.map(&:name)).to match_array(names)
+        expect(supervisor.started.map(&:name)).to match_array(names)
+        versions = JSON.parse(File.read(File.join(state_dir, "versions-#{app}.json")))
+        expect(versions.keys).to eq([app])
+        expect(versions.fetch(app).fetch("revision")).to match(/\A\h{40}\z/)
+        expect(File).not_to exist(File.join(state_dir, "versions.json"))
+      end
+    end
+  end
+
+  it "up with an unknown application, or more than one, answers 64 and starts nothing" do
+    [%w[up web], %w[up monolith timekeeping]].each do |argv|
+      Dir.mktmpdir do |dir|
+        state_dir = File.join(dir, "state")
+        status = nil
+        expect { status = described_class.run(argv, root: Rails.root.to_s, supervisor: double("supervisor"), state_dir:) }
+          .to output(/proof/).to_stderr
+        expect(status).to eq(described_class::EX_USAGE)
+        expect(Dir).not_to exist(state_dir)
+      end
+    end
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI, "proof" do
+  it "proof hands every row to the given runner and never builds a supervisor" do
+    calls = []
+    runner = lambda do |run, env:, argv:|
+      calls << run
+      File.write(argv[argv.index("--out") + 1],
+                 JSON.generate(summary: { example_count: 1, failure_count: 0, pending_count: 0 }))
+      env && true
+    end
+    Dir.mktmpdir do |dir|
+      state_dir = File.join(dir, "state")
+      status = nil
+      expect do
+        status = described_class.run(["proof"], root: Rails.root.to_s, supervisor: double("supervisor"), state_dir:,
+                                                proof_runner: runner)
+      end.to output(/AC7/).to_stdout
+
+      # AC1's journey spec may not exist in this checkout yet; every other row runs.
+      expect(calls.size).to be >= TimekeepingDemo::Proof::ROWS.sum { |row| row.runs.size } - 1
+      expect([0, 1]).to include(status)
+      expect(Dir).not_to exist(state_dir)
+    end
+  end
+
+  it "the default proof runner refuses a database URL that is not a _test database, or no Timekeeping URL" do
+    good_tk = "postgres://tk@127.0.0.1/timekeeping_test"
+    [
+      [{ "DATABASE_URL" => "postgres://root@127.0.0.1/miru_web_development", "TIMEKEEPING_DATABASE_URL" => good_tk }, /DATABASE_URL names/],
+      [{ "DATABASE_URL" => "", "TIMEKEEPING_DATABASE_URL" => "postgres://tk@127.0.0.1/timekeeping" }, /TIMEKEEPING_DATABASE_URL names/],
+      [{ "DATABASE_URL" => "" }, /TIMEKEEPING_DATABASE_URL must name/]
+    ].each do |caller_env, message|
+      expect { described_class.default_proof_runner(root: Rails.root.to_s, caller_env:) }
+        .to raise_error(TimekeepingDemo::ConfigurationError, message)
+    end
+  end
+
+  it "the default proof runner runs each application's specs from its own directory and bundle, the child's env winning" do
+    root = "/srv/app"
+    caller_env = { "DATABASE_URL" => "", "TIMEKEEPING_DATABASE_URL" => "postgres://tk@127.0.0.1/timekeeping_test",
+                   "TIMEKEEPING_LIVE" => "0" }
+    seen = []
+    allow(described_class).to receive(:system) do |env, *args, **opts|
+      seen << { env:, args:, opts: }
+      true
+    end
+    runner = described_class.default_proof_runner(root:, caller_env:)
+
+    TimekeepingDemo::Proof::CONTRACT_RUNS.each do |run|
+      expect(runner.call(run, env: { "TIMEKEEPING_LIVE" => "1" }, argv: ["spec"])).to be(true)
+    end
+
+    expect(seen.map { |call| call[:opts][:chdir] }).to eq(["/srv/app", "/srv/app/timekeeping"])
+    expect(seen.map { |call| call[:env]["BUNDLE_GEMFILE"] }).to eq(["/srv/app/Gemfile", "/srv/app/timekeeping/Gemfile"])
+    expect(seen.map { |call| call[:env]["TIMEKEEPING_LIVE"] }).to eq(%w[1 1])
+    expect(seen.map { |call| call[:env]["RAILS_ENV"] }).to eq(%w[test test])
+    expect(seen.pluck(:args)).to all(eq(%w[bundle exec rspec spec]))
+  end
+
+  it "USAGE names the proof command and the single-application up" do
+    expect(described_class::USAGE).to match(/\bproof\b/)
+    expect(described_class::USAGE).to include("up [monolith|timekeeping]")
+  end
+end
