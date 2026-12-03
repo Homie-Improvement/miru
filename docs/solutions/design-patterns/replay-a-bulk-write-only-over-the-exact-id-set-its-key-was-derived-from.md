@@ -30,7 +30,7 @@ The forwarded key is not the client's key. `EntryWriteClient` derives it from th
 
 ## Solution
 
-Build the replay from the requested ids, with the same key function and body the first attempt would have used for those ids. In `app/services/timekeeping/entry_write_client.rb`, `replay_bulk_delete` sends `bulk_key(context, "bulk_delete", ids)` with the body `{ "entry_ids" => ids }`. The ids are `bulk_body_ids(entry_ids)`, so the order the client used does not matter.
+Build the replay from the requested ids, with the same key function and body the first attempt would have used for those ids. In `app/services/timekeeping/entry_write_client.rb`, `replay_bulk_delete` sends `bulk_key(context, "bulk_delete", entry_ids)` with the body `EntryWriteClient.bulk_body(entry_ids:)`, which is `{ "entry_ids" => ids }` with the ids sorted, so the order the client used does not matter. (PR #345 wrote the sorting as `bulk_body_ids(entry_ids)`; PR #656 moved it into `bulk_body`.)
 
 The consequences follow from the key, not from extra code:
 
