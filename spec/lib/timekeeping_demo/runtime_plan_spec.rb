@@ -247,6 +247,32 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
     end
   end
 
+  # PdfGeneration::BaseService gives Chrome a longer startup timeout under CI;
+  # a demo monolith started without the caller's CI flag rendered with the
+  # short local one, and a cold Chrome start failed send_invoice with a 500.
+  it "passes the caller's CI flag and PDF browser settings to every monolith process and to no Timekeeping process" do
+    pdf_env = { "CI" => "true", "FERRUM_PROCESS_TIMEOUT" => "45", "FERRUM_BROWSER_PATH" => "/opt/chrome/chrome" }
+    build = lambda do |extra|
+      described_class.build(
+        root: Rails.root.to_s,
+        procfile: File.read(Rails.root.join("Procfile.timekeeping")),
+        caller_env: {
+          "PATH" => ENV.fetch("PATH", "/usr/bin"),
+          "DB_USER" => "monolith_user",
+          "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_user@127.0.0.1:5432/timekeeping_development"
+        }.merge(extra),
+        credentials: TimekeepingDemo::Credentials.generate,
+        ports: { monolith: 3000, timekeeping: 3100 }
+      )
+    end
+
+    monolith, timekeeping = build.call(pdf_env).partition { |spec| spec.app == :monolith }
+    expect(monolith).not_to be_empty
+    monolith.each { |spec| expect(spec.env).to include(pdf_env) }
+    timekeeping.each { |spec| expect(spec.env.keys & pdf_env.keys).to eq([]) }
+    build.call({}).each { |spec| expect(spec.env.keys & described_class::PDF_BROWSER_KEYS).to eq([]) }
+  end
+
   it "keeps a caller environment holding both credentials and test hooks from crossing between the applications" do
     procfile = Rails.root.join("Procfile.timekeeping").read
     credentials = TimekeepingDemo::Credentials.generate

@@ -30,6 +30,13 @@ module TimekeepingDemo
     # an unchecked user.
     LIBPQ_BLANKED_KEYS = %w[PGUSER PGPASSWORD PGHOST].freeze
     LIBPQ_SERVICE_FILE_KEYS = %w[PGSERVICEFILE PGSYSCONFDIR].freeze
+    # What the monolith's PDF rendering (PdfGeneration::BaseService) reads to
+    # find Chrome and to decide how long Chrome may take to start: CI gives it
+    # the longer startup timeout a CI runner needs, and the FERRUM_ and browser
+    # path keys override the timeout and the binary. Without them the demo
+    # monolith renders with the short local timeout while the caller runs as
+    # CI, and a cold Chrome start fails a send or download with a 500.
+    PDF_BROWSER_KEYS = %w[CI FERRUM_PROCESS_TIMEOUT FERRUM_BROWSER_PATH BROWSER_PATH GOOGLE_CHROME_SHIM CHROME_PATH].freeze
 
     # directory: relative to the checkout root.
     # copied: caller keys passed on only when the caller sets them.
@@ -43,7 +50,7 @@ module TimekeepingDemo
     APPLICATIONS = {
       monolith: {
         directory: ".",
-        copied: %w[DB_HOST DB_POOL],
+        copied: ["DB_HOST", "DB_POOL", *PDF_BROWSER_KEYS],
         always_set: [MONOLITH_DATABASE_URL, MONOLITH_DATABASE_USER, "DB_PASS"],
         blanked: [TIMEKEEPING_DATABASE_URL, *LIBPQ_BLANKED_KEYS],
         no_service_files: LIBPQ_SERVICE_FILE_KEYS,
