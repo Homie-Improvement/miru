@@ -30,5 +30,9 @@ module Timekeeping
     def stored_bulk_receipts(**)
       []
     end
+
+    def stored_receipts?(**)
+      false
+    end
   end
 end

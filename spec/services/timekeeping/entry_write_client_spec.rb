@@ -244,6 +244,22 @@ RSpec.describe Timekeeping::EntryWriteClient, "forwarded requests" do
                             "source" => "manual", "source_metadata" => {})
   end
 
+  # A Harvest import forwards every row through one client; reading the facts
+  # once per write was a per-row company and membership read.
+  it "reads a token's reference facts once per client and still signs a new token for each write" do
+    requests = forwarding_record_requests(:post, forwarding_entries_url, status: 201)
+    allow(Timekeeping::ReferenceFacts).to receive(:call).and_call_original
+    client = forwarding_client
+
+    2.times { client.create_entry(context: forwarding_context, generation: 3, body: forwarding_create_body) }
+
+    expect(Timekeeping::ReferenceFacts).to have_received(:call).once
+    tokens = requests.map { |request| request.headers["Authorization"].delete_prefix("Bearer ") }
+    claims = tokens.map { |token| Timekeeping::UserToken.verify(token, public_key: timekeeping_key_pair.public_key) }
+    expect(claims.map(&:jti).uniq.size).to eq(2)
+    expect(claims.map(&:user_id)).to all(eq(forwarding_admin.id))
+  end
+
   it "sends an update body with only the editable fields, never source, source_metadata or user_id" do
     requests = forwarding_record_requests(:patch, "#{forwarding_entries_url}/41")
 

@@ -37,11 +37,16 @@ module Timekeeping
     # primary_role is the user's lowest-id role there (User#primary_role),
     # which the monolith's locked and billed checks read; Timekeeping's
     # locked and billed rules read it too, so a raised role never unlocks them.
+    #
+    # facts and primary_role default to fresh reads. A caller that mints many
+    # tokens for one user, company and project set in one piece of work may
+    # pass the values it read once, so each mint does not read them again.
+    # :reek:LongParameterList
     def self.mint(user:, company:, project_ids: [], agent: nil, purpose: :write, private_key: private_key_from_env,
-                  now: Time.current)
+                  now: Time.current, facts: ReferenceFacts.call(company:, project_ids:),
+                  primary_role: user.primary_role(company))
       raise ArgumentError, "unknown token purpose #{purpose.inspect}" unless PURPOSES.include?(purpose)
 
-      facts = ReferenceFacts.call(company:, project_ids:)
       user_facts = facts[:users].find { |listed| listed[:id] == user.id }
       raise NotInCompanyError, "user is not employed in this company" unless user_facts
       if agent && (agent.company_id != company.id || agent.user_id != user.id)
@@ -53,7 +58,7 @@ module Timekeeping
         sub: user.id,
         company_id: company.id,
         role: user_facts[:role],
-        primary_role: user.primary_role(company),
+        primary_role:,
         purpose: purpose.to_s,
         edit_days: facts[:edit_days],
         projects: facts[:projects].map do |project|

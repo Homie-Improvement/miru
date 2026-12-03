@@ -182,6 +182,13 @@ module Timekeeping
           forwarded_body_for:).stored_answer_without_fence
     end
 
+    # Whether this store holds any receipt for the user actor in the company.
+    # Without one no stored answer can match, so a caller replaying many
+    # requests asks once instead of looking each one up. It reads only.
+    def self.stored_receipts?(company_id:, actor:)
+      actor.user? && Receipt.exists?(company_id:, actor_type: ACTOR_TYPE, actor_id: actor.user_id)
+    end
+
     # One stored bulk receipt: its key and the entry ids its answer lists.
     StoredBulkReceipt = Data.define(:key, :entry_ids)
 

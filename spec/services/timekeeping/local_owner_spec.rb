@@ -719,3 +719,22 @@ RSpec.describe Timekeeping::LocalOwner, "agent lock and detach marker on the ent
     expect(entry.reload.attributes.values_at("note", "agent_id")).to eq(["changed", nil])
   end
 end
+
+RSpec.describe Timekeeping::LocalOwner, ".stored_receipts?" do
+  # A gateway replaying every row of an import asks this once instead of
+  # looking each row's key up.
+  it "says whether this store holds any receipt for the user actor in the company" do
+    company = create(:company)
+    user = create(:user)
+    actor = described_class::Actor.user(user_id: user.id, role: "admin")
+
+    expect(described_class.stored_receipts?(company_id: company.id, actor:)).to be(false)
+
+    described_class::Receipt.create!(company_id: company.id, actor_type: "user", actor_id: user.id, operation: "create ",
+                                     key: SecureRandom.uuid, fingerprint: "f", status: 201, body: "{}",
+                                     created_at: Time.current)
+
+    expect(described_class.stored_receipts?(company_id: company.id, actor:)).to be(true)
+    expect(described_class.stored_receipts?(company_id: company.id + 1, actor:)).to be(false)
+  end
+end
