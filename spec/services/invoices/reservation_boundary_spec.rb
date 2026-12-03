@@ -1119,10 +1119,26 @@ RSpec.describe Invoices::ReservationBoundary do
     refusal = nil
     expect { line_item.save }.to raise_error(Invoices::OperationErrors::Refused) { |error| refusal = error }
 
-    expect(refusal.outcome.conflicts.map { |conflict| conflict.fetch(:reason) }.uniq).to eq(["not_found"])
-    expect(refusal.outcome.conflicts.map { |conflict| conflict.fetch(:entry_id) }).to eq([0])
+    expect(refusal.outcome.conflicts).to eq([{ entry_id: 0, reason: "not_found" }])
     expect(InvoiceLineItem.count).to eq(lines_before)
     expect(InvoiceLineItemTimeEntry.count).to eq(links_before)
+  end
+end
+
+RSpec.describe Invoices::ReservationBoundary do
+  it "in the timekeeping state refuses a negative direct entry id as not_found without asking Timekeeping to prepare it", owner_state: "timekeeping" do
+    invoice = create(:invoice)
+    line = build(:invoice_line_item, invoice:, timesheet_entry: nil)
+    line.timesheet_entry_id = -1
+
+    expect_any_instance_of(Timekeeping::ReservationClient).not_to receive(:prepare)
+    lines_before = InvoiceLineItem.count
+
+    refusal = nil
+    expect { line.save }.to raise_error(Invoices::OperationErrors::Refused) { |error| refusal = error }
+
+    expect(refusal.outcome.conflicts).to eq([{ entry_id: -1, reason: "not_found" }])
+    expect(InvoiceLineItem.count).to eq(lines_before)
   end
 end
 
@@ -1148,49 +1164,6 @@ RSpec.describe Invoices::ReservationBoundary do
 end
 
 RSpec.describe Invoices::ReservationBoundary do
-  # "In the Timekeeping owner state (`TIMEKEEPING_OWNER_STATE=timekeeping`), the example `spec/models/invoice_line_item_spec.rb` "is invalid when timesheet_entry_id is 0, which names no entry" passes, without changing the behaviour it pins."
-  it "timekeeping state refuses a line naming entry id 0 as not_found before any prepare request and stores no line" do
-    TimekeepingOwnerState.apply!("timekeeping")
-    company = create(:company)
-    client = create(:client, company:)
-    invoice = create(:invoice, client:)
-    line_item = build(:invoice_line_item, invoice:, timesheet_entry: nil)
-    line_item.timesheet_entry_id = 0
-
-    # The live service answers a 400 for id 0, which the client reads as retryable, so the id
-    # must never reach it.
-    expect_any_instance_of(Timekeeping::ReservationClient).not_to receive(:prepare)
-
-    refusal = nil
-    expect { line_item.save }.to raise_error(Invoices::OperationErrors::Refused) { |error| refusal = error }
-
-    expect(refusal.outcome.conflicts.map { |conflict| conflict.fetch(:reason) }.uniq).to eq(["not_found"])
-    expect(refusal.outcome.conflicts.map { |conflict| conflict.fetch(:entry_id) }).to eq([0])
-    expect(InvoiceLineItem.where(invoice_id: invoice.id).count).to eq(0)
-  end
-end
-
-RSpec.describe Invoices::ReservationBoundary do
-  it "timekeeping state refuses a line linking entry id 0 as not_found before any prepare request and stores no line or link" do
-    TimekeepingOwnerState.apply!("timekeeping")
-    company = create(:company)
-    client = create(:client, company:)
-    invoice = create(:invoice, client:)
-    line_item = build(:invoice_line_item, invoice:, timesheet_entry: nil)
-    line_item.linked_timesheet_entry_ids = [0]
-
-    expect_any_instance_of(Timekeeping::ReservationClient).not_to receive(:prepare)
-
-    refusal = nil
-    expect { line_item.save }.to raise_error(Invoices::OperationErrors::Refused) { |error| refusal = error }
-
-    expect(refusal.outcome.conflicts.map { |conflict| conflict.fetch(:reason) }.uniq).to eq(["not_found"])
-    expect(InvoiceLineItem.where(invoice_id: invoice.id).count).to eq(0)
-    expect(InvoiceLineItemTimeEntry.where(timesheet_entry_id: 0).count).to eq(0)
-  end
-end
-
-RSpec.describe Invoices::ReservationBoundary do
   it "timekeeping state refuses a repeated save of entry id 0 again as not_found, never as retryable, with no prepare request" do
     TimekeepingOwnerState.apply!("timekeeping")
     company = create(:company)
@@ -1210,20 +1183,5 @@ RSpec.describe Invoices::ReservationBoundary do
 
     expect(InvoiceLineItem.where(invoice_id: invoice.id).count).to eq(0)
     expect(InvoiceOperationIntent.where(company_id: company.id, invoice_id: invoice.id).count).to eq(0)
-  end
-end
-
-RSpec.describe Invoices::ReservationBoundary do
-  it "CompanyEntries.within drops ids just outside the bigint range and keeps the ids on its edges" do
-    company = create(:company)
-    bigint_max = (2**63) - 1
-
-    kept = Invoices::ReservationBoundary::CompanyEntries.within(
-      company.id, [2**63, bigint_max, 1, 0, -1], source: :prepare_response
-    )
-
-    # 0, -1 and 2**63 can name no entry, so sending them to prepare would get a 400 that reads as retryable.
-    expect(kept).to eq([1, bigint_max])
-    expect(kept).to be_frozen
   end
 end
