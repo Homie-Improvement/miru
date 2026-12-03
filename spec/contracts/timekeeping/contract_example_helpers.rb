@@ -10,6 +10,23 @@ module TimekeepingContractExampleHelpers
   # An id no implementation hands out, used as "a missing id".
   MISSING_ID = 999_999_999
 
+  # The service identities a provider can hold, which decide the identity
+  # examples it can express. :many is any number of named service
+  # identities, each bound to a company or to none, with or without the
+  # deliver operation (Timekeeping and the fakes). :single is exactly one
+  # background service identity, bound to no company, that delivers: the
+  # monolith, whose only service credential is TIMEKEEPING_SERVICE_TOKEN
+  # (docs/architecture/timekeeping-soa.md section 11.2, line 1002).
+  SERVICE_IDENTITIES = %i[single many].freeze
+
+  # Answers the capability, or raises for one the groups do not know, so a
+  # misspelt value never silently drops examples.
+  def self.service_identities!(value)
+    return value if SERVICE_IDENTITIES.include?(value)
+
+    raise ArgumentError, "service_identities must be one of #{SERVICE_IDENTITIES.join(', ')}; got #{value.inspect}"
+  end
+
   def timekeeping_request(method, path, headers: {}, body: nil)
     timekeeping_client.call(method, path, headers:, body:)
   end
