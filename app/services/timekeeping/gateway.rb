@@ -175,7 +175,8 @@ module Timekeeping
     # web or mobile form, where billed must stay refused. attributes carry the
     # import's source and source_metadata. idempotency_key is sent on a
     # forwarded create in place of the request-id key, so a rerun of the same
-    # row is replayed rather than written twice.
+    # row is replayed rather than written twice; after a re-cutover, a row the
+    # prepared store committed is replayed from that store's receipt instead.
     def import(user:, project:, attributes:, idempotency_key:, expected_generation: nil)
       final = attributes.to_h.stringify_keys
 
@@ -649,10 +650,10 @@ module Timekeeping
       end
 
       # A backstop for receipts the prepared store wrote before a re-cutover:
-      # those under the raw client key from before keys were derived, and bulk
+      # those under the raw client key from before keys were derived, bulk
       # receipts keyed over the requested ids, which Timekeeping keys over the
-      # ids it is sent instead. A re-cutover leaves them in this database,
-      # while Timekeeping looks a retry up only under the key it is sent and
+      # ids it is sent instead, and import receipts under each row's own key.
+      # A re-cutover leaves them in this database, while Timekeeping looks a retry up only under the key it is sent and
       # would write it again. The local owner's generation fence refuses every
       # request while Timekeeping owns the entries, so this read skips it; it
       # never writes. As in replay_local, the first stored answer wins.
@@ -1139,9 +1140,17 @@ module Timekeeping
       end
 
       # The fingerprint names the identity the prepared import's receipt uses.
+      # A rerun of a row the prepared store committed before a re-cutover is
+      # answered from that store's receipt with no event: Timekeeping holds no
+      # receipt for it and would write the row again. The receipt was stored
+      # under the row's own key, which the importer's context does not carry.
       # :reek:LongParameterList
       def import_forwarded(ownership:, user:, project:, final:, idempotency_key:)
         identity = create_identity(user_id: user.id, project:, fields: final)
+        stored = replay_prepared_receipt(operation: :create, identity:, keys: [idempotency_key].compact,
+                                         forwarded_body_for: import_body_from_answer(user:, project:, final:))
+        return hydrate(stored, user_id: user.id) if stored
+
         answer = write_client.create_entry(context:, generation: ownership.generation,
                                            body: import_body(user:, project:, final:), idempotency_key:,
                                            fingerprint: request_fingerprint(identity))

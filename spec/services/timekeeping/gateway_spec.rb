@@ -2862,6 +2862,39 @@ RSpec.describe Timekeeping::Gateway do
   end
 
   context "more tests 48" do
+    it "an import row the prepared store committed, rerun after a re-cutover, returns the stored entry, writes no row and raises no TimesheetEntries::Created", committed_data: true do
+      ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
+      ownership.update_columns(monolith_store: "prepared", generation: 2)
+      company = create(:company)
+      project = create(:project, billable: true, client: create(:client, company:))
+      user = timekeeping_member(company, "admin")
+      # The importer's context carries no idempotency_key of its own; the row key is passed per call.
+      context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "import", request_id: SecureRandom.uuid)
+      attributes = { duration: 45, work_date: Date.current, note: "Harvest row before the re-cutover",
+                     bill_status: "unbilled", source: "import", source_metadata: { tool: "harvest" } }
+      row_key = Digest::UUID.uuid_v5(Digest::UUID::OID_NAMESPACE, "recutover-import/#{SecureRandom.hex(4)}")
+      first = described_class.new(context:).import(user:, project:, attributes:, idempotency_key: row_key,
+                                                   expected_generation: 2)
+      ownership.update_columns(owner: "timekeeping", generation: 3)
+      rows_before = timekeeping_row_counts
+      # A write client with no allowed methods: any forward to Timekeeping fails the example.
+      retry_gateway = described_class.new(
+        context: context.with(request_id: SecureRandom.uuid), write_client: instance_double(Timekeeping::EntryWriteClient),
+        read_client: instance_double(Timekeeping::EntryApiClient)
+      )
+
+      replayed = nil
+      events = timesheet_entries_created_events do
+        replayed = retry_gateway.import(user:, project:, attributes:, idempotency_key: row_key, expected_generation: 3)
+      end
+
+      # "In the `:timekeeping` branch of `Gateway#import`, a rerun of a row whose receipt the prepared store already holds under its idempotency key returns the stored row without calling `write_client.create_entry` and raises no `TimesheetEntries::Created`."
+      expect(replayed.id).to eq(first.id)
+      expect(replayed.note).to eq("Harvest row before the re-cutover")
+      expect(events).to be_empty
+      expect(timekeeping_row_counts).to eq(rows_before)
+    end
+
     let(:archived_replay_company) { create(:company) }
     let(:archived_replay_project) do
       create(:project, billable: true, client: create(:client, company: archived_replay_company))
@@ -2913,6 +2946,103 @@ RSpec.describe Timekeeping::Gateway do
       expect(resolved).to be_empty
       expect(timekeeping_row_counts).to eq(rows_after_first)
       expect(entry.reload.attributes).to eq(stored_after_first)
+    end
+  end
+
+  context "more tests 58" do
+    it "re-cutover import rerun twice under a prepared receipt while Timekeeping would answer fresh forwards nothing and raises no TimesheetEntries::Created", committed_data: true do
+      ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
+      ownership.update_columns(monolith_store: "prepared", generation: 2)
+      # Built as the importer builds it: no context-level idempotency key, only a request id.
+      context = Timekeeping::WriteContext.new(company: prepared_company, actor: prepared_user, actor_kind: "import",
+                                              request_id: SecureRandom.uuid)
+      attributes = { duration: 45, work_date: Date.current, note: "harvest rerun row", bill_status: "unbilled",
+                     source: "import", source_metadata: { tool: "harvest" } }
+      row_key = "harvest-recutover-rerun-twice-key"
+      first = described_class.new(
+        context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+        read_client: instance_double(Timekeeping::EntryApiClient)
+      ).import(user: prepared_user, project: prepared_project, attributes:, idempotency_key: row_key,
+               expected_generation: 2)
+      ownership.update_columns(owner: "timekeeping", generation: 3)
+
+      # Timekeeping holds no receipt for this row, so a forward would be answered fresh and written again.
+      fresh_row = {
+        "id" => 9_310_001, "company_id" => prepared_company.id, "version" => 1, "project_id" => prepared_project.id,
+        "user_id" => prepared_user.id, "work_date" => Date.current.iso8601, "duration" => 45.0,
+        "note" => "harvest rerun row", "bill_status" => "unbilled", "review_status" => "not_required",
+        "source" => "import", "source_metadata" => { "tool" => "harvest" }, "agent_id" => nil, "proof_url" => nil,
+        "proof_metadata" => nil, "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+      }
+      write_client = instance_double(Timekeeping::EntryWriteClient)
+      allow(write_client).to receive(:create_entry)
+        .and_return(Timekeeping::EntryWriteClient::CreateAnswer.new(row: fresh_row, replayed: false))
+      rows_before = timekeeping_row_counts
+
+      reruns = []
+      events = timesheet_entries_created_events do
+        2.times do
+          reruns << described_class.new(
+            context: context.with(request_id: SecureRandom.uuid), write_client:,
+            read_client: instance_double(Timekeeping::EntryApiClient)
+          ).import(user: prepared_user, project: prepared_project, attributes:, idempotency_key: row_key,
+                   expected_generation: 3)
+        end
+      end
+
+      # "In the `:timekeeping` branch of `Gateway#import`, a rerun of a row whose receipt the prepared store already holds under its idempotency key returns the stored row without calling `write_client.create_entry` and raises no `TimesheetEntries::Created`."
+      expect(reruns.map(&:id)).to eq([first.id, first.id])
+      expect(write_client).not_to have_received(:create_entry)
+      expect(events).to be_empty
+      expect(timekeeping_row_counts).to eq(rows_before)
+    end
+  end
+
+  context "more tests 59" do
+    it "re-cutover import rerun with changed values under a prepared row key is refused, forwards nothing and raises no TimesheetEntries::Created", committed_data: true do
+      ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
+      ownership.update_columns(monolith_store: "prepared", generation: 2)
+      context = Timekeeping::WriteContext.new(company: prepared_company, actor: prepared_user, actor_kind: "import",
+                                              request_id: SecureRandom.uuid)
+      attributes = { duration: 30, work_date: Date.current, note: "original harvest row", bill_status: "unbilled",
+                     source: "import", source_metadata: { tool: "harvest" } }
+      row_key = "harvest-recutover-changed-values-key"
+      described_class.new(
+        context:, write_client: instance_double(Timekeeping::EntryWriteClient),
+        read_client: instance_double(Timekeeping::EntryApiClient)
+      ).import(user: prepared_user, project: prepared_project, attributes:, idempotency_key: row_key,
+               expected_generation: 2)
+      ownership.update_columns(owner: "timekeeping", generation: 3)
+
+      # A forward that fell through would succeed here, so only the stored refusal can make this example raise.
+      fresh_row = {
+        "id" => 9_310_002, "company_id" => prepared_company.id, "version" => 1, "project_id" => prepared_project.id,
+        "user_id" => prepared_user.id, "work_date" => Date.current.iso8601, "duration" => 30.0,
+        "note" => "edited harvest row", "bill_status" => "unbilled", "review_status" => "not_required",
+        "source" => "import", "source_metadata" => { "tool" => "harvest" }, "agent_id" => nil, "proof_url" => nil,
+        "proof_metadata" => nil, "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+      }
+      write_client = instance_double(Timekeeping::EntryWriteClient)
+      allow(write_client).to receive(:create_entry)
+        .and_return(Timekeeping::EntryWriteClient::CreateAnswer.new(row: fresh_row, replayed: false))
+      rerun_gateway = described_class.new(
+        context: context.with(request_id: SecureRandom.uuid), write_client:,
+        read_client: instance_double(Timekeeping::EntryApiClient)
+      )
+      rows_before = timekeeping_row_counts
+
+      events = timesheet_entries_created_events do
+        expect do
+          rerun_gateway.import(user: prepared_user, project: prepared_project,
+                               attributes: attributes.merge(note: "edited harvest row"), idempotency_key: row_key,
+                               expected_generation: 3)
+        end.to raise_error(Timekeeping::EntryWriteClient::Rejected)
+      end
+
+      # The stored receipt under the row key is the answer for that key, so a changed row is never written as a second entry.
+      expect(write_client).not_to have_received(:create_entry)
+      expect(events).to be_empty
+      expect(timekeeping_row_counts).to eq(rows_before)
     end
   end
 
