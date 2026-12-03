@@ -3,6 +3,7 @@
 require "rails_helper"
 require "json"
 require "stringio"
+require "tmpdir"
 
 RSpec.describe TimekeepingDemo::Proof do
   # A runner that writes the json report rspec would write and answers
@@ -118,6 +119,21 @@ RSpec.describe TimekeepingDemo::Proof do
 
     expect(status).to eq(described_class::EX_FAILURE)
     expect(out.string.lines).to all(match(/RED \(.*no report at /))
+  end
+
+  it "reads a UTF-8 report while the default external encoding is US-ASCII" do
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "report.json")
+      File.write(path, JSON.generate(examples: [{ full_description: "keeps the owner\u2019s entries" }],
+                                     summary: { example_count: 1, failure_count: 0, pending_count: 0 }))
+      previous = Encoding.default_external
+      begin
+        Encoding.default_external = Encoding::US_ASCII
+        expect(described_class.read_summary(path)).to include(example_count: 1)
+      ensure
+        Encoding.default_external = previous
+      end
+    end
   end
 
   it "fails AC1 without starting rspec when the journey spec is missing, instead of running an empty directory" do

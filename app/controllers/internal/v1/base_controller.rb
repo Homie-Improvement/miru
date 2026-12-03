@@ -18,7 +18,14 @@ class Internal::V1::BaseController < ActionController::API
       presented = request.headers["Authorization"].to_s.delete_prefix("Bearer ")
       return if expected.present? && ActiveSupport::SecurityUtils.secure_compare(presented, expected)
 
-      render_reason(:unauthorized)
+      render_reason(refused_credential_reason(presented))
+    end
+
+    # Every credential but the service token is unauthorized here. An endpoint
+    # whose contract names a caller it knows but does not admit overrides this
+    # to answer forbidden for that caller.
+    def refused_credential_reason(_presented)
+      :unauthorized
     end
 
     def render_reason(reason, status: reason)

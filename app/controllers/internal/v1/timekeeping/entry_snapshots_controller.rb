@@ -18,6 +18,18 @@ class Internal::V1::Timekeeping::EntrySnapshotsController < Internal::V1::BaseCo
 
   private
 
+    # The contract answers 403 forbidden to a caller it knows that lacks the
+    # deliver operation. A user token that verifies against the monolith's own
+    # signing key is such a caller, so it is forbidden; no credential, a wrong
+    # one, or a token that verifies as nothing stays 401 unauthorized. A host
+    # without the signing key can verify no user token, so it answers 401.
+    def refused_credential_reason(presented)
+      ::Timekeeping::UserToken.verify(presented, public_key: ::Timekeeping::UserToken.private_key_from_env)
+      :forbidden
+    rescue ::Timekeeping::UserToken::InvalidTokenError, ::Timekeeping::UserToken::MissingKeyError
+      :unauthorized
+    end
+
     # The raw body, not params: the consumer checks the contract's exact key
     # lists, which Rails parameter wrapping would extend with its own key.
     # A body that is not JSON reaches the consumer as nil and is refused there.

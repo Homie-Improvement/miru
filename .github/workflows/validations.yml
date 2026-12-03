@@ -509,7 +509,9 @@ jobs:
   timekeeping-runtime-live:
     name: Timekeeping demo runtime starts only the dedicated workers
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    # The AC4 restart proof boots and restarts the runtime twice (about 11
+    # minutes locally) on top of the end-to-end steps.
+    timeout-minutes: 75
     permissions:
       contents: read
     if: *full_suite_condition
@@ -580,6 +582,11 @@ jobs:
           bundle exec rspec
           spec/e2e/timekeeping/end_to_end_cases_spec.rb
           spec/e2e/timekeeping/journey_spec.rb
+
+      # AC4 of docs/architecture/timekeeping-soa.md section 13: each application
+      # restarted alone, with work in flight, under its own launcher.
+      - name: Run the independent restart proof
+        run: bundle exec rspec spec/integration/timekeeping/independent_restart_spec.rb
 
   # No condition, so this job runs on every branch push, feature branches and
   # skip-CI messages included: it is short, and bundler-audit checks against
