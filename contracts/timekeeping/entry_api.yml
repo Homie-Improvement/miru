@@ -84,6 +84,11 @@ response:
 
 rules:
   locked: true exactly when the entry has a reservation, provisional or committed.
+  entry_locked: >-
+    An update of a locked entry by a user whose primary role is employee (A6)
+    answers entry_locked and changes nothing, unless a policy rule (billed,
+    outside the edit window, or another user's entry) refuses it first, which
+    answers forbidden. A delete is never refused for being locked (A10).
   duration: a JSON number holding the stored float unchanged, never converted or rounded.
   target_user: >-
     The body's user_id names the entry's target user, not the acting user.
@@ -157,3 +162,6 @@ errors:
   credential_in_body:
     status: 422
     body: { reason: credential_in_body }
+  entry_locked:
+    status: 422
+    body: { reason: entry_locked }

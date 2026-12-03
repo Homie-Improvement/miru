@@ -110,13 +110,18 @@ module Timekeeping
     # a malformed write.
     class KeyReused < Rejected; end
 
+    # An employee's update of a locked entry (A6), refused with entry_locked.
+    # Rendered as the same 422 locked error the legacy model validation gives
+    # (docs/architecture/timekeeping-soa.md section 9.4).
+    class Locked < Rejected; end
+
     # Errors raised by a 409 answer, by its reason. Any other 409 reason is a
     # conflict too.
     CONFLICT_ERRORS = { "stale_generation" => Gateway::StaleGeneration }.freeze
 
     # Errors raised by a 422 answer, by its reason. Any other 422 reason is a
     # rejection.
-    REJECTED_ERRORS = { "idempotency_key_reused" => KeyReused }.freeze
+    REJECTED_ERRORS = { "idempotency_key_reused" => KeyReused, "entry_locked" => Locked }.freeze
 
     # Errors raised by every other non-2xx status. Any other 4xx is a
     # rejection, and anything else is an unavailable service.

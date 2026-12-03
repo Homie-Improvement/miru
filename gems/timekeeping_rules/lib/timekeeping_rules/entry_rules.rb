@@ -59,6 +59,18 @@ module TimekeepingRules
     # whole. An entry refused by any other rule (A6) is skipped on its own.
     WHOLE_REQUEST_RULES = %i[a2 a3 a4].freeze
 
+    # The refusal a single change answers, by the rules that refused it, in
+    # the order the monolith checks them today: its policy (A2 to A4) runs
+    # before the model's validations, so a policy refusal wins; then A6, which
+    # the model reports as its own locked error rather than as a policy
+    # refusal (docs/architecture/timekeeping-soa.md section 9.4). The first row
+    # naming a refusing rule decides.
+    CHANGE_REFUSALS = [
+      [%i[a2 a3 a4], :forbidden],
+      [%i[a6], :entry_locked],
+      [%i[a7], :forbidden]
+    ].map(&:freeze).freeze
+
     # A5: whom a create request's user_id names, in order. The first row whose
     # condition holds decides, the same order as TARGET_USER_TABLE in
     # spec/support/timekeeping/fake_timekeeping.rb. Ids are compared without
@@ -134,12 +146,15 @@ module TimekeepingRules
       CHANGE_RULES.filter_map { |rule_id, binds, refuses| rule_id if binds.call(facts) && refuses.call(facts) }
     end
 
-    # A2 to A4, A6, A7, A10, A11 for an update or delete of one entry.
+    # A2 to A4, A6, A7, A10, A11 for an update or delete of one entry:
+    # :ok, or the refusal CHANGE_REFUSALS gives the refusing rules.
     def change_decision(caller:, change:, role:, primary_role:, acting_user_id:, entry:, edit_days:, today:)
       check_caller!(caller)
       check_action!(change, CHANGE_ACTIONS)
       refusals = refusing_rules(caller:, change:, role:, primary_role:, acting_user_id:, entry:, edit_days:, today:)
-      refusals.empty? ? :ok : :forbidden
+      return :ok if refusals.empty?
+
+      CHANGE_REFUSALS.find { |rules, _refusal| rules.intersect?(refusals) }.last
     end
 
     # A9: a bulk move or delete. Every entry is judged before any result is
