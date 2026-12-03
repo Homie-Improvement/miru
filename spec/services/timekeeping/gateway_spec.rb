@@ -2380,6 +2380,500 @@ RSpec.describe Timekeeping::Gateway do
       expect(Timekeeping::LegacyEntryWriteReceipt.order(:id).pluck(:id, :fingerprint)).to eq(receipts_before)
     end
   end
+
+  context "more tests 33" do
+  # "A forwarded or prepared-store Harvest import that is not answered from a stored receipt raises exactly one `TimesheetEntries::Created` through `Gateway#created_entry`/`TimesheetEntry#notify_created`, and the importer's event example in `spec/services/imports/harvest_time_entries_importer_spec.rb` runs untagged and passes."
+  it "a fresh forwarded import raises one TimesheetEntries::Created naming the import actor and carrying neither the row key nor the row note" do
+    company = create(:company)
+    project = create(:project, billable: true, client: create(:client, company:))
+    import_actor = create(:user, current_workspace_id: company.id).tap do |user|
+      create(:employment, company:, user:)
+      user.add_role :admin, company
+    end
+    row_user = create(:user, current_workspace_id: company.id).tap do |user|
+      create(:employment, company:, user:)
+    end
+    unrelated_user = create(:user)
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(owner: "timekeeping", generation: 2)
+    row_key = Digest::UUID.uuid_v5(Timekeeping::EntryWriteClient::IDEMPOTENCY_NAMESPACE, "security-forwarded-import-row")
+    row = {
+      "id" => 9_300_001, "company_id" => company.id, "version" => 1, "project_id" => project.id,
+      "user_id" => row_user.id, "work_date" => Date.current.iso8601, "duration" => 60.0,
+      "note" => "Private harvest note", "bill_status" => "unbilled", "review_status" => "not_required",
+      "source" => "import", "source_metadata" => { "tool" => "harvest" }, "agent_id" => nil, "proof_url" => nil,
+      "proof_metadata" => nil, "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+    }
+    write_client = instance_double(Timekeeping::EntryWriteClient)
+    allow(write_client).to receive(:create_entry)
+      .and_return(Timekeeping::EntryWriteClient::CreateAnswer.new(row:, replayed: false))
+    context = Timekeeping::WriteContext.new(
+      company:, actor: import_actor, actor_kind: "import", request_id: "req-security-forwarded-import"
+    )
+    gateway = described_class.new(context:, write_client:, read_client: instance_double(Timekeeping::EntryApiClient))
+
+    events = timesheet_entries_created_events do
+      # Current names someone else, so an event attributed through Current instead of the write context is caught.
+      Current.set(user: unrelated_user) do
+        gateway.import(
+          user: row_user, project:,
+          attributes: { duration: 60, work_date: Date.current, note: "Private harvest note", bill_status: "unbilled",
+                        source: "import", source_metadata: { tool: "harvest" } },
+          idempotency_key: row_key, expected_generation: 2
+        )
+      end
+    end
+
+    expect(events.size).to eq(1)
+    payload = events.first[:payload].to_h
+    expect(payload.keys).to contain_exactly(:actor, :data)
+    expect(payload[:actor]).to eq(id: import_actor.id, type: "User")
+    expect(payload[:data]).to eq(timesheet_entry_id: 9_300_001, project_id: project.id, user_id: row_user.id, duration: 60.0)
+    # Events are stored and shown to event viewers, so the row's key and note must never reach the payload.
+    expect(payload.to_s).not_to include(row_key)
+    expect(payload.to_s).not_to include("Private harvest note")
+  end
+  end
+
+  context "more tests 34" do
+  # "A forwarded or prepared-store Harvest import that is not answered from a stored receipt raises exactly one `TimesheetEntries::Created` through `Gateway#created_entry`/`TimesheetEntry#notify_created`, and the importer's event example in `spec/services/imports/harvest_time_entries_importer_spec.rb` runs untagged and passes."
+  it "a fresh prepared-store import raises one TimesheetEntries::Created naming the import actor and carrying neither the row key nor the row note" do
+    company = create(:company)
+    project = create(:project, billable: true, client: create(:client, company:))
+    import_actor = create(:user, current_workspace_id: company.id).tap do |user|
+      create(:employment, company:, user:)
+      user.add_role :owner, company
+    end
+    unrelated_user = create(:user)
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
+    row_key = Digest::UUID.uuid_v5(Timekeeping::EntryWriteClient::IDEMPOTENCY_NAMESPACE, "security-prepared-import-row")
+    body = {
+      "id" => 9_300_002, "company_id" => company.id, "version" => 1, "project_id" => project.id,
+      "user_id" => import_actor.id, "work_date" => Date.current.iso8601, "duration" => 45.0,
+      "note" => "Private prepared note", "bill_status" => "unbilled", "review_status" => "not_required",
+      "source" => "import", "source_metadata" => { "tool" => "harvest" }, "agent_id" => nil, "proof_url" => nil,
+      "proof_metadata" => nil, "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+    }
+    local_owner = Timekeeping::FakeLocalOwner.new(
+      outcome: Timekeeping::LocalOwner::Outcome.new(status: 201, body:, replayed: false)
+    )
+    context = Timekeeping::WriteContext.new(
+      company:, actor: import_actor, actor_kind: "import", request_id: "req-security-prepared-import"
+    )
+    gateway = described_class.new(
+      context:, local_owner:, write_client: instance_double(Timekeeping::EntryWriteClient),
+      read_client: instance_double(Timekeeping::EntryApiClient)
+    )
+
+    events = timesheet_entries_created_events do
+      # Current names someone else, so an event attributed through Current instead of the write context is caught.
+      Current.set(user: unrelated_user) do
+        gateway.import(
+          user: import_actor, project:,
+          attributes: { duration: 45, work_date: Date.current, note: "Private prepared note", bill_status: "unbilled",
+                        source: "import", source_metadata: { tool: "harvest" } },
+          idempotency_key: row_key, expected_generation: 2
+        )
+      end
+    end
+
+    expect(events.size).to eq(1)
+    payload = events.first[:payload].to_h
+    expect(payload.keys).to contain_exactly(:actor, :data)
+    expect(payload[:actor]).to eq(id: import_actor.id, type: "User")
+    expect(payload[:data]).to eq(timesheet_entry_id: 9_300_002, project_id: project.id, user_id: import_actor.id, duration: 45.0)
+    # Events are stored and shown to event viewers, so the row's key and note must never reach the payload.
+    expect(payload.to_s).not_to include(row_key)
+    expect(payload.to_s).not_to include("Private prepared note")
+  end
+  end
+
+  context "more tests 44" do
+  it "a forwarded import retried under the same idempotency key raises one TimesheetEntries::Created in total, none for the replayed answer" do
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(owner: "timekeeping", generation: 2)
+    context = Timekeeping::WriteContext.new(
+      company: prepared_company, actor: prepared_user, actor_kind: "import", request_id: "req-forwarded-import-retry"
+    )
+    row = {
+      "id" => 9_300_001, "company_id" => prepared_company.id, "version" => 1, "project_id" => prepared_project.id,
+      "user_id" => prepared_user.id, "work_date" => Date.current.iso8601, "duration" => 60.0, "note" => "harvest row",
+      "bill_status" => "unbilled", "review_status" => "not_required", "source" => "import",
+      "source_metadata" => { "tool" => "harvest" }, "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil,
+      "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+    }
+    write_client = instance_double(Timekeeping::EntryWriteClient)
+    # Timekeeping answers the first attempt fresh and the retry from the receipt that attempt stored.
+    allow(write_client).to receive(:create_entry).and_return(
+      Timekeeping::EntryWriteClient::CreateAnswer.new(row:, replayed: false),
+      Timekeeping::EntryWriteClient::CreateAnswer.new(row:, replayed: true)
+    )
+    gateway = described_class.new(context:, write_client:, read_client: instance_double(Timekeeping::EntryApiClient))
+    attributes = { duration: 60, work_date: Date.current, note: "harvest row", bill_status: "unbilled",
+                   source: "import", source_metadata: { tool: "harvest" } }
+    row_key = "harvest-row-key-retry"
+
+    first_events = timesheet_entries_created_events do
+      gateway.import(user: prepared_user, project: prepared_project, attributes:, idempotency_key: row_key,
+                     expected_generation: 2)
+    end
+    retry_entry = nil
+    retry_events = timesheet_entries_created_events do
+      retry_entry = gateway.import(user: prepared_user, project: prepared_project, attributes:,
+                                   idempotency_key: row_key, expected_generation: 2)
+    end
+
+    # "A forwarded or prepared-store Harvest import that is not answered from a stored receipt raises exactly one `TimesheetEntries::Created` through `Gateway#created_entry`/`TimesheetEntry#notify_created`, and the importer's event example in `spec/services/imports/harvest_time_entries_importer_spec.rb` runs untagged and passes."
+    expect(first_events.map { |event| event[:payload].to_h }).to eq([
+      { actor: { id: prepared_user.id, type: "User" },
+        data: { timesheet_entry_id: 9_300_001, project_id: prepared_project.id, user_id: prepared_user.id,
+                duration: 60.0 } }
+    ])
+    expect(retry_entry.id).to eq(9_300_001)
+    expect(retry_events).to be_empty
+  end
+  end
+
+  context "more tests 46" do
+  it "a prepared-store import raises one TimesheetEntries::Created for a fresh write and none when the local owner answers from its stored receipt" do
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
+    context = Timekeeping::WriteContext.new(
+      company: prepared_company, actor: prepared_user, actor_kind: "import", request_id: "req-prepared-import-event"
+    )
+    body = {
+      "id" => 64_321, "company_id" => prepared_company.id, "version" => 1, "project_id" => prepared_project.id,
+      "user_id" => prepared_user.id, "work_date" => Date.current.iso8601, "duration" => 45.0, "note" => "harvest row",
+      "bill_status" => "unbilled", "review_status" => "not_required", "source" => "import",
+      "source_metadata" => { "tool" => "harvest" }, "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil,
+      "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+    }
+    attributes = { duration: 45, work_date: Date.current, note: "harvest row", bill_status: "unbilled",
+                   source: "import", source_metadata: { tool: "harvest" } }
+    import_with = lambda do |replayed|
+      local_owner = Timekeeping::FakeLocalOwner.new(
+        outcome: Timekeeping::LocalOwner::Outcome.new(status: 201, body:, replayed:)
+      )
+      described_class.new(context:, local_owner:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                          read_client: instance_double(Timekeeping::EntryApiClient))
+                     .import(user: prepared_user, project: prepared_project, attributes:,
+                             idempotency_key: "harvest-row-key-prepared", expected_generation: 2)
+    end
+
+    fresh_events = timesheet_entries_created_events { import_with.call(false) }
+    # A rerun of the same row that the local owner answers from the receipt the first write stored.
+    replayed_entry = nil
+    replayed_events = timesheet_entries_created_events { replayed_entry = import_with.call(true) }
+
+    # "A forwarded or prepared-store Harvest import that is not answered from a stored receipt raises exactly one `TimesheetEntries::Created` through `Gateway#created_entry`/`TimesheetEntry#notify_created`, and the importer's event example in `spec/services/imports/harvest_time_entries_importer_spec.rb` runs untagged and passes."
+    expect(fresh_events.map { |event| event[:payload].to_h }).to eq([
+      { actor: { id: prepared_user.id, type: "User" },
+        data: { timesheet_entry_id: 64_321, project_id: prepared_project.id, user_id: prepared_user.id,
+                duration: 45.0 } }
+    ])
+    expect(replayed_entry.id).to eq(64_321)
+    expect(replayed_events).to be_empty
+  end
+  end
+
+  context "more tests 48" do
+  # "A forwarded or prepared-store Harvest import that is not answered from a stored receipt raises exactly one `TimesheetEntries::Created` through `Gateway#created_entry`/`TimesheetEntry#notify_created`, and the importer's event example in `spec/services/imports/harvest_time_entries_importer_spec.rb` runs untagged and passes."
+  it "a fresh forwarded Harvest import raises exactly one TimesheetEntries::Created attributed to the import's context actor" do
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(owner: "timekeeping", generation: 2)
+    context = Timekeeping::WriteContext.new(
+      company: prepared_company, actor: prepared_user, actor_kind: "import", request_id: "req-forwarded-import-event"
+    )
+    row = {
+      "id" => 9_300_001, "company_id" => prepared_company.id, "version" => 1, "project_id" => prepared_project.id,
+      "user_id" => prepared_user.id, "work_date" => Date.current.iso8601, "duration" => 60.0, "note" => "Harvest row",
+      "bill_status" => "unbilled", "review_status" => "not_required", "source" => "import",
+      "source_metadata" => { "tool" => "harvest" }, "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil,
+      "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+    }
+    write_client = instance_double(Timekeeping::EntryWriteClient)
+    allow(write_client).to receive(:create_entry)
+      .and_return(Timekeeping::EntryWriteClient::CreateAnswer.new(row:, replayed: false))
+    gateway = described_class.new(context:, write_client:, read_client: instance_double(Timekeeping::EntryApiClient))
+
+    events = timesheet_entries_created_events do
+      gateway.import(
+        user: prepared_user, project: prepared_project,
+        attributes: { duration: 60, work_date: Date.current, note: "Harvest row", bill_status: "unbilled",
+                      source: "import", source_metadata: { tool: "harvest" } },
+        idempotency_key: Digest::UUID.uuid_v5(Digest::UUID::OID_NAMESPACE, "forwarded-import-event-row"),
+        expected_generation: 2
+      )
+    end
+
+    expect(events.map { |event| event[:payload].to_h }).to eq([
+      { actor: { id: prepared_user.id, type: "User" },
+        data: { timesheet_entry_id: 9_300_001, project_id: prepared_project.id, user_id: prepared_user.id,
+                duration: 60.0 } }
+    ])
+  end
+  end
+
+  context "more tests 49" do
+  # "A forwarded or prepared-store Harvest import that is not answered from a stored receipt raises exactly one `TimesheetEntries::Created` through `Gateway#created_entry`/`TimesheetEntry#notify_created`, and the importer's event example in `spec/services/imports/harvest_time_entries_importer_spec.rb` runs untagged and passes."
+  it "a prepared-store Harvest import raises one TimesheetEntries::Created for a fresh write and none when the local owner answers from its receipt" do
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
+    context = Timekeeping::WriteContext.new(
+      company: prepared_company, actor: prepared_user, actor_kind: "import", request_id: "req-prepared-import-event"
+    )
+    body = {
+      "id" => 64_321, "company_id" => prepared_company.id, "version" => 1, "project_id" => prepared_project.id,
+      "user_id" => prepared_user.id, "work_date" => Date.current.iso8601, "duration" => 45.0, "note" => "Harvest row",
+      "bill_status" => "unbilled", "review_status" => "not_required", "source" => "import",
+      "source_metadata" => { "tool" => "harvest" }, "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil,
+      "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+    }
+    import_with = lambda do |replayed|
+      local_owner = Timekeeping::FakeLocalOwner.new(
+        outcome: Timekeeping::LocalOwner::Outcome.new(status: 201, body:, replayed:)
+      )
+      gateway = described_class.new(context:, local_owner:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                                    read_client: instance_double(Timekeeping::EntryApiClient))
+      gateway.import(
+        user: prepared_user, project: prepared_project,
+        attributes: { duration: 45, work_date: Date.current, note: "Harvest row", bill_status: "unbilled",
+                      source: "import", source_metadata: { tool: "harvest" } },
+        idempotency_key: Digest::UUID.uuid_v5(Digest::UUID::OID_NAMESPACE, "prepared-import-event-row"),
+        expected_generation: 2
+      )
+    end
+
+    fresh_events = timesheet_entries_created_events { import_with.call(false) }
+    # A rerun or concurrent run under the same row key that the local owner answers from the receipt already stored.
+    replayed_entry = nil
+    replayed_events = timesheet_entries_created_events { replayed_entry = import_with.call(true) }
+
+    expect(fresh_events.map { |event| event[:payload].to_h }).to eq([
+      { actor: { id: prepared_user.id, type: "User" },
+        data: { timesheet_entry_id: 64_321, project_id: prepared_project.id, user_id: prepared_user.id, duration: 45.0 } }
+    ])
+    expect(replayed_entry.id).to eq(64_321)
+    expect(replayed_events).to be_empty
+  end
+  end
+
+  context "more tests 50" do
+  it "a forwarded import rerun that Timekeeping answers from its stored receipt raises no TimesheetEntries::Created while the fresh first run raises exactly one" do
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(owner: "timekeeping", generation: 2)
+    context = Timekeeping::WriteContext.new(
+      company: prepared_company, actor: prepared_user, actor_kind: "import", request_id: "req-forwarded-import-rerun"
+    )
+    row = {
+      "id" => 9_300_001, "company_id" => prepared_company.id, "version" => 1, "project_id" => prepared_project.id,
+      "user_id" => prepared_user.id, "work_date" => Date.current.iso8601, "duration" => 60.0, "note" => "Harvest row",
+      "bill_status" => "unbilled", "review_status" => "not_required", "source" => "import",
+      "source_metadata" => { "tool" => "harvest" }, "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil,
+      "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+    }
+    write_client = instance_double(Timekeeping::EntryWriteClient)
+    # The first run is answered fresh; the rerun under the same row key is answered from Timekeeping's receipt.
+    allow(write_client).to receive(:create_entry).and_return(
+      Timekeeping::EntryWriteClient::CreateAnswer.new(row:, replayed: false),
+      Timekeeping::EntryWriteClient::CreateAnswer.new(row:, replayed: true)
+    )
+    gateway = described_class.new(context:, write_client:, read_client: instance_double(Timekeeping::EntryApiClient))
+    key = Digest::UUID.uuid_v5(Timekeeping::EntryWriteClient::IDEMPOTENCY_NAMESPACE, "forwarded-import-rerun-row")
+    run_import = lambda do
+      gateway.import(
+        user: prepared_user, project: prepared_project,
+        attributes: { duration: 60, work_date: Date.current, note: "Harvest row", bill_status: "unbilled",
+                      source: "import", source_metadata: { tool: "harvest" } },
+        idempotency_key: key
+      )
+    end
+
+    first_events = timesheet_entries_created_events { run_import.call }
+    rerun_entry = nil
+    rerun_events = timesheet_entries_created_events { rerun_entry = run_import.call }
+
+    # "A forwarded or prepared-store Harvest import that is not answered from a stored receipt raises exactly one `TimesheetEntries::Created` through `Gateway#created_entry`/`TimesheetEntry#notify_created`"
+    expect(first_events.map { |event| event[:payload].to_h[:data][:timesheet_entry_id] }).to eq([9_300_001])
+    expect(rerun_entry.id).to eq(9_300_001)
+    expect(rerun_events).to be_empty
+  end
+  end
+
+  context "more tests 51" do
+  it "a prepared import whose local owner answers a racing rerun from its stored receipt raises no TimesheetEntries::Created while a fresh write raises exactly one" do
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
+    context = Timekeeping::WriteContext.new(
+      company: prepared_company, actor: prepared_user, actor_kind: "import", request_id: "req-prepared-import-race"
+    )
+    body = {
+      "id" => 9_300_002, "company_id" => prepared_company.id, "version" => 1, "project_id" => prepared_project.id,
+      "user_id" => prepared_user.id, "work_date" => Date.current.iso8601, "duration" => 45.0, "note" => "Harvest row",
+      "bill_status" => "unbilled", "review_status" => "not_required", "source" => "import",
+      "source_metadata" => { "tool" => "harvest" }, "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil,
+      "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+    }
+    key = Digest::UUID.uuid_v5(Timekeeping::EntryWriteClient::IDEMPOTENCY_NAMESPACE, "prepared-import-race-row")
+    # FakeLocalOwner#replay holds no stored answer, so the early lookup misses and the write's own
+    # outcome is the only thing that says whether a concurrent run already stored this row's receipt.
+    import_with = lambda do |replayed|
+      local_owner = Timekeeping::FakeLocalOwner.new(
+        outcome: Timekeeping::LocalOwner::Outcome.new(status: 201, body:, replayed:)
+      )
+      described_class.new(context:, local_owner:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                          read_client: instance_double(Timekeeping::EntryApiClient))
+                     .import(
+                       user: prepared_user, project: prepared_project,
+                       attributes: { duration: 45, work_date: Date.current, note: "Harvest row", bill_status: "unbilled",
+                                     source: "import", source_metadata: { tool: "harvest" } },
+                       idempotency_key: key
+                     )
+    end
+
+    fresh_events = timesheet_entries_created_events { import_with.call(false) }
+    raced_entry = nil
+    raced_events = timesheet_entries_created_events { raced_entry = import_with.call(true) }
+
+    # "A forwarded or prepared-store Harvest import that is not answered from a stored receipt raises exactly one `TimesheetEntries::Created` through `Gateway#created_entry`/`TimesheetEntry#notify_created`"
+    expect(fresh_events.map { |event| event[:payload].to_h[:data][:timesheet_entry_id] }).to eq([9_300_002])
+    expect(raced_entry.id).to eq(9_300_002)
+    expect(raced_events).to be_empty
+  end
+  end
+
+  context "more tests 52" do
+  it "a forwarded import that Timekeeping refuses raises no TimesheetEntries::Created and its successful retry raises exactly one" do
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(owner: "timekeeping", generation: 2)
+    context = Timekeeping::WriteContext.new(
+      company: prepared_company, actor: prepared_user, actor_kind: "import", request_id: "req-forwarded-import-refused"
+    )
+    row = {
+      "id" => 9_300_003, "company_id" => prepared_company.id, "version" => 1, "project_id" => prepared_project.id,
+      "user_id" => prepared_user.id, "work_date" => Date.current.iso8601, "duration" => 30.0, "note" => "Harvest row",
+      "bill_status" => "unbilled", "review_status" => "not_required", "source" => "import",
+      "source_metadata" => { "tool" => "harvest" }, "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil,
+      "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+    }
+    key = Digest::UUID.uuid_v5(Timekeeping::EntryWriteClient::IDEMPOTENCY_NAMESPACE, "forwarded-import-refused-row")
+    attributes = { duration: 30, work_date: Date.current, note: "Harvest row", bill_status: "unbilled",
+                   source: "import", source_metadata: { tool: "harvest" } }
+
+    refused_client = instance_double(Timekeeping::EntryWriteClient)
+    allow(refused_client).to receive(:create_entry).and_raise(Timekeeping::EntryWriteClient::Rejected.new("refused"))
+    refused_gateway = described_class.new(context:, write_client: refused_client,
+                                          read_client: instance_double(Timekeeping::EntryApiClient))
+    refused_events = timesheet_entries_created_events do
+      expect { refused_gateway.import(user: prepared_user, project: prepared_project, attributes:, idempotency_key: key) }
+        .to raise_error(Timekeeping::EntryWriteClient::Rejected)
+    end
+
+    accepted_client = instance_double(Timekeeping::EntryWriteClient)
+    allow(accepted_client).to receive(:create_entry)
+      .and_return(Timekeeping::EntryWriteClient::CreateAnswer.new(row:, replayed: false))
+    accepted_gateway = described_class.new(context:, write_client: accepted_client,
+                                           read_client: instance_double(Timekeeping::EntryApiClient))
+    retry_events = timesheet_entries_created_events do
+      accepted_gateway.import(user: prepared_user, project: prepared_project, attributes:, idempotency_key: key)
+    end
+
+    # A refusal stores no row, so no receipt answers the retry and the retry is the create that raises the event.
+    # "A forwarded or prepared-store Harvest import that is not answered from a stored receipt raises exactly one `TimesheetEntries::Created` through `Gateway#created_entry`/`TimesheetEntry#notify_created`"
+    expect(refused_events).to be_empty
+    expect(retry_events.map { |event| event[:payload].to_h[:data][:timesheet_entry_id] }).to eq([9_300_003])
+  end
+  end
+
+  context "more tests 55" do
+  it "a prepared import the local owner refuses raises no TimesheetEntries::Created and its fresh retry raises exactly one" do
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
+    context = Timekeeping::WriteContext.new(
+      company: prepared_company, actor: prepared_user, actor_kind: "import", request_id: "req-prepared-import-refused"
+    )
+    body = {
+      "id" => 9_300_004, "company_id" => prepared_company.id, "version" => 1, "project_id" => prepared_project.id,
+      "user_id" => prepared_user.id, "work_date" => Date.current.iso8601, "duration" => 20.0, "note" => "Harvest row",
+      "bill_status" => "unbilled", "review_status" => "not_required", "source" => "import",
+      "source_metadata" => { "tool" => "harvest" }, "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil,
+      "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+    }
+    key = Digest::UUID.uuid_v5(Timekeeping::EntryWriteClient::IDEMPOTENCY_NAMESPACE, "prepared-import-refused-row")
+    import_answered = lambda do |outcome|
+      described_class.new(context:, local_owner: Timekeeping::FakeLocalOwner.new(outcome:),
+                          write_client: instance_double(Timekeeping::EntryWriteClient),
+                          read_client: instance_double(Timekeeping::EntryApiClient))
+                     .import(
+                       user: prepared_user, project: prepared_project,
+                       attributes: { duration: 20, work_date: Date.current, note: "Harvest row", bill_status: "unbilled",
+                                     source: "import", source_metadata: { tool: "harvest" } },
+                       idempotency_key: key
+                     )
+    end
+
+    refused_events = timesheet_entries_created_events do
+      refusal = Timekeeping::LocalOwner::Outcome.new(status: 422, body: { "reason" => "refused" }, replayed: false)
+      expect { import_answered.call(refusal) }.to raise_error(StandardError)
+    end
+    retry_events = timesheet_entries_created_events do
+      import_answered.call(Timekeeping::LocalOwner::Outcome.new(status: 201, body:, replayed: false))
+    end
+
+    # "A forwarded or prepared-store Harvest import that is not answered from a stored receipt raises exactly one `TimesheetEntries::Created` through `Gateway#created_entry`/`TimesheetEntry#notify_created`"
+    expect(refused_events).to be_empty
+    expect(retry_events.map { |event| event[:payload].to_h[:data][:timesheet_entry_id] }).to eq([9_300_004])
+  end
+  end
+
+  context "when a prepared import rerun finds its stored receipt before writing" do
+    it "raises no TimesheetEntries::Created and sends no write for a prepared import answered from its stored receipt" do
+      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
+      context = Timekeeping::WriteContext.new(
+        company: prepared_company, actor: prepared_user, actor_kind: "import", request_id: "req-prepared-import-stored"
+      )
+      body = {
+        "id" => 9_300_005, "company_id" => prepared_company.id, "version" => 1, "project_id" => prepared_project.id,
+        "user_id" => prepared_user.id, "work_date" => Date.current.iso8601, "duration" => 25.0, "note" => "Harvest row",
+        "bill_status" => "unbilled", "review_status" => "not_required", "source" => "import",
+        "source_metadata" => { "tool" => "harvest" }, "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil,
+        "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+      }
+      stored = Timekeeping::LocalOwner::Outcome.new(status: 201, body:, replayed: true)
+      local_owner = Timekeeping::FakeLocalOwner.new(outcome: stored)
+      local_owner.define_singleton_method(:replay) { |**| stored }
+      gateway = described_class.new(context:, local_owner:, write_client: instance_double(Timekeeping::EntryWriteClient),
+                                    read_client: instance_double(Timekeeping::EntryApiClient))
+
+      entry = nil
+      events = timesheet_entries_created_events do
+        entry = gateway.import(
+          user: prepared_user, project: prepared_project,
+          attributes: { duration: 25, work_date: Date.current, note: "Harvest row", bill_status: "unbilled",
+                        source: "import", source_metadata: { tool: "harvest" } },
+          idempotency_key: Digest::UUID.uuid_v5(Timekeeping::EntryWriteClient::IDEMPOTENCY_NAMESPACE, "prepared-import-stored-row")
+        )
+      end
+
+      expect(entry.id).to eq(9_300_005)
+      expect(local_owner.calls).to be_empty
+      expect(events).to be_empty
+    end
+  end
+
+  context "when the legacy store owns the entries an import writes" do
+    it "raises exactly one TimesheetEntries::Created for a legacy import, from the model and not again from the gateway" do
+      company = create(:company)
+      project = create(:project, billable: true, client: create(:client, company:))
+      import_actor = timekeeping_member(company, "admin")
+      context = Timekeeping::WriteContext.new(company:, actor: import_actor, actor_kind: "import",
+                                              request_id: "req-legacy-import-event")
+
+      entry = nil
+      events = timesheet_entries_created_events do
+        entry = described_class.new(context:).import(
+          user: import_actor, project:,
+          attributes: { duration: 30, work_date: Date.current, note: "Harvest row", bill_status: "billed",
+                        source: "import", source_metadata: { tool: "harvest" } },
+          idempotency_key: Digest::UUID.uuid_v5(Timekeeping::EntryWriteClient::IDEMPOTENCY_NAMESPACE, "legacy-import-event-row")
+        )
+      end
+
+      expect(entry).to be_persisted
+      expect(events.map { |event| event[:payload].to_h[:data][:timesheet_entry_id] }).to eq([entry.id])
+    end
+  end
 end
 
 RSpec.describe Timekeeping::Gateway, committed_data: true do
