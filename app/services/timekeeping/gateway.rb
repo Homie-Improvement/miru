@@ -184,12 +184,7 @@ module Timekeeping
         when :legacy
           import_legacy(user:, project:, final:)
         when :prepared
-          identity = create_identity(user_id: user.id, project:, fields: final)
-          row = replay_local(ownership:, operation: :create, identity:, keys: [idempotency_key].compact,
-                             forwarded_body_for: import_body_from_answer(user:, project:, final:)) ||
-                local_write(ownership:, operation: :create, body: import_body(user:, project:, final:), identity:,
-                            idempotency_key:)
-          hydrate(row, user_id: user.id)
+          local_import(ownership:, user:, project:, final:, idempotency_key:)
         when :timekeeping
           import_forwarded(ownership:, user:, project:, final:, idempotency_key:)
         end
@@ -1117,6 +1112,20 @@ module Timekeeping
         end
       end
 
+      # A rerun of a row the prepared store already wrote replays its receipt
+      # with no event, whether the receipt is found before the write or the
+      # local owner answers a racing rerun from it.
+      def local_import(ownership:, user:, project:, final:, idempotency_key:)
+        identity = create_identity(user_id: user.id, project:, fields: final)
+        replayed_row = replay_local(ownership:, operation: :create, identity:, keys: [idempotency_key].compact,
+                                    forwarded_body_for: import_body_from_answer(user:, project:, final:))
+        return hydrate(replayed_row, user_id: user.id) if replayed_row
+
+        outcome = local_call(ownership:, operation: :create, body: import_body(user:, project:, final:), identity:,
+                             idempotency_key:)
+        created_entry(hydrate(local_answer(:create, outcome), user_id: user.id), replayed: outcome.replayed)
+      end
+
       # The fingerprint names the identity the prepared import's receipt uses.
       # :reek:LongParameterList
       def import_forwarded(ownership:, user:, project:, final:, idempotency_key:)
@@ -1124,7 +1133,7 @@ module Timekeeping
         answer = write_client.create_entry(context:, generation: ownership.generation,
                                            body: import_body(user:, project:, final:), idempotency_key:,
                                            fingerprint: request_fingerprint(identity))
-        hydrate(answer.row, user_id: user.id)
+        created_entry(hydrate(answer.row, user_id: user.id), replayed: answer.replayed)
       end
 
       # The draft is validated with the status the legacy store would create
