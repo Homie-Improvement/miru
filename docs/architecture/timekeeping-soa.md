@@ -645,7 +645,7 @@ Mapping of today's callbacks:
 | L2 draft discard leaves entries locked (re-lock) | Empty desired set; reservations released at commit. **Deliberate fix** (section 2.3) |
 | L3 non-draft discard keeps locks | Reservations kept with `disposition: 'retained'`. **Preserved quirk.** |
 | L4 line-item destroy on draft unlocks; on non-draft does not | On a draft, the entry leaves the desired set and is released at commit. On a non-draft, the boundary sends no removal, so the reservation stays. Preserved for direct entries. **Deliberate fix** (section 2.3, D7): a removed line's entries leave the desired set only when no remaining direct or grouped line of the draft references them, and are then released at commit; today a removed aggregate line's linked entries can stay locked with no invoice referencing them (L4). The same holds for every line of a draft destroyed by the bulk delete. |
-| Bulk hard destroy of an invoice | Draft: released. Non-draft: `retained`, carrying its own owner. Failed destroy: operation aborted, prior state kept (section 1.4) |
+| Bulk hard destroy of an invoice | Draft: released. Non-draft: `retained`, carrying its own owner. Failed destroy: no intent recorded and no operation sent, prior state kept (section 1.4) |
 | Two kept invoices on one entry | Refused at prepare: `on_another_invoice`. **Deliberate fix** (section 2.3) |
 | L5 mark billed via uncalled mailer | `mark-billed` (section 5.3), called only from the same path |
 | L6 sent invoices leave entries unbilled | Preserved: sending does not call `mark-billed` |
