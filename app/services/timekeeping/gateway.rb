@@ -209,9 +209,12 @@ module Timekeeping
     # The target project is given one of two ways: project, a record the
     # caller already resolved inside the context's company, or
     # requested_project_id, the request's own value, with a block that
-    # resolves it by the caller's rule. On every owner a retry with the
-    # client's own key replays before the block is called, so a project
-    # archived since the first attempt does not refuse a committed update. A
+    # resolves it by the caller's rule. A retry with the client's own key that
+    # the legacy store, the prepared store or a receipt the prepared store kept
+    # answers replays before the block is called, so a project archived since
+    # the first attempt does not refuse that committed update. A retry of an
+    # update Timekeeping itself committed is replayed inside forward_update,
+    # after the block, so it is still refused once the project is archived. A
     # request with no stored answer under its key always resolves the project
     # before it writes.
     # :reek:LongParameterList
