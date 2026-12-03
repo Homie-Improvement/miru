@@ -360,13 +360,29 @@ module Timekeeping
       end
 
       # The token carries project facts only for the project the body names.
+      # Each call mints a fresh token from facts read once per client.
       def token_for(context, body)
         project_ids = [body&.dig("project_id")].compact
-        UserToken.mint(user: context.actor, company: context.company, project_ids:, agent: context.agent)
+        UserToken.mint(user: context.actor, company: context.company, project_ids:, agent: context.agent,
+                       **token_facts(context, project_ids))
       rescue UserToken::NotInCompanyError, UserToken::AgentMismatchError => error
         raise Forbidden, "Timekeeping entry token refused: #{error.class}"
       rescue UserToken::MissingKeyError => error
         raise Error, "Timekeeping entry token unavailable: #{error.class}"
+      end
+
+      # One request or one import writes through one client, so the facts a
+      # token carries are read once per user, company and project set, not once
+      # per write. A Harvest import forwards every row through one client; a
+      # read per row was the per-row company and membership read the importer
+      # must not make.
+      def token_facts(context, project_ids)
+        actor = context.actor
+        company = context.company
+        (@token_facts ||= {})[[company.id, actor.id, project_ids]] ||= {
+          facts: ReferenceFacts.call(company:, project_ids:),
+          primary_role: actor.primary_role(company)
+        }
       end
 
       def refusal_for(operation, response)

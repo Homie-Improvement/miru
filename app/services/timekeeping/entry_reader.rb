@@ -64,6 +64,19 @@ module Timekeeping
       end.sort_by { |entry| [entry.work_date, entry.id] }.reverse
     end
 
+    # As hydrate for one row whose user and project the caller already holds,
+    # resolved inside the company, so a forwarded write does not read them
+    # again for every row of an import. The row is checked as hydrate checks
+    # it; one naming an agent is hydrated in full, so its agent is read as
+    # hydrate reads it. Answers nil when the row does not match.
+    def hydrate_known(row, company:, user:, project:)
+      return hydrate([row], company:, user_id: user.id).first if row["agent_id"]
+      return unless row.values_at("company_id", "user_id", "project_id") == [company.id, user.id, project.id]
+      return unless row["discarded_at"].nil?
+
+      build_entry(row, project:, user:, agent: nil)
+    end
+
     def build_entry(row, project:, user:, agent:)
       TimesheetEntry.new(row.slice(*TimesheetEntry.attribute_names)).tap do |entry|
         entry.association(:project).target = project

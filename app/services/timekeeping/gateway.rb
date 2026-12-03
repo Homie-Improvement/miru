@@ -659,6 +659,8 @@ module Timekeeping
       # never writes. As in replay_local, the first stored answer wins.
       # :reek:LongParameterList
       def replay_prepared_receipt(operation:, identity:, keys:, entry_id: nil, forwarded_body_for: nil)
+        return unless prepared_receipts?
+
         json_identity = as_json_value(identity)
         keys.each do |key|
           outcome = local_owner.stored_answer_for(
@@ -668,6 +670,15 @@ module Timekeeping
           return local_answer(operation, outcome) unless outcome.nil?
         end
         nil
+      end
+
+      # Whether the prepared store holds any receipt for this gateway's actor,
+      # read once per gateway: an import replays through one gateway for every
+      # row, and with none stored no row can be answered from that store.
+      def prepared_receipts?
+        return @prepared_receipts unless @prepared_receipts.nil?
+
+        @prepared_receipts = local_owner.stored_receipts?(company_id: context.company.id, actor: local_actor)
       end
 
       # The keys a retry may have been stored under: derived_key, then the raw
@@ -779,8 +790,11 @@ module Timekeeping
 
       # The signed-in user the context names, never a request value. The role
       # grants nothing: the local owner decides access from its own facts.
+      # The context is fixed for this gateway, so the actor's role is read once,
+      # not once per row of an import.
       def local_actor
-        LocalOwner::Actor.user(user_id: context.actor.id, role: context.actor.primary_role(context.company))
+        @local_actor ||= LocalOwner::Actor.user(user_id: context.actor.id,
+                                                role: context.actor.primary_role(context.company))
       end
 
       # The local owner admits detach_entries only from a service actor. The
@@ -1149,12 +1163,12 @@ module Timekeeping
         identity = create_identity(user_id: user.id, project:, fields: final)
         stored = replay_prepared_receipt(operation: :create, identity:, keys: [idempotency_key].compact,
                                          forwarded_body_for: import_body_from_answer(user:, project:, final:))
-        return hydrate(stored, user_id: user.id) if stored
+        return hydrate_known(stored, user:, project:) if stored
 
         answer = write_client.create_entry(context:, generation: ownership.generation,
                                            body: import_body(user:, project:, final:), idempotency_key:,
                                            fingerprint: request_fingerprint(identity))
-        created_entry(hydrate(answer.row, user_id: user.id), replayed: answer.replayed)
+        created_entry(hydrate_known(answer.row, user:, project:), replayed: answer.replayed)
       end
 
       # The draft is validated with the status the legacy store would create
@@ -1328,7 +1342,16 @@ module Timekeeping
       # rendered. The write may already have committed in Timekeeping, so this
       # is the retryable unavailable error, not a not-found.
       def hydrate(row, user_id:)
-        entry = EntryReader.hydrate([row], company: context.company, user_id:).first
+        matched(EntryReader.hydrate([row], company: context.company, user_id:).first)
+      end
+
+      # As hydrate, with the user and project the caller resolved in the
+      # company, so an import does not read them again for every row.
+      def hydrate_known(row, user:, project:)
+        matched(EntryReader.hydrate_known(row, company: context.company, user:, project:))
+      end
+
+      def matched(entry)
         raise EntryWriteClient::Error, "Timekeeping entry answer did not match the request" if entry.nil?
 
         entry

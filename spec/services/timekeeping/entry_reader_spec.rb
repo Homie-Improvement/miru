@@ -207,3 +207,40 @@ RSpec.describe Timekeeping::EntryReader, "prepared branch with a named reader" d
     expect(entries.map(&:id)).to eq([own.id])
   end
 end
+
+RSpec.describe Timekeeping::EntryReader, ".hydrate_known" do
+  let(:company) { create(:company) }
+  let(:user) { create(:user).tap { |member| create(:employment, company:, user: member) } }
+  let(:project) { create(:project, client: create(:client, company:)) }
+
+  def answer_row(**overrides)
+    { "id" => 901, "company_id" => company.id, "version" => 1, "project_id" => project.id, "user_id" => user.id,
+      "work_date" => "2026-03-02", "duration" => 60.0, "note" => "imported", "bill_status" => "unbilled",
+      "discarded_at" => nil }.merge(overrides)
+  end
+
+  # A forwarded import write already holds the user and project it resolved
+  # inside the company, so rebuilding the answer reads nothing again.
+  it "builds the entry from the user and project the caller holds without reading them" do
+    known_user = user
+    known_project = project
+    reads = []
+    counting = ->(*, payload) { reads << payload[:sql] if payload[:sql].start_with?("SELECT") }
+
+    entry = ActiveSupport::Notifications.subscribed(counting, "sql.active_record") do
+      described_class.hydrate_known(answer_row, company:, user: known_user, project: known_project)
+    end
+
+    expect(reads).to eq([])
+    expect([entry.id, entry.user, entry.project, entry.readonly?]).to eq([901, known_user, known_project, true])
+  end
+
+  it "answers nil for a row of another company, user or project, or a discarded row" do
+    other = create(:project, client: create(:client, company:))
+
+    [answer_row("company_id" => company.id + 1), answer_row("user_id" => user.id + 1),
+     answer_row("project_id" => other.id), answer_row("discarded_at" => "2026-03-03T00:00:00Z")].each do |row|
+      expect(described_class.hydrate_known(row, company:, user:, project:)).to be_nil
+    end
+  end
+end
