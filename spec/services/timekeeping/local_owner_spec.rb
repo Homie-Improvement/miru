@@ -72,76 +72,76 @@ RSpec.describe Timekeeping::LocalOwner, "credential in body" do
   end
 
   context "more tests 2", "credential in body" do
-  it "replays a carried Timekeeping body-hash receipt when the body rebuilt from its stored answer matches, and refuses a different rebuilt body" do
-    user = timekeeping_member(company, "admin")
-    generation = TimekeepingOwnership.current.generation.to_s
-    key = "carried-body-hash-#{SecureRandom.hex(4)}"
-    stored = { "id" => 9_100_001, "user_id" => user.id, "project_id" => project.id, "bill_status" => "non_billable",
-               "source" => "manual", "source_metadata" => {} }
-    sent_body = { "note" => "x", "project_id" => project.id, "user_id" => user.id, "bill_status" => "non_billable",
-                  "source" => "manual", "source_metadata" => {} }
-    # Stands for the receipt Timekeeping stored with the body hash before the change, carried in by a rollback.
-    described_class::Receipt.create!(company_id: company.id, actor_type: "user", actor_id: user.id, operation: "create ",
-                                     key:, fingerprint: Digest::SHA256.hexdigest(JSON.generate(sent_body)), status: 201,
-                                     body: JSON.generate(stored), created_at: Time.current)
-    identity = { "user_id" => user.id, "project_id" => project.id, "fields" => { "note" => "x" } }
-    seen_answers = []
-    replay_with = lambda do |rebuild|
-      described_class.replay(
-        operation: :create, company_id: company.id, generation:,
-        actor: described_class::Actor.user(user_id: user.id, role: "admin"),
-        params: { "idempotency_key" => key }, identity:,
-        forwarded_body_for: ->(answer) { seen_answers << answer; rebuild.call(answer) }
-      )
+    it "replays a carried Timekeeping body-hash receipt when the body rebuilt from its stored answer matches, and refuses a different rebuilt body" do
+      user = timekeeping_member(company, "admin")
+      generation = TimekeepingOwnership.current.generation.to_s
+      key = "carried-body-hash-#{SecureRandom.hex(4)}"
+      stored = { "id" => 9_100_001, "user_id" => user.id, "project_id" => project.id, "bill_status" => "non_billable",
+                 "source" => "manual", "source_metadata" => {} }
+      sent_body = { "note" => "x", "project_id" => project.id, "user_id" => user.id, "bill_status" => "non_billable",
+                    "source" => "manual", "source_metadata" => {} }
+      # Stands for the receipt Timekeeping stored with the body hash before the change, carried in by a rollback.
+      described_class::Receipt.create!(company_id: company.id, actor_type: "user", actor_id: user.id, operation: "create ",
+                                       key:, fingerprint: Digest::SHA256.hexdigest(JSON.generate(sent_body)), status: 201,
+                                       body: JSON.generate(stored), created_at: Time.current)
+      identity = { "user_id" => user.id, "project_id" => project.id, "fields" => { "note" => "x" } }
+      seen_answers = []
+      replay_with = lambda do |rebuild|
+        described_class.replay(
+          operation: :create, company_id: company.id, generation:,
+          actor: described_class::Actor.user(user_id: user.id, role: "admin"),
+          params: { "idempotency_key" => key }, identity:,
+          forwarded_body_for: ->(answer) { seen_answers << answer; rebuild.call(answer) }
+        )
+      end
+      before = timekeeping_row_counts
+
+      # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
+      matched = replay_with.call(lambda do |answer|
+        { "note" => "x", "project_id" => answer["project_id"], "user_id" => answer["user_id"],
+          "bill_status" => answer["bill_status"], "source" => answer["source"], "source_metadata" => answer["source_metadata"] }
+      end)
+      expect([matched.status, matched.body, matched.replayed]).to eq([201, stored, true])
+      expect(seen_answers.first).to eq(stored)
+
+      changed = replay_with.call(->(answer) { { "note" => "other", "project_id" => answer["project_id"] } })
+      expect(changed.status).to eq(422)
+      expect(changed.body.with_indifferent_access[:reason].to_s).to eq("idempotency_key_reused")
+      expect(timekeeping_row_counts).to eq(before)
     end
-    before = timekeeping_row_counts
-
-    # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
-    matched = replay_with.call(lambda do |answer|
-      { "note" => "x", "project_id" => answer["project_id"], "user_id" => answer["user_id"],
-        "bill_status" => answer["bill_status"], "source" => answer["source"], "source_metadata" => answer["source_metadata"] }
-    end)
-    expect([matched.status, matched.body, matched.replayed]).to eq([201, stored, true])
-    expect(seen_answers.first).to eq(stored)
-
-    changed = replay_with.call(->(answer) { { "note" => "other", "project_id" => answer["project_id"] } })
-    expect(changed.status).to eq(422)
-    expect(changed.body.with_indifferent_access[:reason].to_s).to eq("idempotency_key_reused")
-    expect(timekeeping_row_counts).to eq(before)
-  end
   end
 
   context "more tests 3", "credential in body" do
-  it "answers a carried body-hash update receipt from stored_answer_for through the body rebuilt from its stored answer" do
-    user = timekeeping_member(company, "admin")
-    entry_id = 9_200_001
-    key = "carried-update-#{SecureRandom.hex(4)}"
-    stored = { "id" => entry_id, "note" => "Edited", "source" => "cli", "source_metadata" => { "tool" => "miru" } }
-    sent_body = { "note" => "Edited", "source" => "cli", "source_metadata" => { "tool" => "miru" },
-                  "project_id" => project.id }
-    described_class::Receipt.create!(company_id: company.id, actor_type: "user", actor_id: user.id,
-                                     operation: "update #{entry_id}", key:,
-                                     fingerprint: Digest::SHA256.hexdigest(JSON.generate(sent_body)), status: 200,
-                                     body: JSON.generate(stored), created_at: Time.current)
-    identity = { "project_id" => project.id, "fields" => { "note" => "Edited", "source_metadata" => { "tool" => "miru" } } }
-    rebuild = lambda do |answer|
-      { "note" => "Edited", "source" => answer["source"], "source_metadata" => answer["source_metadata"],
-        "project_id" => project.id }
-    end
-    lookup = lambda do |forwarded_body_for|
-      described_class.stored_answer_for(
-        operation: :update, company_id: company.id, actor: described_class::Actor.user(user_id: user.id, role: "admin"),
-        params: { "idempotency_key" => key, "entry_id" => entry_id }, identity:, forwarded_body_for:
-      )
-    end
+    it "answers a carried body-hash update receipt from stored_answer_for through the body rebuilt from its stored answer" do
+      user = timekeeping_member(company, "admin")
+      entry_id = 9_200_001
+      key = "carried-update-#{SecureRandom.hex(4)}"
+      stored = { "id" => entry_id, "note" => "Edited", "source" => "cli", "source_metadata" => { "tool" => "miru" } }
+      sent_body = { "note" => "Edited", "source" => "cli", "source_metadata" => { "tool" => "miru" },
+                    "project_id" => project.id }
+      described_class::Receipt.create!(company_id: company.id, actor_type: "user", actor_id: user.id,
+                                       operation: "update #{entry_id}", key:,
+                                       fingerprint: Digest::SHA256.hexdigest(JSON.generate(sent_body)), status: 200,
+                                       body: JSON.generate(stored), created_at: Time.current)
+      identity = { "project_id" => project.id, "fields" => { "note" => "Edited", "source_metadata" => { "tool" => "miru" } } }
+      rebuild = lambda do |answer|
+        { "note" => "Edited", "source" => answer["source"], "source_metadata" => answer["source_metadata"],
+          "project_id" => project.id }
+      end
+      lookup = lambda do |forwarded_body_for|
+        described_class.stored_answer_for(
+          operation: :update, company_id: company.id, actor: described_class::Actor.user(user_id: user.id, role: "admin"),
+          params: { "idempotency_key" => key, "entry_id" => entry_id }, identity:, forwarded_body_for:
+        )
+      end
 
-    # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
-    answer = lookup.call(rebuild)
-    expect([answer.status, answer.body, answer.replayed]).to eq([200, stored, true])
+      # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
+      answer = lookup.call(rebuild)
+      expect([answer.status, answer.body, answer.replayed]).to eq([200, stored, true])
 
-    # With no rebuilt body the identity alone cannot match a body-hash receipt.
-    expect(lookup.call(nil).status).to eq(422)
-  end
+      # With no rebuilt body the identity alone cannot match a body-hash receipt.
+      expect(lookup.call(nil).status).to eq(422)
+    end
   end
 end
 

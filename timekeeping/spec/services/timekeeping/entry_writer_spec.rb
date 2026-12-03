@@ -216,41 +216,41 @@ RSpec.describe Timekeeping::EntryWriter do
   end
 
   context "more tests 2" do
-  it "replays a create retried with the carried receipt's request fingerprint and a body rebuilt from changed state, and writes nothing" do
-    identity = Timekeeping::Identity.resolve(authorization: "Bearer #{owner_token}",
-                                             public_key: Timekeeping::Environment.token_public_key,
-                                             service_token: provider_service_token)
-    request_fingerprint = Digest::SHA256.hexdigest(
-      JSON.generate({ "user_id" => owner, "project_id" => project, "fields" => { "note" => "Planning" } })
-    )
-    build_with = lambda do |fingerprint, body|
-      headers = { "Idempotency-Key" => "carried-key-1", "Ownership-Generation" => timekeeping_arrange.current_generation.to_s,
-                  "Idempotency-Fingerprint" => fingerprint }
-      Timekeeping::EntryCommand.build(route: :create, identity:, bearer: owner_token, company_id: identity.company_id,
-                                      entry_id: nil, headers:, raw_body: JSON.generate(body),
-                                      reference_client: Timekeeping::ReferenceClient.configured)
+    it "replays a create retried with the carried receipt's request fingerprint and a body rebuilt from changed state, and writes nothing" do
+      identity = Timekeeping::Identity.resolve(authorization: "Bearer #{owner_token}",
+                                               public_key: Timekeeping::Environment.token_public_key,
+                                               service_token: provider_service_token)
+      request_fingerprint = Digest::SHA256.hexdigest(
+        JSON.generate({ "user_id" => owner, "project_id" => project, "fields" => { "note" => "Planning" } })
+      )
+      build_with = lambda do |fingerprint, body|
+        headers = { "Idempotency-Key" => "carried-key-1", "Ownership-Generation" => timekeeping_arrange.current_generation.to_s,
+                    "Idempotency-Fingerprint" => fingerprint }
+        Timekeeping::EntryCommand.build(route: :create, identity:, bearer: owner_token, company_id: identity.company_id,
+                                        entry_id: nil, headers:, raw_body: JSON.generate(body),
+                                        reference_client: Timekeeping::ReferenceClient.configured)
+      end
+      # Stands for the receipt the monolith's local owner stored over the request values, carried in by a re-cutover.
+      IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: owner, operation: "create ",
+                                 key: "carried-key-1", fingerprint: request_fingerprint, status: 201,
+                                 body: '{"stored":true}', created_at: Time.current)
+      before = entry_write_counts
+
+      # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
+      # The body differs from the first attempt's because a default it reads changed; the request values did not.
+      replayed = described_class.new.call(build_with.call(request_fingerprint, create_body(bill_status: "non_billable")))
+
+      expect([replayed.status, replayed.body, replayed.replayed]).to eq([201, '{"stored":true}', true])
+      expect(entry_write_counts).to eq(before)
+
+      other_values = Digest::SHA256.hexdigest(
+        JSON.generate({ "user_id" => owner, "project_id" => project, "fields" => { "note" => "Other" } })
+      )
+      refused = described_class.new.call(build_with.call(other_values, create_body(note: "Other")))
+
+      expect([refused.status, JSON.parse(refused.body)]).to eq([422, { "reason" => "idempotency_key_reused" }])
+      expect(entry_write_counts).to eq(before)
     end
-    # Stands for the receipt the monolith's local owner stored over the request values, carried in by a re-cutover.
-    IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: owner, operation: "create ",
-                               key: "carried-key-1", fingerprint: request_fingerprint, status: 201,
-                               body: '{"stored":true}', created_at: Time.current)
-    before = entry_write_counts
-
-    # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
-    # The body differs from the first attempt's because a default it reads changed; the request values did not.
-    replayed = described_class.new.call(build_with.call(request_fingerprint, create_body(bill_status: "non_billable")))
-
-    expect([replayed.status, replayed.body, replayed.replayed]).to eq([201, '{"stored":true}', true])
-    expect(entry_write_counts).to eq(before)
-
-    other_values = Digest::SHA256.hexdigest(
-      JSON.generate({ "user_id" => owner, "project_id" => project, "fields" => { "note" => "Other" } })
-    )
-    refused = described_class.new.call(build_with.call(other_values, create_body(note: "Other")))
-
-    expect([refused.status, JSON.parse(refused.body)]).to eq([422, { "reason" => "idempotency_key_reused" }])
-    expect(entry_write_counts).to eq(before)
-  end
   end
 end
 
