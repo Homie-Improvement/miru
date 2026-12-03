@@ -170,7 +170,7 @@ RSpec.describe Timekeeping::EntryCommand do
 
   context "more tests 2" do
     # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
-    it "stores the named request fingerprint and matches no other value" do
+    it "stores the named request fingerprint and does not match an unrelated value" do
       fingerprint_facts = Timekeeping::ReferenceClient::Facts.new(
         company_id: 3, edit_days: 30, users: [Timekeeping::ReferenceClient::User.new(id: 7, role: "owner")],
         projects: [Timekeeping::ReferenceClient::Project.new(id: 11, company_id: 3, billable: true, member_user_ids: [])],
