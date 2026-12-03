@@ -1506,6 +1506,43 @@ RSpec.describe Timekeeping::Gateway do
       .to eq([[source.id, moved.version], [source.id, skipped.version]])
   end
 
+  # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
+  it "replays a same-values carried partial bulk move retry from a receipt holding the named fingerprint and leaves the later edits", committed_data: true do
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
+    company = create(:company)
+    client = create(:client, company:)
+    source = create(:project, billable: true, client:)
+    target = create(:project, billable: false, client:)
+    user = timekeeping_member(company, "admin")
+    moved = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: target.id,
+                                            work_date: Date.current, duration: 30.0, note: "moved before rollback",
+                                            bill_status: "non_billable")
+    skipped = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: source.id,
+                                              work_date: Date.current, duration: 30.0, note: "skipped before rollback",
+                                              bill_status: "unbilled")
+    client_key = "carried-partial-bulk-replay-#{SecureRandom.hex(4)}"
+    # Timekeeping was sent the one movable entry and stored the fingerprint the gateway named: the digest of the
+    # requested ids and project, which the helper takes as its body.
+    carry_forwarded_bulk_receipt(company:, user:, client_key:, operation: :bulk_move, sent_ids: [moved.id],
+                                 body: { "entry_ids" => [moved.id, skipped.id].sort, "project_id" => target.id },
+                                 result: "moved")
+    # Later edits: the moved entry goes back, and the skipped one becomes movable.
+    moved.update_columns(project_id: source.id)
+    skipped.update_columns(bill_status: "non_billable")
+    versions_before = [moved.reload.version, skipped.reload.version]
+    gateway = raw_key_retry_gateway(company:, user:, client_key:)
+    rows_before = timekeeping_row_counts
+
+    result = gateway.bulk_move(entry_ids: [moved.id, skipped.id], project: target, check: ->(_entries) { },
+                               expected_generation: 2)
+
+    expect(result.refusal).to be_nil
+    expect(result.written).to be(true)
+    expect(timekeeping_row_counts).to eq(rows_before)
+    expect([moved.reload, skipped.reload].map { |entry| [entry.project_id, entry.version] })
+      .to eq([[source.id, versions_before[0]], [source.id, versions_before[1]]])
+  end
+
   it "refuses a carried bulk delete retry whose sent entries are gone, even though nothing is found to delete",
      committed_data: true do
     TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
@@ -2381,181 +2418,6 @@ RSpec.describe Timekeeping::Gateway do
     end
   end
 
-  context "more tests 6" do
-    it "answers a same-values create retried after a rollback from the receipt Timekeeping stored with the forwarded fingerprint and writes nothing", committed_data: true do
-      ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
-      ownership.update_columns(owner: "timekeeping", generation: 2)
-      company = create(:company)
-      project = create(:project, billable: true, client: create(:client, company:))
-      user = timekeeping_member(company, "admin")
-      client_key = "cross-owner-create-#{SecureRandom.hex(4)}"
-      attributes = { duration: 30, work_date: Date.current, note: "Cross-owner create", bill_status: "unbilled" }
-      row = {
-        "id" => 9_300_001, "company_id" => company.id, "version" => 1, "project_id" => project.id,
-        "user_id" => user.id, "work_date" => Date.current.iso8601, "duration" => 30.0, "note" => "Cross-owner create",
-        "bill_status" => "unbilled", "review_status" => "not_required", "source" => "manual", "source_metadata" => {},
-        "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil, "external_run_id" => nil,
-        "external_session_id" => nil, "locked" => false
-      }
-      forwarded = nil
-      write_client = instance_double(Timekeeping::EntryWriteClient)
-      allow(write_client).to receive(:create_entry) do |**arguments|
-        forwarded = arguments
-        Timekeeping::EntryWriteClient::CreateAnswer.new(row:, replayed: false)
-      end
-      context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user",
-                                              request_id: SecureRandom.uuid, idempotency_key: client_key)
-      described_class.new(context:, write_client:).create(user:, project:, attributes:)
-
-      # Stands for the receipt Timekeeping stored for that forwarded create, carried in unchanged by a rollback:
-      # it holds the fingerprint the gateway named in the Idempotency-Fingerprint header.
-      Timekeeping::LocalOwner::Receipt.create!(
-        company_id: company.id, actor_type: "user", actor_id: user.id, operation: "create ",
-        key: Timekeeping::EntryWriteClient.idempotency_key(request_id: client_key, operation: "create"),
-        fingerprint: forwarded.fetch(:fingerprint), status: 201, body: JSON.generate(row), created_at: Time.current
-      )
-      ownership.update_columns(owner: "monolith", monolith_store: "prepared", generation: 3)
-      rows_before = timekeeping_row_counts
-
-      # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
-      replayed = raw_key_retry_gateway(company:, user:, client_key:).create(user:, project:, attributes:)
-
-      expect([replayed.id, replayed.note]).to eq([9_300_001, "Cross-owner create"])
-      expect(timekeeping_row_counts).to eq(rows_before)
-    end
-  end
-
-  context "more tests 7" do
-    it "refuses a create retried after a rollback with other values under the key of a Timekeeping-stored receipt and writes nothing", committed_data: true do
-      ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
-      ownership.update_columns(owner: "timekeeping", generation: 2)
-      company = create(:company)
-      project = create(:project, billable: true, client: create(:client, company:))
-      user = timekeeping_member(company, "admin")
-      client_key = "cross-owner-create-reused-#{SecureRandom.hex(4)}"
-      attributes = { duration: 30, work_date: Date.current, note: "First values", bill_status: "unbilled" }
-      row = {
-        "id" => 9_300_002, "company_id" => company.id, "version" => 1, "project_id" => project.id,
-        "user_id" => user.id, "work_date" => Date.current.iso8601, "duration" => 30.0, "note" => "First values",
-        "bill_status" => "unbilled", "review_status" => "not_required", "source" => "manual", "source_metadata" => {},
-        "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil, "external_run_id" => nil,
-        "external_session_id" => nil, "locked" => false
-      }
-      forwarded = nil
-      write_client = instance_double(Timekeeping::EntryWriteClient)
-      allow(write_client).to receive(:create_entry) do |**arguments|
-        forwarded = arguments
-        Timekeeping::EntryWriteClient::CreateAnswer.new(row:, replayed: false)
-      end
-      context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user",
-                                              request_id: SecureRandom.uuid, idempotency_key: client_key)
-      described_class.new(context:, write_client:).create(user:, project:, attributes:)
-      stored_fingerprint = forwarded.fetch(:fingerprint)
-      expect(stored_fingerprint).to match(/\A[0-9a-f]{64}\z/)
-      Timekeeping::LocalOwner::Receipt.create!(
-        company_id: company.id, actor_type: "user", actor_id: user.id, operation: "create ",
-        key: Timekeeping::EntryWriteClient.idempotency_key(request_id: client_key, operation: "create"),
-        fingerprint: stored_fingerprint, status: 201, body: JSON.generate(row), created_at: Time.current
-      )
-      ownership.update_columns(owner: "monolith", monolith_store: "prepared", generation: 3)
-      rows_before = timekeeping_row_counts
-
-      # A reused key with other request values is never answered from the stored receipt and never written again.
-      expect do
-        raw_key_retry_gateway(company:, user:, client_key:)
-          .create(user:, project:, attributes: attributes.merge(note: "Other values"))
-      end.to raise_error(Timekeeping::EntryWriteClient::KeyReused)
-      expect(timekeeping_row_counts).to eq(rows_before)
-    end
-  end
-
-  context "more tests 8" do
-    it "answers a same-values create retried after a rollback from a body-hash Timekeeping receipt even after the project's billing default changed", committed_data: true do
-      ownership = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
-      ownership.update_columns(owner: "timekeeping", generation: 2)
-      company = create(:company)
-      project = create(:project, billable: true, client: create(:client, company:))
-      user = timekeeping_member(company, "admin")
-      client_key = "cross-owner-body-hash-#{SecureRandom.hex(4)}"
-      # No bill_status: the forwarded body takes it from the project's billing default.
-      attributes = { duration: 30, work_date: Date.current, note: "Default billed" }
-      sent_body = nil
-      answer = nil
-      write_client = instance_double(Timekeeping::EntryWriteClient)
-      allow(write_client).to receive(:create_entry) do |**arguments|
-        sent_body = JSON.parse(JSON.generate(arguments.fetch(:body)))
-        answer = {
-          "id" => 9_300_003, "company_id" => company.id, "version" => 1, "project_id" => project.id,
-          "user_id" => user.id, "work_date" => Date.current.iso8601, "duration" => 30.0, "note" => "Default billed",
-          "bill_status" => sent_body.fetch("bill_status"), "review_status" => "not_required",
-          "source" => sent_body.fetch("source"), "source_metadata" => sent_body.fetch("source_metadata"),
-          "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil, "external_run_id" => nil,
-          "external_session_id" => nil, "locked" => false
-        }
-        Timekeeping::EntryWriteClient::CreateAnswer.new(row: answer, replayed: false)
-      end
-      context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user",
-                                              request_id: SecureRandom.uuid, idempotency_key: client_key)
-      described_class.new(context:, write_client:).create(user:, project:, attributes:)
-
-      # Stands for a receipt an older Timekeeping stored before the agreed fingerprint: it hashes the body it
-      # received, and a rollback carried the row in unchanged.
-      Timekeeping::LocalOwner::Receipt.create!(
-        company_id: company.id, actor_type: "user", actor_id: user.id, operation: "create ",
-        key: Timekeeping::EntryWriteClient.idempotency_key(request_id: client_key, operation: "create"),
-        fingerprint: Digest::SHA256.hexdigest(JSON.generate(sent_body)), status: 201, body: JSON.generate(answer),
-        created_at: Time.current
-      )
-      ownership.update_columns(owner: "monolith", monolith_store: "prepared", generation: 3)
-      # The billing default the first body read changes before the retry. update_columns skips the project's
-      # validations, which would otherwise check its timesheet entries and refuse the change.
-      project.update_columns(billable: false)
-      rows_before = timekeeping_row_counts
-
-      # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
-      replayed = raw_key_retry_gateway(company:, user:, client_key:).create(user:, project:, attributes:)
-
-      expect([replayed.id, replayed.bill_status.to_s]).to eq([9_300_003, sent_body.fetch("bill_status")])
-      expect(timekeeping_row_counts).to eq(rows_before)
-    end
-  end
-
-  context "more tests 9" do
-    it "answers a same-values carried partial bulk move retry from its stored answer and leaves the later edits", committed_data: true do
-      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
-      company = create(:company)
-      client = create(:client, company:)
-      source = create(:project, billable: true, client:)
-      target = create(:project, billable: false, client:)
-      user = timekeeping_member(company, "admin")
-      moved = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: target.id,
-                                              work_date: Date.current, duration: 30.0, note: "moved before rollback",
-                                              bill_status: "non_billable")
-      skipped = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: source.id,
-                                                work_date: Date.current, duration: 30.0, note: "skipped before rollback",
-                                                bill_status: "unbilled")
-      client_key = "carried-partial-replay-#{SecureRandom.hex(4)}"
-      # Timekeeping was sent the one movable entry and stored the fingerprint the gateway named: the digest of
-      # the requested ids and project, which the helper takes as its body.
-      carry_forwarded_bulk_receipt(company:, user:, client_key:, operation: :bulk_move, sent_ids: [moved.id],
-                                   body: { "entry_ids" => [moved.id, skipped.id].sort, "project_id" => target.id },
-                                   result: "moved")
-      # Later edits: the moved entry goes back, and the skipped one becomes movable.
-      moved.update_columns(project_id: source.id)
-      skipped.update_columns(bill_status: "non_billable")
-      rows_before = timekeeping_row_counts
-
-      # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
-      retried = raw_key_retry_gateway(company:, user:, client_key:)
-                .bulk_move(entry_ids: [moved.id, skipped.id], project: target, check: ->(_entries) { },
-                           expected_generation: 2)
-
-      expect(retried.written).to be(true)
-      expect(timekeeping_row_counts).to eq(rows_before)
-      expect([moved.reload, skipped.reload].map(&:project_id)).to eq([source.id, source.id])
-    end
-  end
-
   context "more tests 33" do
     # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
     it "replays a same-values prepared create retry from the receipt Timekeeping stored for the forwarded create and refuses changed values", committed_data: true do
@@ -2583,6 +2445,8 @@ RSpec.describe Timekeeping::Gateway do
                                               idempotency_key: client_key)
       described_class.new(context:, write_client:, read_client: instance_double(Timekeeping::EntryApiClient))
                      .create(user:, project:, attributes:)
+      # The gateway names the request values in the Idempotency-Fingerprint header as 64 lowercase hex characters.
+      expect(forwarded.first.fetch(:fingerprint)).to match(/\A[0-9a-f]{64}\z/)
 
       # Stands for the receipt Timekeeping stored for that forwarded create, carried in unchanged by a rollback.
       Timekeeping::LocalOwner::Receipt.create!(
@@ -2696,6 +2560,8 @@ RSpec.describe Timekeeping::Gateway do
       retried = raw_key_retry_gateway(company:, user:, client_key:).create(user:, project:, attributes:)
 
       expect(retried.id).to eq(row["id"])
+      # The answer keeps the billing status the first body carried, not the project's changed default.
+      expect(retried.bill_status.to_s).to eq("unbilled")
       expect(timekeeping_row_counts).to eq(rows_before)
 
       expect do
@@ -2760,46 +2626,6 @@ RSpec.describe Timekeeping::Gateway do
   end
 
   context "more tests 44" do
-    it "replays a prepared create retry from a body-hash receipt Timekeeping stored before the fingerprint change and writes nothing", committed_data: true do
-      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
-      company = create(:company)
-      project = create(:project, billable: true, client: create(:client, company:))
-      user = timekeeping_member(company, "admin")
-      client_key = "carried-body-hash-create-#{SecureRandom.hex(4)}"
-      attributes = { duration: 30, work_date: Date.current, note: "carried body-hash create", bill_status: "unbilled" }
-      # Stands for the receipt Timekeeping stored for the forwarded create before this change, carried in by a
-      # rollback unchanged: keyed as the forwarded create was, fingerprinted over the wire body it received.
-      wire_body = JSON.parse(JSON.generate(Timekeeping::EntryWriteClient.create_body(user:, project:, attributes:)))
-      row = {
-        "id" => 9_300_001, "company_id" => company.id, "version" => 1, "project_id" => project.id,
-        "user_id" => user.id, "work_date" => Date.current.iso8601, "duration" => 30.0, "note" => "carried body-hash create",
-        "bill_status" => "unbilled", "review_status" => "not_required", "source" => "manual", "source_metadata" => {},
-        "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil, "external_run_id" => nil,
-        "external_session_id" => nil, "locked" => false
-      }
-      Timekeeping::LocalOwner::Receipt.create!(
-        company_id: company.id, actor_type: "user", actor_id: user.id, operation: "create ",
-        key: Timekeeping::EntryWriteClient.idempotency_key(request_id: client_key, operation: "create"),
-        fingerprint: Digest::SHA256.hexdigest(JSON.generate(wire_body)), status: 201, body: JSON.generate(row),
-        created_at: Time.current
-      )
-      context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user",
-                                              request_id: SecureRandom.uuid, idempotency_key: client_key)
-      # Doubles with no allowed methods: any forward or remote lookup fails the example.
-      gateway = described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-                                    read_client: instance_double(Timekeeping::EntryApiClient))
-      rows_before = timekeeping_row_counts
-
-      # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
-      # The retry is the same request delivered a second time; it must be answered, never refused or written again.
-      entry = gateway.create(user:, project:, attributes:)
-
-      expect(entry.id).to eq(9_300_001)
-      expect(timekeeping_row_counts).to eq(rows_before)
-    end
-  end
-
-  context "more tests 44" do
     it "a forwarded import retried under the same idempotency key raises one TimesheetEntries::Created in total, none for the replayed answer" do
       TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(owner: "timekeeping", generation: 2)
       context = Timekeeping::WriteContext.new(
@@ -2841,57 +2667,6 @@ RSpec.describe Timekeeping::Gateway do
       ])
       expect(retry_entry.id).to eq(9_300_001)
       expect(retry_events).to be_empty
-    end
-  end
-
-  context "more tests 46" do
-    it "replays a carried partial bulk move retry after a skipped entry becomes movable and writes nothing over the later edits", committed_data: true do
-      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(monolith_store: "prepared", generation: 2)
-      company = create(:company)
-      client = create(:client, company:)
-      source = create(:project, billable: true, client:)
-      target = create(:project, billable: false, client:)
-      user = timekeeping_member(company, "admin")
-      moved = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: target.id,
-                                              work_date: Date.current, duration: 30.0, note: "moved before rollback",
-                                              bill_status: "non_billable")
-      skipped = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: source.id,
-                                                work_date: Date.current, duration: 30.0, note: "skipped before rollback",
-                                                bill_status: "unbilled")
-      client_key = "carried-partial-bulk-replay-#{SecureRandom.hex(4)}"
-      # Stands for the receipt Timekeeping stored for the forwarded move of the one movable entry, carried in by a
-      # rollback: keyed over the ids it sent, holding the fingerprint the gateway named for the requested ids and
-      # project, answering each sent id.
-      Timekeeping::LocalOwner::Receipt.create!(
-        company_id: company.id, actor_type: "user", actor_id: user.id, operation: "bulk_move ",
-        key: Timekeeping::EntryWriteClient.bulk_idempotency_key(request_id: client_key, operation: "bulk_move",
-                                                                 entry_ids: [moved.id]),
-        fingerprint: TimekeepingRules::RequestFingerprint.digest(
-          { "entry_ids" => [moved.id, skipped.id].sort, "project_id" => target.id }
-        ),
-        status: 200, body: JSON.generate({ "results" => [{ "entry_id" => moved.id, "result" => "moved" }] }),
-        created_at: Time.current
-      )
-      # Later edits: the moved entry goes back, and the skipped one becomes movable.
-      moved.update_columns(project_id: source.id)
-      skipped.update_columns(bill_status: "non_billable")
-      versions_before = [moved.reload.version, skipped.reload.version]
-      context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user",
-                                              request_id: SecureRandom.uuid, idempotency_key: client_key)
-      # Doubles with no allowed methods: any forward or remote lookup fails the example.
-      gateway = described_class.new(context:, write_client: instance_double(Timekeeping::EntryWriteClient),
-                                    read_client: instance_double(Timekeeping::EntryApiClient))
-      rows_before = timekeeping_row_counts
-
-      # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
-      result = gateway.bulk_move(entry_ids: [moved.id, skipped.id], project: target, check: ->(_entries) { },
-                                 expected_generation: 2)
-
-      expect(result.refusal).to be_nil
-      expect(result.written).to be(true)
-      expect(timekeeping_row_counts).to eq(rows_before)
-      expect([moved.reload, skipped.reload].map { |entry| [entry.project_id, entry.version] })
-        .to eq([[source.id, versions_before[0]], [source.id, versions_before[1]]])
     end
   end
 
