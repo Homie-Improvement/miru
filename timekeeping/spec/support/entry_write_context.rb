@@ -28,11 +28,12 @@ RSpec.shared_context "timekeeping entry writes" do
   # An EntryCommand built as the controller builds it, for specs that drive
   # Timekeeping::EntryWriter directly.
   def build_entry_command(route, token:, body: {}, entry_id: nil, key: SecureRandom.uuid,
-                          generation: timekeeping_arrange.current_generation, if_match: nil)
+                          generation: timekeeping_arrange.current_generation, if_match: nil, fingerprint: nil)
     identity = Timekeeping::Identity.resolve(authorization: "Bearer #{token}",
                                              public_key: Timekeeping::Environment.token_public_key,
                                              service_token: provider_service_token)
-    headers = { "Idempotency-Key" => key, "Ownership-Generation" => generation.to_s, "If-Match" => if_match }.compact
+    headers = { "Idempotency-Key" => key, "Ownership-Generation" => generation.to_s, "If-Match" => if_match,
+                TimekeepingRules::RequestFingerprint::HEADER => fingerprint }.compact
     Timekeeping::EntryCommand.build(route:, identity:, bearer: token, company_id: identity.company_id,
                                     entry_id: entry_id&.to_s, headers:, raw_body: JSON.generate(body),
                                     reference_client: Timekeeping::ReferenceClient.configured)

@@ -38,6 +38,8 @@ headers:
   x_request_id: "X-Request-Id: <monolith request id>"
   # Optional, DELETE and bulk-delete only. See rules.replay_only.
   idempotency_replay: "Idempotency-Replay: only"
+  # Optional, every entry write route. See rules.named_fingerprint.
+  idempotency_fingerprint: "Idempotency-Fingerprint: <64 lowercase hex characters>"
   # Response only, on every entry write route. See rules.replayed_answer.
   idempotency_replayed: "Idempotency-Replayed: true"
 
@@ -120,6 +122,17 @@ rules:
     answer in every other way, so the header is how the caller tells them
     apart, for example to report a create only once. A provider released
     before this rule sends no header, and its replays read as first answers.
+  named_fingerprint: >-
+    A write carrying Idempotency-Fingerprint stores that value as its
+    receipt's fingerprint in place of the SHA-256 of the body as serialized.
+    The monolith gateway sends the SHA-256 of the request values the body was
+    built from, the same fingerprint its local owner stores, so a receipt
+    either owner stored answers a retry of the same request after a handoff
+    even when the built body differs. A retry matches a receipt whose
+    fingerprint equals the value it names or the SHA-256 of its body; any
+    other fingerprint answers idempotency_key_reused. A value that is not 64
+    lowercase hexadecimal characters is refused as a bad request (400) and
+    changes nothing. A write without the header is fingerprinted by its body.
   credential_in_body: >-
     A write whose body holds, anywhere, a credential the provider issued or
     holds (a user token or a service identity) answers credential_in_body and
