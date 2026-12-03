@@ -1130,7 +1130,7 @@ RSpec.describe "Timekeeping interrupted handoff: redelivery after the flip", :in
           "WHERE sent_at IS NULL AND outbox_position > $1 ORDER BY outbox_position LIMIT $2", [position, limit]
         ).values.map do |generation, outbox_position, row_json|
           { "generation" => Integer(generation), "outbox_position" => Integer(outbox_position),
-            "entry" => JSON.parse(row_json).slice(*entry_fields) }
+            "entry" => TimekeepingLiveHandoff.captured_outbox_entry(row_json, entry_fields) }
         end
       end
       source.define_singleton_method(:mark_sent) do |positions|

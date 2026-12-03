@@ -302,7 +302,7 @@ RSpec.describe "Timekeeping late replay" do
           # The shared relay code therefore delivers the new outbox rows here,
           # through a recording endpoint, from a source that reads
           # outbox_snapshots by SQL. That source is not the Timekeeping app's
-          # RelayOutboxSource: it writes timestamps and numbers as Postgres
+          # RelayOutboxSource: it writes numbers as Postgres
           # renders them, and it does not skip a held generation, so the batch
           # bytes and key can differ from the runtime relay's. What this proves
           # is that a batch the projection accepted and stored a receipt for is
@@ -314,7 +314,7 @@ RSpec.describe "Timekeeping late replay" do
               "WHERE sent_at IS NULL AND outbox_position > $1 ORDER BY outbox_position LIMIT $2", [position, limit]
             ).values.map do |row_generation, position_value, row_json|
               { "generation" => Integer(row_generation), "outbox_position" => Integer(position_value),
-                "entry" => JSON.parse(row_json).slice(*entry_fields) }
+                "entry" => TimekeepingLiveHandoff.captured_outbox_entry(row_json, entry_fields) }
             end
           end
           source.define_singleton_method(:mark_sent) do |positions|
