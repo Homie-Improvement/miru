@@ -1103,3 +1103,83 @@ RSpec.describe Invoices::ReservationBoundary do
     end
   end
 end
+
+RSpec.describe Invoices::ReservationBoundary do
+  it "in the timekeeping owner state a line naming entry id 0 is refused as not_found without any prepare request and writes nothing", owner_state: "timekeeping" do
+    invoice = create(:invoice)
+    line_item = build(:invoice_line_item, invoice:, timesheet_entry: nil)
+    line_item.timesheet_entry_id = 0
+    lines_before = InvoiceLineItem.count
+    links_before = InvoiceLineItemTimeEntry.count
+
+    # Id 0 is malformed for the Timekeeping service, so it must be refused
+    # in the monolith and never sent across to prepare.
+    expect_any_instance_of(Timekeeping::ReservationClient).not_to receive(:prepare)
+
+    refusal = nil
+    expect { line_item.save }.to raise_error(Invoices::OperationErrors::Refused) { |error| refusal = error }
+
+    expect(refusal.outcome.conflicts).to eq([{ entry_id: 0, reason: "not_found" }])
+    expect(InvoiceLineItem.count).to eq(lines_before)
+    expect(InvoiceLineItemTimeEntry.count).to eq(links_before)
+  end
+end
+
+RSpec.describe Invoices::ReservationBoundary do
+  it "in the timekeeping state refuses a negative direct entry id as not_found without asking Timekeeping to prepare it", owner_state: "timekeeping" do
+    invoice = create(:invoice)
+    line = build(:invoice_line_item, invoice:, timesheet_entry: nil)
+    line.timesheet_entry_id = -1
+
+    expect_any_instance_of(Timekeeping::ReservationClient).not_to receive(:prepare)
+    lines_before = InvoiceLineItem.count
+
+    refusal = nil
+    expect { line.save }.to raise_error(Invoices::OperationErrors::Refused) { |error| refusal = error }
+
+    expect(refusal.outcome.conflicts).to eq([{ entry_id: -1, reason: "not_found" }])
+    expect(InvoiceLineItem.count).to eq(lines_before)
+  end
+end
+
+RSpec.describe Invoices::ReservationBoundary do
+  it "in the timekeeping owner state a line linking entry id 0 is refused as not_found without any prepare request and writes nothing", owner_state: "timekeeping" do
+    invoice = create(:invoice)
+    line_item = build(:invoice_line_item, invoice:, timesheet_entry: nil)
+    line_item.linked_timesheet_entry_ids = [0]
+    lines_before = InvoiceLineItem.count
+    links_before = InvoiceLineItemTimeEntry.count
+
+    # A linked id reaches the reservation boundary by its own path, so it
+    # must be refused there as well, before any request to the service.
+    expect_any_instance_of(Timekeeping::ReservationClient).not_to receive(:prepare)
+
+    refusal = nil
+    expect { line_item.save }.to raise_error(Invoices::OperationErrors::Refused) { |error| refusal = error }
+
+    expect(refusal.outcome.conflicts.map { |conflict| conflict.fetch(:reason) }.uniq).to eq(["not_found"])
+    expect(InvoiceLineItem.count).to eq(lines_before)
+    expect(InvoiceLineItemTimeEntry.count).to eq(links_before)
+  end
+end
+
+RSpec.describe Invoices::ReservationBoundary do
+  it "timekeeping state refuses a repeated save of entry id 0 again as not_found, never as retryable, with no prepare request", owner_state: "timekeeping" do
+    company = create(:company)
+    client = create(:client, company:)
+    invoice = create(:invoice, client:)
+    line_item = build(:invoice_line_item, invoice:, timesheet_entry: nil)
+    line_item.timesheet_entry_id = 0
+
+    expect_any_instance_of(Timekeeping::ReservationClient).not_to receive(:prepare)
+
+    2.times do
+      refusal = nil
+      expect { line_item.save }.to raise_error(Invoices::OperationErrors::Refused) { |error| refusal = error }
+      expect(refusal.outcome.conflicts.map { |conflict| conflict.fetch(:reason) }.uniq).to eq(["not_found"])
+    end
+
+    expect(InvoiceLineItem.where(invoice_id: invoice.id).count).to eq(0)
+    expect(InvoiceOperationIntent.where(company_id: company.id, invoice_id: invoice.id).count).to eq(0)
+  end
+end
