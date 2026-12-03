@@ -21,10 +21,11 @@ class InvoiceLineItem < ApplicationRecord
   validates :name, :date, :rate, :quantity, presence: true
   validates :rate, numericality: { greater_than_or_equal_to: 0 }
   validates :quantity, numericality: { greater_than_or_equal_to: 0 }
-  # Manual lines keep a NULL timesheet_entry_id. Once Timekeeping owns the
-  # entries, the projection lags, so these checks would refuse an entry the
-  # relay has not delivered yet; the reservation boundary checks every added
-  # entry at commit instead, against Timekeeping's prepare answer.
+  # Manual lines keep a NULL timesheet_entry_id. Once Timekeeping or the
+  # prepared monolith owns the entries, the projection lags, so these checks
+  # would refuse an entry the relay has not delivered yet; the reservation
+  # boundary checks every added entry at commit instead, against the owner's
+  # prepare answer (Invoices::EntryReferenceCheck).
   validate :timesheet_entry_found_in_invoice_company,
     if: -> { !timesheet_entry_id.nil? && entries_checked_by_projection? }
   validate :linked_timesheet_entries_found_in_invoice_company, if: :entries_checked_by_projection?
