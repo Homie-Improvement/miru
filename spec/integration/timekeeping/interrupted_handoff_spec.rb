@@ -1186,7 +1186,7 @@ RSpec.describe "Timekeeping interrupted handoff: redelivery after the flip", :in
       expect(deliveries).not_to be_empty
       expect(deliveries.map { |delivery| delivery.fetch(:status) }).to all(eq(200))
       accepted = deliveries.first
-      batch = JSON.parse(accepted.fetch(:batch))
+      batch = accepted.fetch(:batch)
       entry_ids = batch.fetch("snapshots").map { |snapshot| snapshot.fetch("entry").fetch("id") }.uniq
       receipt = ActiveRecord::Base.uncached do
         EntrySnapshotReceipt.find_by!(company_ids: batch.fetch("snapshots").map { |snapshot| snapshot.dig("entry", "company_id") }.uniq.sort,

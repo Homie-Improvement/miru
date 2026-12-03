@@ -217,14 +217,14 @@ RSpec.describe "Timekeeping single-writer guard", type: :request, committed_data
     with_timekeeping_env(env, &block)
   end
 
-  # The company's owner, whose current workspace is the company, and two of
-  # its billable projects: entries start on the first, and the bulk case
-  # moves them to the second.
+  # The company's owner, whose current workspace is the company, its first
+  # billable project, where entries start, and a billable project the bulk
+  # case moves them to. The seed gives Copper Kettle Bakery one billable
+  # project only, so the move target is made here, under the same client.
   def guard_company_context(company)
     owner = User.with_role(:owner, company).find_by!(current_workspace_id: company.id)
-    projects = Project.kept.joins(:client).where(clients: { company_id: company.id }, billable: true).order(:id)
-    project = projects.first!
-    { company:, owner:, project:, other_project: projects.where.not(id: project.id).first! }
+    project = Project.kept.joins(:client).where(clients: { company_id: company.id }, billable: true).order(:id).first!
+    { company:, owner:, project:, other_project: create(:project, client: project.client, billable: true) }
   end
 
   def guard_web_session(user)
