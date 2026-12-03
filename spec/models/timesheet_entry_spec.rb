@@ -105,7 +105,11 @@ RSpec.describe TimesheetEntry, type: :model do
       expect(entry.errors[:agent]).to include("must exist")
     end
 
-    it "refuses to save with an agent object whose row was deleted after it was loaded" do
+    # In the timekeeping owner state the destroy asks Timekeeping to detach the
+    # agent's entries, and Timekeeping reads the agent's company from the
+    # monolith on another connection, so the rows must be committed (see
+    # docs/solutions/conventions/choose-committed-data-by-live-reference-reads-not-checkpoint-setup.md).
+    it "refuses to save with an agent object whose row was deleted after it was loaded", committed_data: true do
       cached_agent = create(:agent)
       agent_project = create(:project, client: create(:client, company: cached_agent.company))
       entry = build(:timesheet_entry, project: agent_project, user: cached_agent.user, agent: cached_agent)
