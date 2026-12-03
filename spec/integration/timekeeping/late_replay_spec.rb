@@ -49,7 +49,10 @@ RSpec.describe "Timekeeping late replay" do
            live_tenant_states(company_ids)]
         end
         # "Refusals count only as the exact per-route status and body pairs in `LiveHandoff`'s refusal tables. Anything else fails, including a 5xx or a connection error."
-        expect(capture.fetch(:verdict).call(reply)).not_to eq(:failed), "#{label} answered #{reply.status}"
+        verdict = capture.fetch(:verdict).call(reply)
+        expect(verdict).not_to eq(:failed), "#{label} answered #{reply.status}"
+        # A capture marked answered_only is a same-values retry that every owner can answer from its receipt.
+        expect(verdict).to eq(:answered_from_receipt), "#{label} was refused" if capture[:answered_only]
         company_ids.each { |id| expect(after.fetch(id)).to eq(before.fetch(id)), "#{label}: company #{id} changed" }
       end
 
@@ -251,9 +254,12 @@ RSpec.describe "Timekeeping late replay" do
         timekeeping_receipt.call(tk_web_entry_id, tk_web_create_note)
         timekeeping_receipt.call(tk_web_entry_id, tk_web_update_note)
         # "A web write accepted while Timekeeping owns, replayed unchanged through the monolith after rollback, writes nothing"
+        # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
         captures << { kind: "web create while Timekeeping owns", base_url: monolith_url, request: -> { tk_web_create },
+                      answered_only: true,
                       verdict: owner_row_verdict.call(-> { timekeeping_receipt.call(tk_web_entry_id, tk_web_create_note) }, :create) }
         captures << { kind: "web update while Timekeeping owns", base_url: monolith_url, request: -> { tk_web_update },
+                      answered_only: true,
                       verdict: owner_row_verdict.call(-> { timekeeping_receipt.call(tk_web_entry_id, tk_web_update_note) }, :update) }
 
         generation = ownership_generation.call
