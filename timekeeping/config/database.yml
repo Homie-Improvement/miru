@@ -2,9 +2,17 @@
 # `timekeeping`, not `primary`, because Rails reads DATABASE_URL for a config
 # named `primary` only, so a monolith DATABASE_URL in the same process
 # environment can never replace this connection.
+#
+# GSS encryption is off, as in the monolith's config/database.yml (#2059): on
+# Apple Silicon Macs libpq's GSS negotiation crashes a forked process with
+# SIGSEGV, so the Solid Queue supervisor's forked relay worker and dispatcher
+# die on their first connection and are replaced in a loop, and the relay
+# never delivers. The service connects over TCP with a password; nothing here
+# uses GSS.
 default: &default
   adapter: postgresql
   encoding: unicode
+  gssencmode: disable
   pool: <%= ENV.fetch("RAILS_MAX_THREADS", 3) %>
   url: <%= Timekeeping::Environment.database_url %>
 
