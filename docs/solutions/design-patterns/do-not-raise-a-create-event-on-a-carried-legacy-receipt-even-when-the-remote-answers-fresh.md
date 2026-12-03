@@ -34,6 +34,7 @@ A store's replay flag is only reliable for writes that store has seen before. Do
 In `Timekeeping::Gateway`:
 
 - `forward_create` (fresh branch) and `local_create` (the `local_call` branch) call `created_entry(..., replayed: ...)`.
+- The import exits of `Gateway#import` do the same: `import_forwarded` passes `answer.replayed`, and `local_import` passes `outcome.replayed` from its `local_call` branch. The legacy branch, `import_legacy`, saves a model whose `after_create` raises the event, so it never calls `created_entry`. Imports key by the row's idempotency key and never read a carried legacy receipt.
 - `forward_carried_create` calls `hydrate(answer.row, ...)` only. It must never call `created_entry`, because the legacy `after_create` already raised the event for this create.
 - `replay_local` hits return before any emit.
 
