@@ -141,7 +141,7 @@ RSpec.describe "Timekeeping independent restart", :integrated_runtime, :independ
         body: { "project_id" => project.id,
                 "timesheet_entry" => { "duration" => 30.0, "note" => note, "work_date" => Date.current.iso8601 } }
       })
-      expect(reply.status).to eq(200), "#{company.name}: queued create answered #{reply.status}"
+      expect(reply.status).to eq(200), "#{company.name}: queued create answered #{reply.status}: #{reply.body.to_s[0, 600]}"
       [JSON.parse(reply.body).fetch("entry").fetch("id"), note]
     end
   end
