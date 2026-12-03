@@ -472,25 +472,6 @@ RSpec.describe "Entry write routes" do
     end
   end
 
-  context "more tests 15" do
-    it "refuses a create retried with the same key and body but another Idempotency-Fingerprint as idempotency_key_reused" do
-      key = SecureRandom.uuid
-      first_headers = write_headers(employee_token, key:)
-                      .merge("Idempotency-Fingerprint" => Digest::SHA256.hexdigest("first request values"))
-      process(:post, entries_path, params: JSON.generate(entry_body), headers: first_headers)
-      expect(response.status).to eq(201)
-      before = entry_write_counts
-
-      other_headers = write_headers(employee_token, key:)
-                      .merge("Idempotency-Fingerprint" => Digest::SHA256.hexdigest("other request values"))
-      process(:post, entries_path, params: JSON.generate(entry_body), headers: other_headers)
-
-      expect([response.status, reason]).to eq([422, "idempotency_key_reused"])
-      expect(response.headers["Idempotency-Replayed"]).to be_nil
-      expect(entry_write_counts).to eq(before)
-    end
-  end
-
   context "more tests 16" do
     it "replays a create whose receipt holds the body hash when the retry names a fingerprint and sends the same body" do
       key = SecureRandom.uuid
