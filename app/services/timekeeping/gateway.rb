@@ -209,9 +209,11 @@ module Timekeeping
     # The target project is given one of two ways: project, a record the
     # caller already resolved inside the context's company, or
     # requested_project_id, the request's own value, with a block that
-    # resolves it by the caller's rule. In the legacy store a retry with the
+    # resolves it by the caller's rule. On every owner a retry with the
     # client's own key replays before the block is called, so a project
-    # archived since the first attempt does not refuse a committed update.
+    # archived since the first attempt does not refuse a committed update. A
+    # request with no stored answer under its key always resolves the project
+    # before it writes.
     # :reek:LongParameterList
     def update(entry_id:, attributes:, authorize:, project: nil, requested_project_id: nil,
                authorize_replay: authorize, expected_generation: nil, scope: :company, &resolve_project)
@@ -226,12 +228,12 @@ module Timekeeping
         carried = carried_legacy_update(entry_id:, project_id:, attributes:, authorize_replay:, scope:)
         next carried if carried
 
-        target = resolve_target.call
-        identity = update_identity(project: target, attributes:)
+        identity = update_identity(project_id:, attributes:)
         replayed = replay_committed(ownership:, owner:, operation: :update, entry_id:, identity:,
-                                    forwarded_body_for: update_body_from_answer(project: target, attributes:))
+                                    forwarded_body_for: update_body_from_answer(project_id:, attributes:))
         next replayed_update(replayed, entry_id:, authorize_replay:, scope:) if replayed
 
+        target = resolve_target.call
         found = find_authorized(ownership:, entry_id:, authorize:, scope:)
         case owner
         when :prepared then local_update(ownership:, found:, project: target, attributes:, identity:)
@@ -726,8 +728,10 @@ module Timekeeping
 
       # As normalized_update_attributes, with the answer standing in for the
       # entry: the answer's source fields are the stored ones normalized
-      # again, and normalizing twice gives what normalizing once gives.
-      def update_body_from_answer(project:, attributes:)
+      # again, and normalizing twice gives what normalizing once gives. The
+      # project is named by its id, cast as in update_identity, so the body is
+      # rebuilt before the project is resolved.
+      def update_body_from_answer(project_id:, attributes:)
         lambda do |answer|
           fields = with_source_fields(attributes) do |given|
             TimesheetEntry.normalized_source_fields(
@@ -735,8 +739,8 @@ module Timekeeping
               source_metadata: given.fetch("source_metadata", answer["source_metadata"])
             )
           end
-          as_json_value(EntryWriteClient.forwarded_fields(fields.merge("project_id" => project.id),
-                                                          actor_kind: context.actor_kind, operation: :update))
+          fields = fields.merge("project_id" => ENTRY_ID_TYPE.cast(project_id))
+          as_json_value(EntryWriteClient.forwarded_fields(fields, actor_kind: context.actor_kind, operation: :update))
         end
       end
 
@@ -754,8 +758,11 @@ module Timekeeping
         create_identity(user_id:, project:, fields:)
       end
 
-      def update_identity(project:, attributes:)
-        { "project_id" => project.id,
+      # The project is named by its id, cast as the resolved record's id would
+      # be, so a retry is matched before the project is resolved and still
+      # matches receipts stored with a resolved project.
+      def update_identity(project_id:, attributes:)
+        { "project_id" => ENTRY_ID_TYPE.cast(project_id),
           "fields" => EntryWriteClient.forwarded_fields(attributes, actor_kind: context.actor_kind, operation: :update) }
       end
 

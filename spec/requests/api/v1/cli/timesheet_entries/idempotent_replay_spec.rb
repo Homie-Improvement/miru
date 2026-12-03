@@ -80,4 +80,31 @@ RSpec.describe "Api::V1::Cli::TimesheetEntries legacy replay by Idempotency-Key"
     expect(TimesheetEntry.find(entry.id).discarded_at).to eq(discarded_at)
     expect(audit_count.call(entry)).to eq(audits_after_first)
   end
+
+  context "more tests 2", type: :request do
+  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+  it "replays a committed prepared-store CLI update retried with the same key after its project was archived" do
+    prepare_local_ownership!
+    stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: user.id, project_id: project.id,
+                                             work_date: Date.current, duration: 30.0, note: "before", bill_status: "unbilled")
+    headers = cli_auth_headers(cli_token).merge("Idempotency-Key" => "cli-prepared-update-archived-project")
+
+    send_request :patch, api_v1_cli_timesheet_entry_path(stored.id), params: cli_replay_update_params("CLI prepared edit"),
+                                                                     headers: headers
+    expect(response).to have_http_status(:ok)
+    first_answer = json_response.deep_dup
+    entry_after_first = Timekeeping::LocalEntry.find(stored.id).attributes
+    counts_after_first = timekeeping_row_counts
+
+    project.discard
+
+    send_request :patch, api_v1_cli_timesheet_entry_path(stored.id), params: cli_replay_update_params("CLI prepared edit"),
+                                                                     headers: headers
+
+    expect(response).to have_http_status(:ok)
+    expect(json_response).to eq(first_answer)
+    expect(Timekeeping::LocalEntry.find(stored.id).attributes).to eq(entry_after_first)
+    expect(timekeeping_row_counts).to eq(counts_after_first)
+  end
+  end
 end

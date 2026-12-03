@@ -216,6 +216,64 @@ RSpec.describe "Api::V1::TimesheetEntry gateway forwarded token", type: :request
       end
     end
   end
+
+  context "more tests 6", type: :request do
+  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+  it "replays a prepared-store same-key update retried after its project was archived and writes nothing again" do
+    prepare_local_ownership!
+    entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                            work_date: Date.current, duration: 30.0, note: "n", bill_status: "unbilled")
+    headers = auth_headers(admin).merge("Idempotency-Key" => "prepared-update-archived-project-1")
+    params = { project_id: project.id,
+               timesheet_entry: { duration: 45, work_date: Date.current, note: "Before archive", bill_status: :unbilled } }
+
+    send_request :patch, api_v1_timesheet_entry_path(entry.id), params:, headers: headers
+    expect(response).to have_http_status(:ok)
+    first_response = json_response.deep_dup
+    entry_after_first = entry.reload.attributes
+    counts_after_first = timekeeping_row_counts
+    requests_after_first = fake.requests.size
+
+    project.discard
+
+    send_request :patch, api_v1_timesheet_entry_path(entry.id), params:, headers: headers
+
+    expect(response).to have_http_status(:ok)
+    expect(json_response).to eq(first_response)
+    expect(entry.reload.attributes).to eq(entry_after_first)
+    expect(timekeeping_row_counts).to eq(counts_after_first)
+    expect(fake.requests.size).to eq(requests_after_first)
+  end
+  end
+
+  context "more tests 8", type: :request do
+  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+  it "replays a committed prepared-store update retried with the same Idempotency-Key after its project was archived" do
+    prepare_local_ownership!
+    stored = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                             work_date: Date.current, duration: 30.0, note: "before", bill_status: "unbilled")
+    headers = auth_headers(admin).merge("Idempotency-Key" => "prepared-update-archived-project-1")
+    params = { project_id: project.id.to_s,
+               timesheet_entry: { duration: 45, work_date: Date.current, note: "Edited before archive",
+                                  bill_status: :unbilled } }
+
+    send_request :patch, api_v1_timesheet_entry_path(stored.id), params:, headers: headers
+    expect(response).to have_http_status(:ok)
+    first_response = json_response.deep_dup
+    entry_after_first = Timekeeping::LocalEntry.find(stored.id).attributes
+    counts_after_first = timekeeping_row_counts
+
+    project.discard
+
+    send_request :patch, api_v1_timesheet_entry_path(stored.id), params:, headers: headers
+
+    expect(response).to have_http_status(:ok)
+    expect(json_response).to eq(first_response)
+    expect(Timekeeping::LocalEntry.find(stored.id).attributes).to eq(entry_after_first)
+    expect(timekeeping_row_counts).to eq(counts_after_first)
+    expect(fake.requests).to be_empty
+  end
+  end
 end
 
 RSpec.describe "Api::V1::TimesheetEntry gateway employee target", type: :request do
@@ -2630,6 +2688,94 @@ RSpec.describe "Api::V1::TimesheetEntry gateway prepared state", type: :request 
       expect(Timekeeping::LocalEntry.where(company_id: company.id)).not_to exist
       expect(WebMock).not_to have_requested(:any, /.*/)
     end
+  end
+
+  context "more tests 7", type: :request do
+  around do |example|
+    with_timekeeping_env(Timekeeping::EntryApiClient::BASE_URL_ENV, base_url) do
+      with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV, timekeeping_key_pair.to_pem) { example.run }
+    end
+  end
+
+  before do
+    route_timekeeping_to_fake(fake, base_url:)
+    prepare_local_ownership!
+    sign_in admin
+  end
+
+  # The update replay now runs before the caller's company-scoped project lookup, so the stored
+  # receipt's fingerprint is what binds a retry to the project it first named. A retry under the
+  # same key that names another company's project must be refused as a reused key: it must never
+  # replay the stored answer and never write to either company's entries.
+  it "refuses a prepared same-key update retry that names another company's project after the project was archived and writes nothing" do
+    entry = create_prepared_local_entry(note: "Before")
+    path = api_v1_timesheet_entry_path(entry.id)
+    headers = auth_headers(admin).merge("Idempotency-Key" => "prepared-archived-foreign-project-1",
+                                        "If-Match" => entry.version.to_s)
+    entry_fields = { duration: 30, work_date: Date.current, note: "Edited once", bill_status: :unbilled }
+
+    send_request :patch, path, params: { project_id: project.id, timesheet_entry: entry_fields }, headers: headers
+    expect(response).to have_http_status(:ok)
+    entry_after_first = entry.reload.attributes
+    counts_after_first = timekeeping_row_counts
+
+    project.discard
+
+    send_request :patch, path, params: { project_id: other_project.id, timesheet_entry: entry_fields }, headers: headers
+
+    expect(response).to have_http_status(:unprocessable_entity)
+    expect(json_response["reason"]).to eq("idempotency_key_reused")
+    expect(entry.reload.attributes).to eq(entry_after_first)
+    expect(entry.project_id).to eq(project.id)
+    expect(Timekeeping::LocalEntry.where(company_id: other_company.id)).not_to exist
+    expect(timekeeping_row_counts).to eq(counts_after_first)
+    expect(fake.requests).to be_empty
+  end
+  end
+
+  context "more tests 9", type: :request do
+  around do |example|
+    with_timekeeping_env(Timekeeping::EntryApiClient::BASE_URL_ENV, base_url) do
+      with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV, timekeeping_key_pair.to_pem) { example.run }
+    end
+  end
+
+  before do
+    route_timekeeping_to_fake(fake, base_url:)
+    prepare_local_ownership!
+  end
+
+  # "A prepared-store same-key update retry replays after its project was archived, and prepared and Timekeeping delete replays are authorized with authorize_replay (show?), each shown by a test."
+  # The controller's authorize_replay is show?, which still allows the employee's own entry once the
+  # edit window has closed; the delete policy refuses it by then.
+  it "replays an employee's prepared DELETE retried with the same Idempotency-Key after the edit window closed" do
+    last_editable_day = company.timesheet_edit_days.days.ago.to_date
+    entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: colleague.id, project_id: project.id,
+                                            work_date: last_editable_day, duration: 30.0, note: "Employee delete",
+                                            bill_status: "unbilled")
+    sign_in colleague
+    headers = auth_headers(colleague).merge("Idempotency-Key" => "prepared-delete-deadline-1")
+    # The first delete runs at midday, so a minute past the next midnight closes the edit window
+    # while the stored receipt is still fresh.
+    midday = Time.current.beginning_of_day + 12.hours
+
+    travel_to(midday) do
+      send_request :delete, api_v1_timesheet_entry_path(entry.id), headers: headers
+    end
+    expect(response).to have_http_status(:ok)
+    discarded_at = entry.reload.discarded_at
+    expect(discarded_at).to be_present
+    counts_after_first = timekeeping_row_counts
+
+    travel_to(midday.tomorrow.beginning_of_day + 1.minute) do
+      send_request :delete, api_v1_timesheet_entry_path(entry.id), headers: headers
+    end
+
+    expect(response).to have_http_status(:ok)
+    expect(entry.reload.discarded_at).to eq(discarded_at)
+    expect(timekeeping_row_counts).to eq(counts_after_first)
+    expect(fake.requests).to be_empty
+  end
   end
 end
 
