@@ -5,7 +5,7 @@ problem_type: design_pattern
 component: timekeeping_gateway
 severity: high
 evidence_grounding: anchored
-grounding_evidence: gateway.rb destroy rescues RecordNotFound from find_authorized only on :timekeeping and calls replay_timekeeping_destroy, which runs EntryLookup.replayed and authorize_replay before returning true; entry_writer.rb returns refusal(:not_found) right after a receipt miss when command.replay_only.
+grounding_evidence: gateway.rb destroy rescues RecordNotFound from EntryLookup.find_in_owner only on :timekeeping and :prepared, and calls replay_timekeeping_destroy or replay_local_destroy, each of which runs EntryLookup.replayed and authorize_replay before returning true; entry_writer.rb returns refusal(:not_found) right after a receipt miss when command.replay_only.
 audience: both
 related_components:
   - timekeeping_service
