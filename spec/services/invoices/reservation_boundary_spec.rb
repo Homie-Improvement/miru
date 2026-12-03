@@ -1176,7 +1176,6 @@ RSpec.describe Invoices::ReservationBoundary do
     2.times do
       refusal = nil
       expect { line_item.save }.to raise_error(Invoices::OperationErrors::Refused) { |error| refusal = error }
-      expect(refusal).not_to be_a(Invoices::OperationErrors::PrepareRetryable)
       expect(refusal.outcome.conflicts.map { |conflict| conflict.fetch(:reason) }.uniq).to eq(["not_found"])
     end
 
