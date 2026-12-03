@@ -455,6 +455,54 @@ RSpec.describe Timekeeping::LocalOwner, "who may act" do
   end
 end
 
+RSpec.describe Timekeeping::LocalOwner, "an employee's edit of a locked entry (A6)" do
+  # docs/architecture/timekeeping-soa.md section 9.4: a later employee edit
+  # "fail[s] with the locked error (A6), as today", so the prepared store
+  # answers entry_locked, which the gateway renders as the legacy 422; a
+  # policy rule that also refuses the edit still answers forbidden.
+  let(:company) { create(:company) }
+  let(:employee) { timekeeping_member(company, "employee") }
+  let(:project) { create(:project, client: create(:client, company:)) }
+  let!(:generation) { prepare_local_ownership!.generation.to_s }
+
+  def reserved_entry(work_date:)
+    Timekeeping::LocalEntry.create!(company_id: company.id, user_id: employee.id, project_id: project.id, work_date:,
+                                    duration: 60.0, bill_status: "unbilled", locked: false).tap do |entry|
+      ActiveRecord::Base.connection.execute(ActiveRecord::Base.sanitize_sql_array([
+        "INSERT INTO reservations (company_id, entry_id, invoice_id, operation_id, state, disposition, created_at) " \
+        "VALUES (?, ?, 1, gen_random_uuid(), 'committed', 'active', now())", company.id, entry.id
+      ]))
+    end
+  end
+
+  def employee_update(entry)
+    described_class.call(
+      operation: :update, company_id: company.id, generation:,
+      actor: described_class::Actor.user(user_id: employee.id, role: "employee"),
+      params: { "idempotency_key" => "locked-#{entry.id}", "entry_id" => entry.id, "body" => { "note" => "edited" } }
+    )
+  end
+
+  it "refuses the update with 422 entry_locked and changes nothing" do
+    entry = reserved_entry(work_date: Date.current)
+    before = timekeeping_row_counts
+
+    outcome = employee_update(entry)
+
+    expect([outcome.status, outcome.body]).to eq([422, { "reason" => "entry_locked" }])
+    expect(entry.reload.note).not_to eq("edited")
+    expect(timekeeping_row_counts).to eq(before)
+  end
+
+  it "refuses a locked entry outside the edit window with 403 forbidden" do
+    entry = reserved_entry(work_date: Date.current - (company.timesheet_edit_days + 1).days)
+
+    outcome = employee_update(entry)
+
+    expect([outcome.status, outcome.body]).to eq([403, { "reason" => "forbidden" }])
+  end
+end
+
 RSpec.describe Timekeeping::LocalOwner, "answers and snapshots" do
   let(:company) { create(:company) }
   let(:project) { create(:project, client: create(:client, company:)) }

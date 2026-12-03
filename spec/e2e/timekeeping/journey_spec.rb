@@ -42,15 +42,15 @@ RSpec.describe "Timekeeping AC1 journey", :integrated_runtime, :two_tenant_seed,
       handoff_keeping_money(:cutover, journeys)
       journeys.each_value { |journey| expect_stage(journey, :timekeeping) }
 
-      after_handoff_writes(journeys, "after cutover", creators: %i[web mcp], store: :timekeeping, invoice: true)
+      after_handoff_writes(journeys, "after cutover", creators: %i[web mcp], store: :timekeeping)
       handoff_keeping_money(:rollback, journeys)
       journeys.each_value { |journey| expect_stage(journey, :prepared) }
 
-      after_handoff_writes(journeys, "after rollback", creators: %i[cli], store: :prepared, invoice: false)
+      after_handoff_writes(journeys, "after rollback", creators: %i[cli], store: :prepared)
       handoff_keeping_money(:re_cutover, journeys)
       journeys.each_value { |journey| expect_stage(journey, :timekeeping) }
 
-      after_handoff_writes(journeys, "after re-cutover", creators: %i[web], store: :timekeeping, invoice: true)
+      after_handoff_writes(journeys, "after re-cutover", creators: %i[web], store: :timekeeping)
     end
   end
 
@@ -70,22 +70,14 @@ RSpec.describe "Timekeeping AC1 journey", :integrated_runtime, :two_tenant_seed,
   end
 
   # New writes after a handoff: new entries through the named clients, the
-  # first of them added to the draft when invoice is true, then the whole
-  # stage checked.
-  #
-  # After the rollback the new entry is not invoiced: the prepared monolith
-  # refuses a line naming an entry it just created ("timesheet entry not
-  # found") until the relay has projected it, because
-  # Invoices::EntryReferenceCheck checks the prepared state against the
-  # timesheet_entries projection. That step comes back with the fix.
-  def after_handoff_writes(journeys, stage, creators:, store:, invoice:)
+  # first of them added to the draft at once, before the relay has projected
+  # it (section 3.3), then the whole stage checked.
+  def after_handoff_writes(journeys, stage, creators:, store:)
     journeys.each_value do |journey|
       first, = stage_writes(journey, stage, creators:)
-      if invoice
-        journey[:draft] = journey_saved(journey.fetch(:owner), journey.fetch(:draft),
-                                        [journey_direct_line(first, journey.dig(:expected, first, :minutes))])
-        journey.fetch(:locked) << first
-      end
+      journey[:draft] = journey_saved(journey.fetch(:owner), journey.fetch(:draft),
+                                      [journey_direct_line(first, journey.dig(:expected, first, :minutes))])
+      journey.fetch(:locked) << first
       expect_stage(journey, store)
     end
   end

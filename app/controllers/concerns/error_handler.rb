@@ -17,6 +17,7 @@ module ErrorHandler
     rescue_from Timekeeping::EntryWriteClient::Conflict, with: :render_entry_version_conflict
     rescue_from Timekeeping::EntryWriteClient::Rejected, with: :render_entry_write_rejected
     rescue_from Timekeeping::EntryWriteClient::KeyReused, with: :render_idempotency_key_reused
+    rescue_from Timekeeping::EntryWriteClient::Locked, with: :render_entry_locked
     rescue_from Invoices::OperationErrors::Refused, with: :reservation_refused
     rescue_from Invoices::OperationErrors::PrepareRetryable,
                 Invoices::OperationErrors::IntentNotPending,
@@ -172,6 +173,12 @@ module ErrorHandler
 
     def render_entry_write_rejected(_exception)
       render json: { errors: I18n.t("errors.entry_write_rejected") }, status: 422
+    end
+
+    # The entry is locked and the user's primary role is employee: the same
+    # 422 the legacy model validation answers.
+    def render_entry_locked(_exception)
+      render json: { errors: TimesheetEntry::LOCKED_EDIT_MESSAGE }, status: 422
     end
 
     # The key was already used for a different request, so nothing was written.

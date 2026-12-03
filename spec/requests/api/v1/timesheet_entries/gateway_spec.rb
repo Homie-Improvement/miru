@@ -2287,7 +2287,9 @@ RSpec.describe "Api::V1::TimesheetEntry gateway reserved entry for an employee-f
     sign_in employee_first_admin
   end
 
-  it "refuses an edit of a reserved Timekeeping entry with 403 and leaves the entry unchanged" do
+  # docs/architecture/timekeeping-soa.md section 9.4: the edit fails "with the
+  # locked error (A6), as today", the 422 the legacy model validation renders.
+  it "refuses an edit of a reserved Timekeeping entry with today's 422 locked error and leaves the entry unchanged" do
     reserved_entry_id = reserved_fake.add_entry(company_id: company.id, user_id: employee_first_admin.id,
                                                 project_id: project.id, work_date: Date.current.iso8601,
                                                 note: "Reserved").fetch("id")
@@ -2302,7 +2304,8 @@ RSpec.describe "Api::V1::TimesheetEntry gateway reserved entry for an employee-f
       end
     end
 
-    expect(response).to have_http_status(:forbidden)
+    expect(response).to have_http_status(:unprocessable_content)
+    expect(response.parsed_body).to eq("errors" => TimesheetEntry::LOCKED_EDIT_MESSAGE)
     expect(reserved_fake.stored_entry(reserved_entry_id)["note"]).to eq("Reserved")
   end
 end

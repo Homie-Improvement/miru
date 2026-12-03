@@ -77,8 +77,8 @@ RSpec.describe Timekeeping::EntryDecision do
       expect(change(role: "employee", entry: entry(id: 1))).to eq(:ok)
     end
 
-    it "refuses an employee's update of a reserved entry" do
-      expect(change(role: "employee", entry: entry(id: 1, locked: true))).to eq(:forbidden)
+    it "refuses an employee's update of a reserved entry with the locked refusal" do
+      expect(change(role: "employee", entry: entry(id: 1, locked: true))).to eq(:entry_locked)
     end
 
     it "refuses any change to a billed entry" do
@@ -88,7 +88,7 @@ RSpec.describe Timekeeping::EntryDecision do
     it "decides a reserved colleague entry on the primary role, not the raised admin role" do
       reserved = entry(id: 1, user_id: 8, locked: true)
 
-      expect(change(role: "admin", primary_role: "employee", entry: reserved)).to eq(:forbidden)
+      expect(change(role: "admin", primary_role: "employee", entry: reserved)).to eq(:entry_locked)
       expect(change(role: "admin", primary_role: "employee", entry: entry(id: 1, user_id: 8))).to eq(:ok)
       expect(change(role: "admin", primary_role: "admin", entry: reserved)).to eq(:ok)
     end

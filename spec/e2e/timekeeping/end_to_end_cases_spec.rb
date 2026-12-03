@@ -9,15 +9,11 @@ require_relative "journey_support"
 # TIMEKEEPING_LIVE=1 (spec/support/timekeeping/integrated_runtime.rb).
 #
 # The L2 and L4 cases need drafts opened before the first cutover, so the one
-# example arranges those and the employee's stale entry in the legacy owner
+# example arranges those and the employee's entries in the legacy owner
 # state, records how the legacy store refuses the employee today, cuts over
-# once, and then runs every case against Timekeeping for each company.
-#
-# The employee's edit of a locked entry is not here: after cutover it is
-# refused 403 "You are not authorized to perform this action." where the
-# legacy store answers 422 "Cannot edit a locked timesheet entry. Please
-# contact admin.", which section 9.4 says must stay as today. That case comes
-# back with the fix.
+# once, and then runs every case against Timekeeping for each company. It
+# then rolls back and checks the employee's refusals again against the
+# prepared monolith, the other owner a refusal comes from.
 RSpec.describe "Timekeeping end-to-end cases (section 12.5)", :integrated_runtime, :two_tenant_seed,
                committed_data: true, owner_state: "legacy" do
   include TimekeepingJourney
@@ -47,13 +43,19 @@ RSpec.describe "Timekeeping end-to-end cases (section 12.5)", :integrated_runtim
         expect_l4_line_removal_unlocks(owner, case_set)
         expect_employee_refused_as_today(company, case_set)
       end
+
+      journey_wait_relay_drained
+      run_live_handoff(:rollback, company_ids: companies.map(&:id))
+      expect(journey_store).to eq(:prepared)
+      arranged.each { |company, case_set| expect_employee_refused_as_today(company, case_set) }
     end
   end
 
   # Before the first cutover: a draft over two entries for L2, a draft with
-  # one direct line per entry for L4, and an employee entry older than the
-  # edit window. The legacy store's refusal of the employee's edit is
-  # recorded, as the behaviour 12.5 says must hold "as today".
+  # one direct line per entry for L4, and the employee's entries: one the
+  # owner puts on a draft so it is locked, and one older than the edit window.
+  # The legacy store's refusals of the employee's two edits are recorded, as
+  # the behaviour 12.5 says must hold "as today".
   def arrange_before_cutover(company)
     owner = journey_owner(company)
     employee = journey_employee(company)
@@ -62,14 +64,21 @@ RSpec.describe "Timekeeping end-to-end cases (section 12.5)", :integrated_runtim
     l2_draft = journey_create_draft(owner, [journey_grouped_line(l2_entries, 120.0)])
     l4_draft = journey_create_draft(owner, l4_entries.map { |id| journey_direct_line(id, 60.0) })
 
+    locked = create(:timesheet_entry, user: employee.user, project: employee.project, bill_status: :unbilled,
+                                      locked: false, duration: 60, work_date: Date.current, note: "employee locked")
     stale = create(:timesheet_entry, user: employee.user, project: employee.project, bill_status: :unbilled, locked: false,
                                      duration: 60, work_date: Date.current - (company.timesheet_edit_days + 5).days,
                                      note: "employee stale")
-    today = { stale: employee_edit_refusal(employee, stale) }
-    expect(today.fetch(:stale).first).to be_between(400, 499), "#{company.name}: legacy store accepted the stale edit"
+    journey_create_draft(owner, [journey_direct_line(locked.id, 60.0)])
+    expect(journey_locked_ids(company, [locked.id, stale.id])).to eq([locked.id])
+
+    today = { locked: employee_edit_refusal(employee, locked), stale: employee_edit_refusal(employee, stale) }
+    expect(today.fetch(:locked)).to eq([422, { "errors" => TimesheetEntry::LOCKED_EDIT_MESSAGE }])
+    expect(today.fetch(:stale)).to eq([403, { "errors" => I18n.t("pundit.default") }])
 
     { owner:, employee:, l2_entries:, l4_entries:, l2_draft:, l4_draft:,
-      employee_entries: { stale: stale.id }, today:, employee_values: journey_owned(company, [stale.id]) }
+      employee_entries: { locked: locked.id, stale: stale.id }, today:,
+      employee_values: journey_owned(company, [locked.id, stale.id]) }
   end
 
   # Answers [status, parsed body] of the employee's web edit of the entry.
@@ -163,8 +172,9 @@ RSpec.describe "Timekeeping end-to-end cases (section 12.5)", :integrated_runtim
     expect(journey_locked_ids(owner.company, [removed, kept])).to eq([kept]), "#{owner.company.name}: L4"
   end
 
-  # The employee's edit of the entry outside the edit window is refused after
-  # the cutover exactly as the legacy store refused it, and changes nothing.
+  # The employee's edits of the locked entry and of the entry outside the
+  # edit window are refused exactly as the legacy store refused them, and
+  # change nothing.
   def expect_employee_refused_as_today(company, case_set)
     employee = case_set.fetch(:employee)
     case_set.fetch(:employee_entries).each do |kind, id|

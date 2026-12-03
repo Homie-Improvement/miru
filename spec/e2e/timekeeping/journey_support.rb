@@ -181,10 +181,12 @@ module TimekeepingJourney
   # error names what the report and the projection last held for them.
   def journey_wait_reported(actor, expected, absent: [])
     seen = nil
-    journey_wait("#{actor.company.name}: report shows #{expected} and not #{absent}", detail: -> { seen }) do
+    journey_wait("#{actor.company.name}: report shows #{expected} and not #{absent}",
+                 detail: -> { seen&.merge(relay: seen.fetch(:relay).call) }) do
       reported = journey_reported(actor)
       seen = { report: (expected.keys + absent).index_with { |id| reported[id]&.values_at("duration", "note") },
-               projection: journey_projection(actor.company, expected.keys + absent) }
+               projection: journey_projection(actor.company, expected.keys + absent),
+               relay: -> { journey_relay_state(actor.company, expected.keys + absent) } }
       expected.all? do |id, values|
         reported[id] && Float(reported[id].fetch("duration")) == values.fetch(:minutes) &&
           reported[id].fetch("note") == values.fetch(:note)
@@ -192,9 +194,43 @@ module TimekeepingJourney
     end
   end
 
+  # What Timekeeping's relay holds for the entries, for a timeout message:
+  # each outbox row's position, generation and whether it was sent, the
+  # relay's session lock, its failed jobs and both owners' generations.
+  def journey_relay_state(company, ids)
+    TimekeepingLiveHandoff.with_timekeeping_database do |connection|
+      ids_array = PG::TextEncoder::Array.new.encode(ids.map { |id| Integer(id) })
+      { outbox: connection.exec_params(
+          "SELECT id, outbox_position, generation, sent_at IS NOT NULL AS sent FROM outbox_snapshots " \
+          "WHERE company_id = $1 AND id = ANY($2::bigint[]) ORDER BY outbox_position", [company.id, ids_array]
+        ).values,
+        unsent_total: connection.exec("SELECT count(*) FROM outbox_snapshots WHERE sent_at IS NULL").getvalue(0, 0),
+        relay_lock_held: connection.exec(
+          "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = #{LiveHandoff::TIMEKEEPING_RELAY_LOCK_KEY} AND granted"
+        ).getvalue(0, 0),
+        failed_jobs: connection.exec("SELECT left(error, 300) FROM solid_queue_failed_executions ORDER BY id DESC LIMIT 2").values,
+        recent_jobs: connection.exec("SELECT class_name, finished_at FROM solid_queue_jobs ORDER BY id DESC LIMIT 3").values,
+        timekeeping_generation: connection.exec("SELECT * FROM admission LIMIT 1").to_a,
+        monolith_ownership: TimekeepingOwnership.uncached { TimekeepingOwnership.current.slice(:owner, :generation, :handoff_step) } }
+    end
+  rescue StandardError => e
+    { relay_state_unreadable: "#{e.class}: #{e.message[0, 200]}" }
+  end
+
   def journey_projection(company, ids)
     journey_monolith_rows(JOURNEY_LEGACY_SQL, company, ids).to_h do |row|
       [Integer(row.fetch("id")), [Float(row.fetch("duration")), row.fetch("note"), row.fetch("locked")]]
+    end
+  end
+
+  # Waits until Timekeeping's relay has sent every outbox snapshot written so
+  # far, so a handoff out of Timekeeping starts as an operator would start it.
+  def journey_wait_relay_drained
+    journey_wait("Timekeeping outbox drained") do
+      TimekeepingLiveHandoff.with_timekeeping_database do |connection|
+        through = connection.exec("SELECT COALESCE(MAX(outbox_position), 0) FROM outbox_snapshots").getvalue(0, 0)
+        TimekeepingLiveHandoff.unsent_outbox_positions(connection, through: Integer(through)).empty?
+      end
     end
   end
 

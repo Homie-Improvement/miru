@@ -164,13 +164,13 @@ RSpec.describe Timekeeping::EntryWriter do
       described_class.new.call(build_entry_command(route, token: raised_admin_token(primary_role:), **options))
     end
 
-    it "refuses an update of a colleague's reserved entry and leaves it unchanged" do
+    it "refuses an update of a colleague's reserved entry with 422 entry_locked and leaves it unchanged" do
       reserved = colleague_entry(reserved: true)
       before = entry_write_counts
 
       outcome = raised_admin_call(:update, primary_role: "employee", entry_id: reserved, body: { "duration" => 5.0 })
 
-      expect([outcome.status, JSON.parse(outcome.body)]).to eq([403, { "reason" => "forbidden" }])
+      expect([outcome.status, JSON.parse(outcome.body)]).to eq([422, { "reason" => "entry_locked" }])
       expect(entry_write_counts).to eq(before)
       expect(Entry.find(reserved).attributes).to include("duration" => 90.0, "version" => 1)
     end

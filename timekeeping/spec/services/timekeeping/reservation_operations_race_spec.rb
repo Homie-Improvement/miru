@@ -170,7 +170,10 @@ RSpec.describe Timekeeping::ReservationOperations, "under concurrent requests" d
       race_request(:prepare, operation_id: SecureRandom.uuid, entry_ids: [entry_id]), hold_at: :rows_locked
     ) { Timekeeping::EntryWriter.new.call(update) }
 
-    expect([prepared.status, updated.status]).to eq([200, 403])
+    # docs/architecture/timekeeping-soa.md section 9.4: it fails "with the
+    # locked error (A6), as today".
+    expect([prepared.status, updated.status]).to eq([200, 422])
+    expect(JSON.parse(updated.body)).to eq("reason" => "entry_locked")
     entry = Entry.find(entry_id)
     expect(entry.duration).to eq(seeded.duration)
     # Only the prepare's locked flip shows: the refused update adds no

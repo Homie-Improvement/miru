@@ -186,7 +186,8 @@ RSpec.describe Timekeeping::LocalOwner, "with competing writers", committed_data
     expect(blocked).to be(true), "the update never waited on the reservation insert's lock on the entry row"
     reservation.join(5)
     outcome = update.join(5)&.value
-    expect([outcome&.status, outcome&.body]).to eq([403, { "reason" => "forbidden" }])
+    # Section 9.4: the waiting edit fails "with the locked error (A6), as today".
+    expect([outcome&.status, outcome&.body]).to eq([422, { "reason" => "entry_locked" }])
     expect(entry.reload.attributes).to eq(before)
     expect(Timekeeping::LocalEntry.with_reserved.find(entry.id).reserved).to be(true)
     expect(committed_row_count("entry_audits")).to eq(0)

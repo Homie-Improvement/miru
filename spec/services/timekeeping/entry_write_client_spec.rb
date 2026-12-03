@@ -1019,6 +1019,15 @@ RSpec.describe Timekeeping::EntryWriteClient, "refusal mapping" do
     expect(failed).to be_a(Timekeeping::EntryWriteClient::Error)
     expect(failed.message).to eq("Timekeeping entry create answered 500")
   end
+
+  it "maps 422 entry_locked to Locked, which renders the legacy locked error, and keeps 403 forbidden as Forbidden" do
+    locked = described_class.refusal_error(operation: "update", status: 422, reason: "entry_locked")
+    forbidden = described_class.refusal_error(operation: "update", status: 403, reason: "forbidden")
+
+    expect(locked).to be_a(Timekeeping::EntryWriteClient::Locked)
+    expect(forbidden).to be_a(Timekeeping::EntryWriteClient::Forbidden)
+    expect(forbidden).not_to be_a(Timekeeping::EntryWriteClient::Locked)
+  end
 end
 
 RSpec.describe Timekeeping::EntryWriteClient, "client idempotency key" do
