@@ -1164,8 +1164,7 @@ RSpec.describe Invoices::ReservationBoundary do
 end
 
 RSpec.describe Invoices::ReservationBoundary do
-  it "timekeeping state refuses a repeated save of entry id 0 again as not_found, never as retryable, with no prepare request" do
-    TimekeepingOwnerState.apply!("timekeeping")
+  it "timekeeping state refuses a repeated save of entry id 0 again as not_found, never as retryable, with no prepare request", owner_state: "timekeeping" do
     company = create(:company)
     client = create(:client, company:)
     invoice = create(:invoice, client:)
