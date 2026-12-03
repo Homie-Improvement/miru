@@ -331,7 +331,7 @@ module Timekeeping
       end
 
       def fingerprint
-        Digest::SHA256.hexdigest(JSON.generate(identity.nil? ? body : identity))
+        TimekeepingRules::RequestFingerprint.digest(identity.nil? ? body : identity)
       end
 
       def target_id

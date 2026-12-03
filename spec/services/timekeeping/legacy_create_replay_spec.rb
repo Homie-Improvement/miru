@@ -82,4 +82,16 @@ RSpec.describe Timekeeping::LegacyCreateReplay do
     expect(described_class.forwarded_fingerprint(spaced)).to eq(expected)
     expect(described_class.forwarded_fingerprint(reordered)).not_to eq(expected)
   end
+
+  # Receipts already stored hold these digests, so routing both fingerprints
+  # through the shared rule must not change a single byte of either.
+  it "fingerprint and forwarded_fingerprint keep the digests of the exact serialized request values and wire body" do
+    identity = { "user_id" => 7, "project_id" => 3, "fields" => { "duration" => 30, "note" => "Timer" } }
+    wire_body = '{"duration":30.0,"note":"Timer","project_id":3,"user_id":7}'
+
+    expect(described_class.fingerprint(identity))
+      .to eq(Digest::SHA256.hexdigest('{"user_id":7,"project_id":3,"fields":{"duration":30,"note":"Timer"}}'))
+    expect(described_class.forwarded_fingerprint(wire_body)).to eq(Digest::SHA256.hexdigest(wire_body))
+    expect(described_class.fingerprint(identity)).to eq(TimekeepingRules::RequestFingerprint.digest(identity))
+  end
 end

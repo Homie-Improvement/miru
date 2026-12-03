@@ -15,7 +15,7 @@ module Timekeeping
     # forwarded fields), never the saved row, because the row also holds
     # defaults read from current state that can change between attempts.
     def self.fingerprint(identity)
-      Digest::SHA256.hexdigest(JSON.generate(identity))
+      TimekeepingRules::RequestFingerprint.digest(identity)
     end
 
     # :write when no receipt exists, :replay when the receipt was stored for
@@ -30,7 +30,7 @@ module Timekeeping
     # wire_body: it hashes the body it parsed, generated again, so whitespace
     # in the text does not count and key order does.
     def self.forwarded_fingerprint(wire_body)
-      Digest::SHA256.hexdigest(JSON.generate(JSON.parse(wire_body)))
+      TimekeepingRules::RequestFingerprint.digest(JSON.parse(wire_body))
     end
 
     # The Idempotency-Key a legacy create's receipt answers to once carried
