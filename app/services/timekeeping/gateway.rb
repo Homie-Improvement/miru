@@ -257,15 +257,17 @@ module Timekeeping
     # In the prepared store, a retry with the request's own Idempotency-Key
     # replays this actor's stored answer before the lookup, which no longer
     # finds the discarded entry. After a re-cutover, a receipt the prepared
-    # store kept is replayed the same way.
+    # store kept is replayed the same way. The legacy store does the same from
+    # its own receipt.
     #
-    # The legacy store does the same from its own receipt, and authorizes the
-    # replayed entry with authorize_replay, the permission to read back a
-    # committed answer: the delete policy may refuse the entry by now, for
-    # example once its edit window has closed. It defaults to authorize. On
-    # every owner after the legacy store, a retry of a delete the legacy store
-    # committed is answered first from that store's own receipt, held to the
-    # same checks (see carried_legacy_destroy).
+    # Every replayed delete, in any store, is authorized with
+    # authorize_replay, the permission to read back a committed answer: the
+    # delete policy may refuse the entry by now, for example once its edit
+    # window has closed. It defaults to authorize. A delete that is not a
+    # replay is still held to authorize. On every owner after the legacy
+    # store, a retry of a delete the legacy store committed is answered first
+    # from that store's own receipt, held to the same checks (see
+    # carried_legacy_destroy).
     # :reek:LongParameterList
     def destroy(entry_id:, authorize:, authorize_replay: authorize, expected_generation: nil, scope: :company)
       perform(expected_generation) do |ownership, owner|
@@ -274,15 +276,15 @@ module Timekeeping
 
         replayed = replay_committed(ownership:, owner:, operation: :destroy, entry_id:, identity: {})
         if replayed
-          authorize.call(EntryLookup.replayed(context:, row: replayed, entry_id:, scope:))
+          authorize_replay.call(EntryLookup.replayed(context:, row: replayed, entry_id:, scope:))
           next true
         end
 
         found = begin
           EntryLookup.find_in_owner(ownership:, context:, entry_id:, read_client:)
         rescue ActiveRecord::RecordNotFound
-          next replay_timekeeping_destroy(ownership:, entry_id:, authorize:, scope:) if owner == :timekeeping
-          next replay_local_destroy(ownership:, entry_id:, authorize:, scope:) if owner == :prepared
+          next replay_timekeeping_destroy(ownership:, entry_id:, authorize_replay:, scope:) if owner == :timekeeping
+          next replay_local_destroy(ownership:, entry_id:, authorize_replay:, scope:) if owner == :prepared
 
           raise
         end
@@ -1282,15 +1284,15 @@ module Timekeeping
       # service that predates the replay header refuses the request's fixed
       # If-Match as a version conflict, which is answered as the same not
       # found, so every miss looks alike whatever the entry's state. The
-      # replayed entry passes the lookup's own checks and the policy before
-      # the delete is reported as done.
-      def replay_timekeeping_destroy(ownership:, entry_id:, authorize:, scope:)
+      # replayed entry passes the lookup's own checks and authorize_replay
+      # before the delete is reported as done.
+      def replay_timekeeping_destroy(ownership:, entry_id:, authorize_replay:, scope:)
         row = begin
           write_client.replay_destroy_entry(context:, generation: ownership.generation, entry_id:)
         rescue EntryWriteClient::Conflict
           raise EntryLookup.not_found
         end
-        authorize.call(EntryLookup.replayed(context:, row:, entry_id:, scope:))
+        authorize_replay.call(EntryLookup.replayed(context:, row:, entry_id:, scope:))
         true
       end
 
@@ -1299,14 +1301,14 @@ module Timekeeping
       # receipt. The local owner reads the receipt before it checks If-Match,
       # and the fixed If-Match is never a version, so a live entry is refused
       # as a version conflict instead of discarded. Every miss answers not found.
-      def replay_local_destroy(ownership:, entry_id:, authorize:, scope:)
+      def replay_local_destroy(ownership:, entry_id:, authorize_replay:, scope:)
         row = begin
           local_write(ownership:, operation: :destroy, entry_id:, if_match: EntryWriteClient::REPLAY_ONLY_IF_MATCH,
                       body: {}, identity: {}, idempotency_key: request_key(:destroy, entry_id))
         rescue EntryWriteClient::Conflict
           raise EntryLookup.not_found
         end
-        authorize.call(EntryLookup.replayed(context:, row:, entry_id:, scope:))
+        authorize_replay.call(EntryLookup.replayed(context:, row:, entry_id:, scope:))
         true
       end
 

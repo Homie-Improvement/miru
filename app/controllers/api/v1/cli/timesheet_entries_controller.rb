@@ -36,12 +36,10 @@ class Api::V1::Cli::TimesheetEntriesController < Api::V1::Cli::BaseController
 
   private
 
-    # A replayed update, or a delete replayed from a legacy-store receipt
-    # (before or after a handoff), returns a write already committed, so
-    # reading it back needs only show?: the edit policy may refuse the entry
-    # by now, such as one the edit billed or one past its edit window. The
-    # gateway's prepared and Timekeeping delete replays still check the
-    # delete policy instead.
+    # A replayed update or delete, from whichever store holds its receipt,
+    # returns a write already committed, so reading it back needs only show?:
+    # the edit policy may refuse the entry by now, such as one the edit billed
+    # or one past its edit window.
     def authorize_replayed_entry(entry)
       authorize(entry, :show?)
     end
