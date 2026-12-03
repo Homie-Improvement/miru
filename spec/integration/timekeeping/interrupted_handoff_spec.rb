@@ -92,8 +92,10 @@ RSpec.describe "Timekeeping interrupted handoff", :integrated_runtime, :inline_j
       expect(TimekeepingLiveHandoff.applied_since(receipts, baseline_id: baseline)).to eq(applied: queued, ignored: 0)
 
       # Receipt sums cannot show a wrong final row, so the projection is also
-      # compared with the outgoing Timekeeping store, company by company.
-      entry_columns = "id, note, duration::float8::text, work_date::text, project_id, user_id"
+      # compared with the outgoing Timekeeping store, company by company. Every
+      # column is read as text: Active Record's raw connection decodes integer
+      # columns, and the plain PG connection to Timekeeping does not.
+      entry_columns = "id::text, note, duration::float8::text, work_date::text, project_id::text, user_id::text"
       company_ids.each do |id|
         outgoing = TimekeepingLiveHandoff.with_timekeeping_database do |connection|
           connection.exec_params("SELECT #{entry_columns} FROM entries WHERE company_id = $1 ORDER BY id", [id]).values
