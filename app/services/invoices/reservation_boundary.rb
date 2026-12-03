@@ -142,13 +142,14 @@ module Invoices
     # such an id as a malformed request rather than as not found, so sending
     # it would turn a missing entry into a retry that can never succeed.
     #
-    # Where the monolith owns entries (the :projection source), an id the
+    # Where the legacy store owns entries (the :projection source), an id the
     # company's timesheet_entries rows do not hold is dropped, so rows
     # written before validation refused such ids do not fail a save. Where
-    # Timekeeping owns them (:prepare_response), those rows lag behind the
-    # relay, so only an id they place under another company, or under no
-    # company, is dropped; an id they do not hold yet is kept, and
-    # Timekeeping's prepare answer decides whether it is the company's.
+    # Timekeeping or the prepared monolith owns them (:prepare_response),
+    # those rows lag behind the relay, so only an id they place under another
+    # company, or under no company, is dropped; an id they do not hold yet is
+    # kept, and the owner's prepare answer decides whether it is the
+    # company's.
     module CompanyEntries
       # Every id a timesheet entry can have: the positive range of a
       # PostgreSQL bigint primary key.

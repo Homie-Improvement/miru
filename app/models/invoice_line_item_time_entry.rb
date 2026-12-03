@@ -4,9 +4,10 @@ class InvoiceLineItemTimeEntry < ApplicationRecord
   include BillingFenced
 
   belongs_to :invoice_line_item
-  # Optional because, once Timekeeping owns the entries, a link may name an
-  # entry the lagging projection does not hold yet. The reservation boundary
-  # then checks the id at commit against Timekeeping's prepare answer.
+  # Optional because, once Timekeeping or the prepared monolith owns the
+  # entries, a link may name an entry the lagging projection does not hold
+  # yet. The reservation boundary then checks the id at commit against the
+  # owner's prepare answer.
   belongs_to :timesheet_entry, optional: true
 
   validates :timesheet_entry, presence: { message: :required }, if: :entries_checked_by_projection?

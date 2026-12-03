@@ -52,6 +52,62 @@ RSpec.describe "Invoice saves under the prepared monolith owner", committed_data
   end
 end
 
+# docs/architecture/timekeeping-soa.md section 3.3: "a new entry can be invoiced
+# before the projection holds its row". After a rollback the prepared store's
+# outbox reaches timesheet_entries only through the relay (section 10.1), so a
+# line is checked against the prepared owner's prepare answer, not the
+# projection (#652).
+RSpec.describe "Invoice lines under the prepared monolith owner", committed_data: true do
+  include PreparedReservationsSpecSupport
+
+  let(:company) { create(:company) }
+  let(:client) { create(:client, company:) }
+  let(:project) { create(:project, client:, billable: true) }
+  let(:user) { create(:user, current_workspace_id: company.id) }
+  let(:draft) { create(:invoice, company:, client:) }
+
+  before do
+    create(:employment, company:, user:)
+    TimekeepingOwnership.current.update!(owner: "monolith", monolith_store: "prepared", handoff_step: nil)
+  end
+
+  def unprojected_entry_id
+    TimesheetEntry.unscoped.maximum(:id).to_i + 1_000
+  end
+
+  def reservations
+    ActiveRecord::Base.connection.select_all(ActiveRecord::Base.sanitize_sql_array(
+      ["SELECT entry_id, invoice_id, state FROM reservations WHERE company_id = ? ORDER BY entry_id", company.id]
+    )).cast_values
+  end
+
+  it "saves and reserves a direct and a grouped line naming entries the prepared store holds but the projection lacks" do
+    direct = prepared_spec_entry(company, user:, project:, id: unprojected_entry_id)
+    grouped = prepared_spec_entry(company, user:, project:, id: direct.id + 1)
+    expect(TimesheetEntry.unscoped.where(id: [direct.id, grouped.id])).to be_empty
+
+    create(:invoice_line_item, invoice: draft, timesheet_entry: nil, timesheet_entry_id: direct.id, rate: 100, quantity: 60)
+    create(:invoice_line_item, invoice: draft, timesheet_entry: nil, linked_timesheet_entry_ids: [grouped.id],
+                               rate: 100, quantity: 60)
+
+    expect(reservations).to eq([[direct.id, draft.id, "committed"], [grouped.id, draft.id, "committed"]])
+  end
+
+  it "still refuses a missing id and another company's entry as not found and reserves nothing" do
+    other_company = create(:company)
+    foreign = prepared_spec_entry(other_company, project: create(:project, client: create(:client, company: other_company)),
+                                                 id: unprojected_entry_id)
+    missing_id = foreign.id + 1
+
+    [foreign.id, missing_id].each do |entry_id|
+      line = build(:invoice_line_item, invoice: Invoice.find(draft.id), timesheet_entry: nil, timesheet_entry_id: entry_id,
+                                       rate: 100, quantity: 60)
+      expect_entry_reference_refused(line, attribute: :timesheet_entry, via: :save)
+    end
+    expect(reservations).to eq([])
+  end
+end
+
 RSpec.describe Invoices::PreparedReservations, "invoice discards under the prepared owner", committed_data: true do
   include PreparedReservationsSpecSupport
 

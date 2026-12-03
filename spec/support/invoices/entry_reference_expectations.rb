@@ -4,11 +4,11 @@
 # by the check the current entry owner runs (Invoices::EntryReferenceCheck),
 # so one example proves the refusal in every Timekeeping ownership state:
 #
-# - :projection (legacy, rollback): the model validations refuse the id with
-#   exactly one "not found" error on the attribute, as they always have;
-# - :prepare_response (timekeeping): validation no longer reads the lagging
-#   projection, so the save reaches the reservation boundary, which refuses
-#   it with a not_found conflict and rolls every row back.
+# - :projection (legacy): the model validations refuse the id with exactly
+#   one "not found" error on the attribute, as they always have;
+# - :prepare_response (timekeeping, rollback): validation no longer reads the
+#   lagging projection, so the save reaches the reservation boundary, which
+#   refuses it with a not_found conflict and rolls every row back.
 #
 # Returns what the refusal looked like (the error hash, or the conflict
 # reasons), so an example can check that a foreign id and a missing id are
