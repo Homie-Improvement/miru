@@ -92,8 +92,10 @@ RSpec.describe "Timekeeping interrupted handoff", :integrated_runtime, :inline_j
       expect(TimekeepingLiveHandoff.applied_since(receipts, baseline_id: baseline)).to eq(applied: queued, ignored: 0)
 
       # Receipt sums cannot show a wrong final row, so the projection is also
-      # compared with the outgoing Timekeeping store, company by company.
-      entry_columns = "id, note, duration::float8::text, work_date::text, project_id, user_id"
+      # compared with the outgoing Timekeeping store, company by company. Every
+      # column is read as text: Active Record's raw connection decodes integer
+      # columns, and the plain PG connection to Timekeeping does not.
+      entry_columns = "id::text, note, duration::float8::text, work_date::text, project_id::text, user_id::text"
       company_ids.each do |id|
         outgoing = TimekeepingLiveHandoff.with_timekeeping_database do |connection|
           connection.exec_params("SELECT #{entry_columns} FROM entries WHERE company_id = $1 ORDER BY id", [id]).values
@@ -1130,7 +1132,7 @@ RSpec.describe "Timekeeping interrupted handoff: redelivery after the flip", :in
           "WHERE sent_at IS NULL AND outbox_position > $1 ORDER BY outbox_position LIMIT $2", [position, limit]
         ).values.map do |generation, outbox_position, row_json|
           { "generation" => Integer(generation), "outbox_position" => Integer(outbox_position),
-            "entry" => JSON.parse(row_json).slice(*entry_fields) }
+            "entry" => TimekeepingLiveHandoff.captured_outbox_entry(row_json, entry_fields) }
         end
       end
       source.define_singleton_method(:mark_sent) do |positions|
@@ -1186,7 +1188,7 @@ RSpec.describe "Timekeeping interrupted handoff: redelivery after the flip", :in
       expect(deliveries).not_to be_empty
       expect(deliveries.map { |delivery| delivery.fetch(:status) }).to all(eq(200))
       accepted = deliveries.first
-      batch = JSON.parse(accepted.fetch(:batch))
+      batch = accepted.fetch(:batch)
       entry_ids = batch.fetch("snapshots").map { |snapshot| snapshot.fetch("entry").fetch("id") }.uniq
       receipt = ActiveRecord::Base.uncached do
         EntrySnapshotReceipt.find_by!(company_ids: batch.fetch("snapshots").map { |snapshot| snapshot.dig("entry", "company_id") }.uniq.sort,

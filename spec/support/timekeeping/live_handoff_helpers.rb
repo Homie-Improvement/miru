@@ -172,6 +172,19 @@ module TimekeepingLiveHandoff
     connection&.close
   end
 
+  # One outbox row as a relay entry, from its row_to_json text. Postgres
+  # renders a timestamp without time zone with no offset, and Time.iso8601
+  # reads such a text in the reading process's local zone, so a projection on
+  # a host outside UTC would store the time shifted. The stored values are
+  # UTC, so each timestamp is written in UTC with its offset, as
+  # Timekeeping::RelayOutboxSource writes it.
+  def captured_outbox_entry(row_json, entry_fields)
+    JSON.parse(row_json).slice(*entry_fields).to_h do |field, value|
+      timestamp = field.end_with?("_at") && value
+      [field, timestamp ? ActiveSupport::TimeZone["UTC"].parse(value).iso8601(6) : value]
+    end
+  end
+
   def unsent_outbox_positions(connection, through:)
     connection.exec_params(
       "SELECT outbox_position FROM outbox_snapshots WHERE sent_at IS NULL AND outbox_position <= $1 " \
