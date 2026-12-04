@@ -78,6 +78,27 @@ RSpec.describe "Detach-entries service command" do
     expect(AuditEvent.where(company_id: company).count).to eq(2)
     expect(OutboxSnapshot.where(company_id: company).count).to eq(2)
   end
+
+  it "stores the detach's fact_mark on its receipt and refuses a malformed one as invalid_request" do
+    company = timekeeping_arrange.company
+    service = timekeeping_arrange.service_identity(company:, name: "agent-destroy", operations: %w[detach_entries])
+    headers = { "Content-Type" => "application/json", "Authorization" => "Bearer #{service}" }
+    stub_request(:get, %r{/internal/v1/companies/#{company}/reference})
+      .to_return(status: 200, headers: { "Content-Type" => "application/json" },
+                 body: JSON.generate("company_id" => company, "edit_days" => 7, "users" => [], "projects" => [],
+                                     "missing_project_ids" => [], "agents" => [], "owned_agent_ids" => [78]))
+    marked = JSON.generate("operation_id" => SecureRandom.uuid, "generation" => timekeeping_arrange.current_generation,
+                           "fact_mark" => 42)
+    malformed = JSON.generate("operation_id" => SecureRandom.uuid,
+                              "generation" => timekeeping_arrange.current_generation, "fact_mark" => "42")
+
+    post "/v1/companies/#{company}/agents/78/detach-entries", params: malformed, headers: headers
+    expect([response.status, response.parsed_body]).to eq([400, { "reason" => "invalid_request" }])
+
+    post "/v1/companies/#{company}/agents/78/detach-entries", params: marked, headers: headers
+    expect([response.status, response.parsed_body]).to eq([200, { "detached" => 0 }])
+    expect(ServiceIdempotencyReceipt.where(company_id: company).pluck(:monolith_fact_mark)).to eq([42])
+  end
 end
 
 RSpec.describe "Mark-billed transaction" do

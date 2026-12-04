@@ -4437,7 +4437,7 @@ RSpec.describe Timekeeping::Gateway, "agent entry detach routing" do
     expect(service_client).to have_received(:detach_agent_entries).with(
       company_id: agent.company_id, agent_id: agent.id, generation: 3,
       operation_id: described_class.detach_operation_id(request_id: "req-detach-forward", agent_id: agent.id),
-      request_id: "req-detach-forward"
+      request_id: "req-detach-forward", fact_mark: kind_of(Integer)
     )
   end
 

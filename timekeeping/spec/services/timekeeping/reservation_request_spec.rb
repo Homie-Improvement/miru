@@ -76,4 +76,19 @@ RSpec.describe Timekeeping::ReservationRequest do
       expect([outcome.status, JSON.parse(outcome.body)]).to eq([422, { "reason" => "credential_in_body" }])
     end
   end
+
+  it "passes a detach's fact_mark into the command request, and nil when the body sends none" do
+    marked = build_request(:detach_entries, { "operation_id" => operation_id, "fact_mark" => 42 }, path_id: "77")
+    unmarked = build_request(:detach_entries, { "operation_id" => operation_id }, path_id: "77")
+
+    expect(marked.fact_mark).to eq(42)
+    expect(unmarked.fact_mark).to be_nil
+  end
+
+  it "refuses a detach fact_mark that is not a positive Integer as a bad request" do
+    [0, -1, "42", nil, 4.2, 2**63].each do |mark|
+      expect { build_request(:detach_entries, { "operation_id" => operation_id, "fact_mark" => mark }, path_id: "77") }
+        .to raise_error(ActionController::BadRequest), "fact_mark #{mark.inspect} was accepted"
+    end
+  end
 end

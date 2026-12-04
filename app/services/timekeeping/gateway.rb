@@ -169,10 +169,13 @@ module Timekeeping
         when :prepared
           local_detach(ownership:, agent:)
         when :timekeeping
+          # Taken only now that the agent row is locked, so any entry write
+          # facts that still list the agent carry a lower mark and Timekeeping
+          # refuses them.
           service_client.detach_agent_entries(
             company_id: agent.company_id, agent_id: agent.id, generation: ownership.generation,
             operation_id: self.class.detach_operation_id(request_id: context.request_id, agent_id: agent.id),
-            request_id: context.request_id
+            request_id: context.request_id, fact_mark: ReferenceFacts.next_fact_mark
           )
         end
       end

@@ -31,6 +31,17 @@ module Timekeeping
       new(company:, project_ids:, agent_ids:, user_ids:).write_facts
     end
 
+    # The next mark of the monolith's timekeeping_fact_marks sequence. Entry
+    # write facts and agent detaches both take theirs here, so Timekeeping
+    # can order a write's facts against a detach. Sequences ignore rollbacks,
+    # so every call gets a higher mark than any call before it, committed or
+    # not.
+    def self.next_fact_mark
+      ActiveRecord::Base.connection.select_value(
+        "SELECT nextval(pg_get_serial_sequence('timekeeping_fact_marks', 'id'))"
+      ).to_i
+    end
+
     # user_ids nil lists every employed user of the company; a list keeps only
     # those of its ids the company employs.
     def initialize(company:, project_ids:, agent_ids: [], invoice_ids: [], user_ids: nil)
@@ -60,7 +71,7 @@ module Timekeeping
     # agent always carry a lower mark than any detach of it that had not
     # begun when they were read.
     def write_facts
-      fact_mark = next_fact_mark
+      fact_mark = self.class.next_fact_mark
       listed_agents = agents(company.agents.where(id: requested_agent_ids))
       {
         edit_days: company.timesheet_edit_days,
@@ -76,14 +87,6 @@ module Timekeeping
     private
 
       attr_reader :company, :requested_project_ids, :requested_agent_ids, :requested_invoice_ids, :requested_user_ids
-
-      # Sequences ignore rollbacks, so every read gets a higher mark than any
-      # read before it, committed or not.
-      def next_fact_mark
-        ActiveRecord::Base.connection.select_value(
-          "SELECT nextval(pg_get_serial_sequence('timekeeping_fact_marks', 'id'))"
-        ).to_i
-      end
 
       def user_facts
         user_ids.map { |id| { id:, role: role_from(held_role_names_by_user_id.fetch(id, [])) } }

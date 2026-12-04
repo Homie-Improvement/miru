@@ -17,7 +17,7 @@ RSpec.describe Timekeeping::ServiceCommandClient do
     with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV, timekeeping_key_pair.to_pem) do
       described_class.new(base_url:).detach_agent_entries(
         company_id: 5, agent_id: 9, generation: fake.generation, operation_id: SecureRandom.uuid,
-        request_id: SecureRandom.uuid
+        request_id: SecureRandom.uuid, fact_mark: 1
       )
     rescue StandardError => error
       raised = error
@@ -49,7 +49,8 @@ RSpec.describe Timekeeping::ServiceCommandClient do
     with_timekeeping_service_token do |shared_token|
       with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV, timekeeping_key_pair.to_pem) do
         detached = described_class.new(base_url: detach_client_base_url).detach_agent_entries(
-          company_id:, agent_id:, generation: 1, operation_id: SecureRandom.uuid, request_id: "req-detach-1"
+          company_id:, agent_id:, generation: 1, operation_id: SecureRandom.uuid, request_id: "req-detach-1",
+          fact_mark: 1
         )
       end
       # "The forwarded call uses a token bound to the agent's company that grants only agents.detach_entries, never TIMEKEEPING_SERVICE_TOKEN"
@@ -82,7 +83,8 @@ RSpec.describe Timekeeping::ServiceCommandClient do
     with_timekeeping_env(Timekeeping::EntryApiClient::BASE_URL_ENV => base_url,
                          Timekeeping::UserToken::PRIVATE_KEY_ENV => timekeeping_key_pair.to_pem) do
       client = described_class.new
-      arguments = { company_id: 11, agent_id: 22, generation: 4, operation_id: SecureRandom.uuid, request_id: "req-1" }
+      arguments = { company_id: 11, agent_id: 22, generation: 4, operation_id: SecureRandom.uuid, request_id: "req-1",
+                    fact_mark: 1 }
 
       expect(client.detach_agent_entries(**arguments)).to eq(0)
       expect { client.detach_agent_entries(**arguments) }.to raise_error(Timekeeping::EntryWriteClient::Error)
@@ -97,7 +99,8 @@ RSpec.describe Timekeeping::ServiceCommandClient, "detach refusals" do
   def refusal_detach
     with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV, timekeeping_key_pair.to_pem) do
       described_class.new(base_url: refusal_base_url).detach_agent_entries(
-        company_id: 3, agent_id: 8, generation: 2, operation_id: "op-refusal", request_id: "req-refusal"
+        company_id: 3, agent_id: 8, generation: 2, operation_id: "op-refusal", request_id: "req-refusal",
+        fact_mark: 7
       )
     end
   end
@@ -107,7 +110,8 @@ RSpec.describe Timekeeping::ServiceCommandClient, "detach refusals" do
 
     expect(refusal_detach).to eq(1)
     expect(WebMock).to have_requested(:post, refusal_url)
-      .with(body: { operation_id: "op-refusal", generation: 2 }.to_json, headers: { "X-Request-Id" => "req-refusal" })
+      .with(body: { operation_id: "op-refusal", generation: 2, fact_mark: 7 }.to_json,
+            headers: { "X-Request-Id" => "req-refusal" })
   end
 
   it "raises StaleGeneration for a 409 stale_generation answer" do
@@ -142,7 +146,8 @@ RSpec.describe Timekeeping::ServiceCommandClient, "detach refusals" do
     with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV, nil) do
       expect do
         described_class.new(base_url: refusal_base_url).detach_agent_entries(
-          company_id: 3, agent_id: 8, generation: 2, operation_id: "op-refusal", request_id: "req-refusal"
+          company_id: 3, agent_id: 8, generation: 2, operation_id: "op-refusal", request_id: "req-refusal",
+          fact_mark: 7
         )
       end.to raise_error(Timekeeping::EntryWriteClient::Error)
     end

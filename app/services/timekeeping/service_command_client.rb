@@ -22,11 +22,15 @@ module Timekeeping
       @base_url = base_url.to_s
     end
 
-    # Returns how many entries Timekeeping detached from the agent.
-    def detach_agent_entries(company_id:, agent_id:, generation:, operation_id:, request_id:)
+    # Returns how many entries Timekeeping detached from the agent. fact_mark
+    # is the mark the caller took after locking the agent row; Timekeeping
+    # stores it as the detach marker's order against entry write facts.
+    # :reek:LongParameterList
+    def detach_agent_entries(company_id:, agent_id:, generation:, operation_id:, request_id:, fact_mark:)
       path = format(DETACH_ENTRIES_PATH, company_id:, agent_id:)
       answer = post(path, company_id:, operation: ServiceToken::DETACH_ENTRIES, request_id:,
-                          body: { "operation_id" => operation_id, "generation" => generation })
+                          body: { "operation_id" => operation_id, "generation" => generation,
+                                  "fact_mark" => fact_mark })
       detached = answer["detached"] if answer.is_a?(Hash)
       raise EntryWriteClient::Error, "Timekeeping detach-entries answer had no detached count" unless detached.is_a?(Integer)
 

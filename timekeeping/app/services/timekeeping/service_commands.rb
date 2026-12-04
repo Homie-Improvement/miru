@@ -44,8 +44,13 @@ module Timekeeping
     # target_id are Integers, operation_id is a UUID string and actor_name is
     # the verified service name. target_id is the invoice for :mark_billed
     # and the agent for :detach_entries; generation is the body's value as
-    # sent.
-    Request = Data.define(:route, :company_id, :actor_name, :target_id, :operation_id, :generation)
+    # sent. fact_mark is the monolith's mark a detach-entries carries, taken
+    # after the agent's row lock; nil when the caller sent none.
+    Request = Data.define(:route, :company_id, :actor_name, :target_id, :operation_id, :generation, :fact_mark) do
+      def initialize(fact_mark: nil, **fields)
+        super
+      end
+    end
 
     # What each command changes. lock names the target's advisory lock;
     # targets selects the company's entries the command changes; changes is
@@ -130,9 +135,21 @@ module Timekeeping
     # survived it. Every detach of an agent the company owns stores its
     # receipt, a zero-entry one included (COMMANDS owned_target_stored), so
     # this marker is never missing for the company's own agent.
-    def self.agent_detached?(company_id, agent_id, after:)
-      ServiceIdempotencyReceipt.where(company_id:, operation: operation_name(:detach_entries, agent_id))
-        .where("id > ?", after).exists?
+    #
+    # after_mark compares the monolith's fact marks instead: the write's
+    # signed fact_mark against the mark each detach took after it held the
+    # agent's row lock. A detach with a higher mark began after the write's
+    # facts were read. A receipt with no mark was stored by older code during
+    # a rollout, so its order is unknown and it refuses; receipts from before
+    # marks existed hold 0 and never refuse. Exactly one of after and
+    # after_mark is given.
+    def self.agent_detached?(company_id, agent_id, after: nil, after_mark: nil)
+      receipts = ServiceIdempotencyReceipt.where(company_id:, operation: operation_name(:detach_entries, agent_id))
+      if after_mark.nil?
+        receipts.where("id > ?", after).exists?
+      else
+        receipts.where("monolith_fact_mark IS NULL OR monolith_fact_mark > ?", after_mark).exists?
+      end
     end
 
     # The target is part of the receipt's operation, so one operation id
@@ -237,7 +254,7 @@ module Timekeeping
         ServiceIdempotencyReceipt.create!(
           company_id: request.company_id, actor_name: request.actor_name, operation: operation(request),
           key: request.operation_id, fingerprint: fingerprint(request), status: outcome.status, body: outcome.body,
-          created_at: Time.current
+          created_at: Time.current, monolith_fact_mark: request.fact_mark
         )
         checkpoint.call(:receipt_written)
       end

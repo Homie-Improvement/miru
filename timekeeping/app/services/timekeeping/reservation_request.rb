@@ -26,14 +26,15 @@ module Timekeeping
       "invoice_id" => ->(value) { id?(value) },
       "operation_id" => ->(value) { value.is_a?(String) && UUID.match?(value) },
       "disposition" => ->(value) { DISPOSITIONS.include?(value) },
-      "entries" => ->(value) { value.is_a?(Array) && value.all? { |id| id?(id) } && value.uniq.size == value.size }
+      "entries" => ->(value) { value.is_a?(Array) && value.all? { |id| id?(id) } && value.uniq.size == value.size },
+      "fact_mark" => ->(value) { id?(value) }
     }.freeze
 
     # For each route: the body fields it requires (request_fields of
-    # contracts/timekeeping/reservations.yml, less generation), the command
-    # that carries it out, and how the checked values become its request.
-    # path_id is the invoice in a mark-billed path and the agent in a detach
-    # path.
+    # contracts/timekeeping/reservations.yml, less generation), the fields it
+    # may leave out but must shape correctly when sent, the command that
+    # carries it out, and how the checked values become its request. path_id
+    # is the invoice in a mark-billed path and the agent in a detach path.
     ROUTES = {
       prepare: {
         fields: %w[invoice_id operation_id disposition entries],
@@ -65,10 +66,14 @@ module Timekeeping
         handler: ServiceCommands,
         build: ->(values) { command_request(values) }
       },
+      # fact_mark is optional so a monolith deployed before it existed can
+      # still detach. Its receipt then holds no mark, which refuses every
+      # later write naming the agent (ServiceCommands.agent_detached?).
       detach_entries: {
         fields: %w[operation_id],
+        optional_fields: %w[fact_mark],
         handler: ServiceCommands,
-        build: ->(values) { command_request(values) }
+        build: ->(values) { command_request(values, fact_mark: values[:body]["fact_mark"]) }
       }
     }.each_value { |route| route.fetch(:fields).freeze && route.freeze }.freeze
 
@@ -109,7 +114,11 @@ module Timekeeping
     end
 
     def self.check_fields!(route, body)
-      invalid = ROUTES.fetch(route).fetch(:fields).reject { |field| body.key?(field) && FIELD_SHAPES.fetch(field).call(body[field]) }
+      spec = ROUTES.fetch(route)
+      invalid = spec.fetch(:fields).reject { |field| body.key?(field) && FIELD_SHAPES.fetch(field).call(body[field]) }
+      invalid += spec.fetch(:optional_fields, []).select do |field|
+        body.key?(field) && !FIELD_SHAPES.fetch(field).call(body[field])
+      end
       raise ActionController::BadRequest, "invalid #{invalid.join(", ")}" unless invalid.empty?
     end
 
@@ -122,11 +131,11 @@ module Timekeeping
       )
     end
 
-    def self.command_request(values)
+    def self.command_request(values, fact_mark: nil)
       body = values[:body]
       ServiceCommands::Request.new(
         route: values[:route], company_id: values[:company_id], actor_name: values[:actor_name],
-        target_id: values[:target_id], operation_id: body["operation_id"], generation: body["generation"]
+        target_id: values[:target_id], operation_id: body["operation_id"], generation: body["generation"], fact_mark:
       )
     end
 

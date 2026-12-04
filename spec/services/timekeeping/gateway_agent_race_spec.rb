@@ -85,6 +85,48 @@ RSpec.describe Timekeeping::Gateway, committed_data: true do
   end
 end
 
+RSpec.describe Timekeeping::Gateway, "detach fact mark", committed_data: true do
+  it "sends a detach fact mark above the mark of every entry write token minted before the agent was locked" do
+    base_url = "http://timekeeping.test"
+    company = create(:company)
+    project = create(:project, billable: true, client: create(:client, company:))
+    user = create(:user, current_workspace_id: company.id)
+    create(:employment, company:, user:)
+    user.add_role :employee, company
+    agent = create(:agent, company:, user:, default_project: project)
+    fake = TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key)
+    fake.register_company(id: company.id, edit_days: company.timesheet_edit_days)
+    fake.register_user(id: user.id, company_id: company.id, role: "employee")
+    fake.register_project(id: project.id, company_id: company.id)
+    fake.register_agent(id: agent.id, company_id: company.id, user_id: user.id)
+    route_timekeeping_to_fake(fake, base_url:)
+    TimekeepingOwnership.current.update!(owner: "timekeeping", generation: 2, handoff_step: nil)
+    fake.generation = 2
+    context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "agent",
+                                            request_id: "req-detach-mark-create", agent:)
+
+    with_timekeeping_env(Timekeeping::EntryApiClient::BASE_URL_ENV, base_url) do
+      with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV, timekeeping_key_pair.to_pem) do
+        described_class.new(context:).create(
+          user:, project:, attributes: { duration: 30, work_date: Date.current, note: "mark create",
+                                         source: "automation", agent_id: agent.id }
+        )
+        Agent.find(agent.id).destroy!
+      end
+    end
+
+    create_request = fake.requests.find { |request| request[:method] == "POST" && request[:path].end_with?("/entries") }
+    bearer = create_request[:headers].find { |name, _value| name.to_s.casecmp?("authorization") }.last
+    write_mark = Timekeeping::UserToken.verify(bearer.to_s.delete_prefix("Bearer "),
+                                               public_key: timekeeping_key_pair.public_key).fact_mark
+    detach_request = fake.requests.find { |request| request[:path].end_with?("/detach-entries") }
+
+    expect(write_mark).to be_a(Integer)
+    expect(detach_request[:body]["fact_mark"]).to be_a(Integer)
+    expect(detach_request[:body]["fact_mark"]).to be > write_mark
+  end
+end
+
 RSpec.describe Timekeeping::Gateway, committed_data: true do
   it "refuses a forwarded agent create that waited on an agent destroy, and forwards nothing to Timekeeping" do
     base_url = "http://timekeeping.test"
