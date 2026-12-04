@@ -27,7 +27,7 @@ module TimekeepingForwardingHelpers
     fake.generation = TimekeepingOwnerState.fetch(state_name).fetch(:generation)
     fake.register_company(id: company.id, edit_days: company.timesheet_edit_days)
     users.each { |user, role| fake.register_user(id: user.id, company_id: company.id, role:) }
-    fake.register_project(id: project.id, company_id: company.id)
+    fake.register_project(id: project.id, company_id: company.id, billable: project.billable)
     route_timekeeping_to_fake(fake, base_url:)
   end
 

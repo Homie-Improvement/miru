@@ -216,6 +216,36 @@ RSpec.shared_examples "timekeeping entry API contract" do
       expect(show_entry(company, owner_token, created.fetch("id")).body.fetch("note")).to eq("Design review")
     end
 
+    it "answers an over-bound duration on update with duration_out_of_range and changes nothing" do
+      created = create_entry(company, owner_token, entry_body(project:, bill_status: "unbilled")).body
+      path = entry_path(:update, created.fetch("id"))
+
+      refused = write("PATCH", path, owner_token, { "duration" => 6_000_001.0 })
+
+      expect(refused.status).to eq(timekeeping_contract_error(:entry_api, "duration_out_of_range").fetch("status"))
+      expect(refused.body).to eq(timekeeping_contract_error(:entry_api, "duration_out_of_range").fetch("body"))
+      expect(show_entry(company, owner_token, created.fetch("id")).body)
+        .to include("duration" => 90.0, "version" => created.fetch("version"))
+
+      accepted = write("PATCH", path, owner_token, { "duration" => 6_000_000.0 })
+      expect(accepted.status).to eq(200)
+      expect(accepted.body.fetch("duration")).to eq(6_000_000.0)
+    end
+
+    it "answers an unbilled entry on a non-billable project with unbilled_non_billable_project and changes nothing" do
+      non_billable_project = timekeeping_arrange.project(company:, billable: false)
+      created = create_entry(company, owner_token, entry_body(project:, bill_status: "unbilled")).body
+
+      response = write("PATCH", entry_path(:update, created.fetch("id")), owner_token,
+                       { "project_id" => non_billable_project })
+
+      refusal = timekeeping_contract_error(:entry_api, "unbilled_non_billable_project")
+      expect(response.status).to eq(refusal.fetch("status"))
+      expect(response.body).to eq(refusal.fetch("body"))
+      expect(show_entry(company, owner_token, created.fetch("id")).body)
+        .to include("project_id" => project, "bill_status" => "unbilled", "version" => created.fetch("version"))
+    end
+
     it "discards an entry on DELETE, after which GET answers not_found" do
       entry_id = create_entry(company, owner_token, entry_body(project:)).body.fetch("id")
 

@@ -87,6 +87,9 @@ module TimekeepingContract
       duration: ->(stored) { stored },
       target_user: ->(**request) { first_match(TARGET_USER_TABLE, request) },
       agent_owner: ->(**pair) { first_match(AGENT_OWNER_TABLE, pair) },
+      # The duration bound and S3 on the values an updated entry will hold,
+      # decided by the shared rule both entry owners call.
+      entry_values: ->(**values) { TimekeepingRules::EntryRules.value_decision(**values) },
       service_access: ->(**access) { first_match(SERVICE_ACCESS_TABLE, access) },
       operation_key: ->(company_id:, actor:, operation_id:) { [company_id, actor, operation_id] },
       # Which entries a refused prepare still reserves or releases: none.
@@ -197,8 +200,9 @@ module TimekeepingContract
       @tokens.key?(credential)
     end
 
-    def add_project(company_id:)
-      next_id.tap { |id| @projects[id] = company_id }
+    # billable is the flag S3 reads for the project.
+    def add_project(company_id:, billable: true)
+      next_id.tap { |id| @projects[id] = { "company_id" => company_id, "billable" => billable } }
     end
 
     # Token-mode setup: records under the monolith's own ids, which the tokens
@@ -213,8 +217,8 @@ module TimekeepingContract
       @users[id] = { "id" => id, "company_id" => company_id, "role" => role }
     end
 
-    def register_project(id:, company_id:)
-      @projects[id] = company_id
+    def register_project(id:, company_id:, billable: true)
+      @projects[id] = { "company_id" => company_id, "billable" => billable }
     end
 
     def register_agent(id:, company_id:, user_id:)
@@ -387,7 +391,7 @@ module TimekeepingContract
       def create_entry(company_id, acting, body)
         user_id, failure = target_user(acting, body)
         return failure if failure
-        return Wire.error(@entry_contract, "not_found") unless @projects[integer(body["project_id"])] == company_id
+        return Wire.error(@entry_contract, "not_found") unless company_project?(body["project_id"], company_id)
 
         fields = entry_fields(body).merge("user_id" => user_id)
         return Wire.error(@entry_contract, "not_found") unless agent_owned?(company_id, fields)
@@ -413,14 +417,29 @@ module TimekeepingContract
 
           changes["user_id"] = user_id
         end
-        if changes.key?("project_id") && @projects[integer(changes["project_id"])] != company_id
+        if changes.key?("project_id") && !company_project?(changes["project_id"], company_id)
           return Wire.error(@entry_contract, "not_found")
         end
 
         committed = entry.merge(changes)
         return Wire.error(@entry_contract, "not_found") unless agent_owned?(company_id, committed)
 
-        respond(200, present(write_entry(committed)))
+        value_refusal(company_id, committed) || respond(200, present(write_entry(committed)))
+      end
+
+      def company_project?(project_id, company_id)
+        @projects[integer(project_id)]&.fetch("company_id") == company_id
+      end
+
+      # The duration bound and S3, checked on the values the entry holds after
+      # the write. A project the company does not hold reads as not billable,
+      # as Timekeeping reads a project listed in missing_project_ids.
+      def value_refusal(company_id, committed)
+        project_id = committed["project_id"]
+        billable = @projects.fetch(integer(project_id)).fetch("billable") if company_project?(project_id, company_id)
+        decision = @policies[:entry_values].call(duration: committed["duration"], bill_status: committed["bill_status"],
+                                                 project_billable: billable)
+        Wire.error(@entry_contract, decision.to_s) unless decision == :ok
       end
 
       # S7, checked on the agent and user the entry holds after the write, so
@@ -484,7 +503,7 @@ module TimekeepingContract
       # nothing. A skipped entry is reported as not_found, the contract having
       # no other result for it.
       def bulk_change(company_id, acting, body, action:, result:)
-        if body.key?("project_id") && @projects[integer(body["project_id"])] != company_id
+        if body.key?("project_id") && !company_project?(body["project_id"], company_id)
           return Wire.error(@entry_contract, "not_found")
         end
 

@@ -43,7 +43,8 @@ RSpec.describe "forwarded Timekeeping setup helpers" do
     expect(arrange_fake).to have_received(:register_user).twice
     expect(arrange_fake).to have_received(:register_user).with(id: arrange_actor.id, company_id: arrange_company.id, role: "admin")
     expect(arrange_fake).to have_received(:register_user).with(id: arrange_paul.id, company_id: arrange_company.id, role: "employee")
-    expect(arrange_fake).to have_received(:register_project).once.with(id: arrange_project.id, company_id: arrange_company.id)
+    expect(arrange_fake).to have_received(:register_project)
+      .once.with(id: arrange_project.id, company_id: arrange_company.id, billable: true)
     expect(self).to have_received(:route_timekeeping_to_fake).once.with(arrange_fake, base_url: FORWARDED_TIMEKEEPING_BASE_URL)
   end
 
@@ -126,7 +127,7 @@ RSpec.describe "forwarded Timekeeping setup helpers" do
     expect(arrange_fake).to have_received(:register_user)
       .once.with(id: arrange_paul.id, company_id: arrange_company.id, role: "employee")
     expect(arrange_fake).to have_received(:register_project)
-      .once.with(id: arrange_project.id, company_id: arrange_company.id)
+      .once.with(id: arrange_project.id, company_id: arrange_company.id, billable: true)
   end
 
   context "more tests 2" do

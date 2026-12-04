@@ -33,8 +33,8 @@ module TimekeepingContract
       @timekeeping.add_service(company_id: company, name:, operations:)
     end
 
-    def project(company:)
-      @timekeeping.add_project(company_id: company)
+    def project(company:, billable: true)
+      @timekeeping.add_project(company_id: company, billable:)
     end
 
     # An agent of the company that belongs to user.
