@@ -68,6 +68,14 @@ jobs:
           bundler-cache: true
           bundler: latest
 
+      # Active Storage resizes company logos through ruby-vips, which loads
+      # libvips at run time; spec/requests/companies/logo_spec.rb processes a
+      # real logo, and the runner image does not ship libvips.
+      - name: Install libvips
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvips42
+
       - name: Setup Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
