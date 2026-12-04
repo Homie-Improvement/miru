@@ -40,6 +40,14 @@ module TimekeepingRules
       :version_conflict
     end
 
+    # The duration bound and S3 on the values the entry will hold after the
+    # write: the stored values merged with the request's fields, so a change
+    # to only one of duration, bill_status or project is still judged.
+    # project_billable is the committed project's flag, nil when unknown.
+    def values(duration:, bill_status:, project_billable:)
+      EntryRules.value_decision(duration:, bill_status:, project_billable:)
+    end
+
     # A2 to A4, A6, A7 for an update or delete of one locked entry. entry: is
     # { id:, user_id:, work_date:, bill_status:, locked: }. role decides A3
     # and A4; primary_role, the user's lowest-id role in the company, decides
