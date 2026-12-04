@@ -26,7 +26,7 @@ The first version read only `URI#user`. For `postgresql://timekeeping_role@127.0
 
 ## Solution
 
-Collect every place the URL names a user: the decoded part before the host plus each `user` and `username` query value. Drop blanks, take the unique set, and raise `ConfigurationError` when more than one user remains. Only then compare the single user, falling back to the login user when none is named, as libpq does.
+Collect every place the URL names a user: the decoded part before the host plus each `user` and `username` query value. Drop blanks, take the unique set, and raise `ConfigurationError` when more than one user remains. Only then compare the single user. PR #354 fell back to the login user when none was named, as libpq does on the host. The apps now run in containers, where libpq would fall back to the image's own user instead, so `ensure_separate_database_users!` raises `ConfigurationError` when either application names no user.
 
 Do not try to copy one parser's precedence. libpq lets the query user win; Active Record keeps the user before the host. Either choice is wrong for one of the two code paths that open connections, so a URL with two users has no single correct answer.
 
