@@ -26,6 +26,15 @@ module Timekeeping
 
         ReservationOperations::InvoiceOperation.exists?(company_id:, invoice_id:)
       end
+
+      # Whether no other company holds the invoice id: the check admit runs,
+      # as the service's Timekeeping::InvoiceOwnership.not_held_by_another?
+      # does. A new invoice's save admits its entries before the invoice row
+      # commits, and admit stores nothing, so only another company's id is
+      # refused.
+      def not_held_by_another?(company_id:, invoice_id:)
+        !OwnedInvoices.held_by_others(company_id:, invoice_ids: [invoice_id]).include?(invoice_id)
+      end
     end
   end
 end

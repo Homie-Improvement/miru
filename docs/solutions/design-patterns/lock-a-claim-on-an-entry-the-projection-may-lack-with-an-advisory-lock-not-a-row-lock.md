@@ -34,7 +34,7 @@ Take a transaction-scoped Postgres advisory lock keyed on the company and the en
 `Invoices::OtherInvoiceClaimCheck.try_lock_entries` runs `SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))` with the key `"invoice_entry_claim:#{company_id}:#{entry_id}"`, once per entry, in ascending id order. Both sides take the same lock before they read claims, through `OtherInvoiceClaimCheck#conflicts`:
 
 - the draft's claim check, after the service answers its prepare;
-- `Timekeeping::ReservationClient#admit`, before it calls `Invoices::LegacyReservations.new.admit`.
+- `Timekeeping::ReservationClient#admit`, before it posts the service's `admit` route (it called `Invoices::LegacyReservations.new.admit` here before that route existed).
 
 The lock lasts until the outer invoice transaction ends. So whichever save locks first commits its line or holding before the other one reads claims. When the second save is an admit and the first save's transaction is still open, admit does not wait: it answers retryable `claim_lock_busy`, and `Invoices::ReservationBoundary.raise_unless_admitted!` rolls that save back. Once the first save has committed, an admit sees the claim and refuses with `on_another_invoice`.
 

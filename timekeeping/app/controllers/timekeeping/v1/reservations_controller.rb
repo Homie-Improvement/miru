@@ -11,6 +11,7 @@ class Timekeeping::V1::ReservationsController < ApplicationController
     "prepare" => :prepare,
     "commit" => :commit,
     "abort_operation" => :abort,
+    "admit" => :admit,
     "mark_billed" => :mark_billed,
     "detach_entries" => :detach_entries
   }.freeze
@@ -29,6 +30,7 @@ class Timekeeping::V1::ReservationsController < ApplicationController
   def prepare = run
   def commit = run
   def abort_operation = run
+  def admit = run
   def mark_billed = run
   def detach_entries = run
 

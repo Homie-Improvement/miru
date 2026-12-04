@@ -29,5 +29,16 @@ module Timekeeping
 
       InvoiceOperation.exists?(company_id:, invoice_id:)
     end
+
+    # Whether no other company holds the invoice id. A sent invoice's admit
+    # runs inside the monolith's save, before it commits, so a new invoice's
+    # row is not visible to the reference endpoint yet and no intent is
+    # written for it: the company's own claim cannot be proven then. Admit
+    # stores nothing, so refusing an id another company holds is enough.
+    # Raises ReferenceClient::Unavailable as owned? does.
+    def not_held_by_another?(company_id:, invoice_id:)
+      holders = ReferenceClient.configured.invoice_holders(company_id:, invoice_ids: [invoice_id])
+      !holders.foreign_ids.include?(invoice_id)
+    end
   end
 end

@@ -58,7 +58,8 @@ RSpec.describe "Timekeeping tenant guard", type: :request, committed_data: true 
       commit: Timekeeping::ServiceToken::RESERVATIONS_COMMIT,
       abort: Timekeeping::ServiceToken::RESERVATIONS_ABORT,
       mark_billed: Timekeeping::ServiceToken::INVOICES_MARK_BILLED,
-      detach_entries: Timekeeping::ServiceToken::DETACH_ENTRIES
+      detach_entries: Timekeeping::ServiceToken::DETACH_ENTRIES,
+      admit: Timekeeping::ServiceToken::RESERVATIONS_PREPARE
     }.freeze
   end
 

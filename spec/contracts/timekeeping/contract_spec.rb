@@ -69,6 +69,7 @@ RSpec.describe TimekeepingContract do
         "POST /v1/companies/{company_id}/reservations/prepare",
         "POST /v1/companies/{company_id}/reservations/commit",
         "POST /v1/companies/{company_id}/reservations/abort",
+        "POST /v1/companies/{company_id}/reservations/admit",
         "POST /v1/companies/{company_id}/invoices/{invoice_id}/mark-billed",
         "POST /v1/companies/{company_id}/agents/{agent_id}/detach-entries"
       )
