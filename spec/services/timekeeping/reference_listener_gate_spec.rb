@@ -1,8 +1,9 @@
+# frozen_string_literal: true
+
 require "rails_helper"
 require "rack/mock"
 
 RSpec.describe Timekeeping::ReferenceListenerGate do
-  context "more tests 2" do
   it "answers 404 not_found for user routes and other internal routes without reaching the app" do
     reached = []
     inner_app = lambda do |env|
@@ -31,9 +32,7 @@ RSpec.describe Timekeeping::ReferenceListenerGate do
     end
     expect(reached).to be_empty
   end
-  end
 
-  context "more tests 3" do
   it "keeps the service-token check on the reference read behind the gate" do
     company = create(:company)
     project = create(:project, client: create(:client, company:), billable: true)
@@ -64,9 +63,7 @@ RSpec.describe Timekeeping::ReferenceListenerGate do
       expect(response.status).to eq(401)
     end
   end
-  end
 
-  context "more tests 4" do
   it "passes a GET of the company reference route on to the app it wraps" do
     seen_paths = []
     inner_app = lambda do |env|
@@ -81,9 +78,7 @@ RSpec.describe Timekeeping::ReferenceListenerGate do
     expect(body.each.to_a.join).to eq('{"ok":true}')
     expect(seen_paths).to eq(["/internal/v1/companies/7/reference"])
   end
-  end
 
-  context "more tests 5" do
   it "answers 404 not_found for user routes, the snapshot route and a POST to the reference path without calling the app" do
     calls = 0
     inner_app = lambda do |_env|
@@ -108,9 +103,7 @@ RSpec.describe Timekeeping::ReferenceListenerGate do
     expect(answers).to eq(refused.map { |method, path| [method, path, 404, { "reason" => "not_found" }] })
     expect(calls).to eq(0)
   end
-  end
 
-  context "more tests 6" do
   # "The user token and its claims, the signing key setup, the service credential, and the fail-closed `503 reference_unavailable` stay as they are."
   it "refuses a reference read with no service token through the gate and the full Rails app" do
     listener = Rack::MockRequest.new(described_class.new(Rails.application, routes: Rails.application.routes))
@@ -122,9 +115,7 @@ RSpec.describe Timekeeping::ReferenceListenerGate do
     expect([response.status, JSON.parse(response.body)]).to eq([401, { "reason" => "unauthorized" }])
     expect([wrong_token.status, JSON.parse(wrong_token.body)]).to eq([401, { "reason" => "unauthorized" }])
   end
-  end
 
-  context "more tests 7" do
   it "refuses a non-GET method on the reference path without reaching the app" do
     reached = []
     inner = ->(env) { reached << env["REQUEST_METHOD"]; [200, { "content-type" => "application/json" }, ["{}"]] }
@@ -140,9 +131,7 @@ RSpec.describe Timekeeping::ReferenceListenerGate do
     end
     expect(reached).to be_empty
   end
-  end
 
-  context "more tests 8" do
   it "refuses user and sibling internal routes even when the reference path is smuggled into the query or a suffix" do
     reached = []
     inner = ->(env) { reached << env["PATH_INFO"]; [200, { "content-type" => "application/json" }, ["{}"]] }
@@ -161,6 +150,5 @@ RSpec.describe Timekeeping::ReferenceListenerGate do
       expect(status).to eq(404), "#{method} #{path} was let through"
     end
     expect(reached).to be_empty
-  end
   end
 end
