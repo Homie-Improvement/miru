@@ -170,7 +170,7 @@ RSpec.describe Timekeeping::LocalOwner, "credential in body" do
       expect([refused.status, refused.body]).to eq([422, { "reason" => "duration_out_of_range" }])
       expect([retried.status, retried.body]).to eq([422, { "reason" => "duration_out_of_range" }])
       expect(entry.reload.attributes).to eq(attributes_before)
-      expect(timekeeping_row_counts.except("idempotency_records")).to eq(counts_before.except("idempotency_records"))
+      expect(timekeeping_row_counts).to eq(counts_before)
 
       accepted = update.call("duration-at-bound", 6_000_000.0)
 

@@ -264,7 +264,7 @@ RSpec.describe Timekeeping::EntryWriter do
 
       expect([refused.status, JSON.parse(refused.body)]).to eq([422, { "reason" => "duration_out_of_range" }])
       expect(Entry.find(entry_id).attributes).to include("duration" => 90.0, "version" => 1)
-      expect(entry_write_counts.except(:idempotency_receipts)).to eq(before.except(:idempotency_receipts))
+      expect(entry_write_counts).to eq(before)
 
       accepted = described_class.new.call(command(:update, entry_id:, body: { "duration" => 6_000_000.0 }))
 
