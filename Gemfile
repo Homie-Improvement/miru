@@ -53,6 +53,11 @@ gem "solid_cable"
 
 # Use Active Storage variants [https://guides.rubyonrails.org/active_storage_overview.html#transforming-images]
 gem "image_processing", ">= 1.2"
+# image_processing 2.x no longer depends on ruby-vips, and Active Storage's
+# default :vips variant processor needs it. Active Storage requires it when a
+# variant is processed; requiring it at boot would make libvips mandatory for
+# every process, including ones that never touch images.
+gem "ruby-vips", "~> 2.3", require: false
 
 # Modern frontend bundling with Vite
 gem "vite_rails", "~> 3.0"
