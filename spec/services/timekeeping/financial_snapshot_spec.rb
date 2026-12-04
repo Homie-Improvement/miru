@@ -807,4 +807,142 @@ RSpec.describe Timekeeping::FinancialSnapshot do
         .to raise_error(StandardError, /\b#{invoice.id}\b/)
     end
   end
+
+  context "more tests 3" do
+    # "A totals block whose tax label, such as `New York State and Local Sales and Use Tax`, wraps onto two lines in the PDF text reads as one tax row equal to the expected row, and FinancialSnapshot.misprints reports no misprint for it."
+    it "misprints is empty for an invoice whose long tax label wraps onto two lines in the PDF text" do
+      tax_name = "New York State and Local Sales and Use Tax"
+      company = create(:company)
+      invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+      tax = create(:invoice_tax, invoice:, tax_configuration: nil, name: tax_name, calculation_method: :flat,
+        value: 8.75, amount: 8.75)
+      expect(tax.reload.name).to eq(tax_name)
+
+      wrapped_print = lambda do |rendered_invoice|
+        rows = PdfGeneration::InvoiceTotals.new(rendered_invoice).printed_rows
+        amount = rows.fetch(:tax_0).delete_prefix("#{tax_name} ")
+        lines = rows.values.flat_map do |row|
+          row == rows.fetch(:tax_0) ? ["New York State and Local #{amount}", "Sales and Use Tax"] : [row]
+        end
+        lines.join("\n")
+      end
+
+      snapshot = described_class.take(company_id: company.id, render: wrapped_print)
+      values = snapshot.fetch(:values)
+
+      expect(values).to have_key([:printed_row, invoice.id, :tax_0])
+      expect(values).to have_key([:expected_row, invoice.id, :tax_0])
+      expect(described_class.misprints(snapshot)).to eq([])
+    end
+  end
+
+  context "more tests 4" do
+    # "A wrapped label makes the invoice fail with its name; it cannot let a wrong total pass."
+    it "misprints reports only the tax row when a wrapped long tax label prints a wrong amount" do
+      tax_name = "New York State and Local Sales and Use Tax"
+      company = create(:company)
+      invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+      tax = create(:invoice_tax, invoice:, tax_configuration: nil, name: tax_name, calculation_method: :flat,
+        value: 8.75, amount: 8.75)
+      expect(tax.reload.name).to eq(tax_name)
+
+      wrong_amount_print = lambda do |rendered_invoice|
+        rows = PdfGeneration::InvoiceTotals.new(rendered_invoice).printed_rows
+        lines = rows.values.flat_map do |row|
+          row == rows.fetch(:tax_0) ? ["New York State and Local $999.99", "Sales and Use Tax"] : [row]
+        end
+        lines.join("\n")
+      end
+
+      snapshot = described_class.take(company_id: company.id, render: wrong_amount_print)
+
+      misprints = described_class.misprints(snapshot)
+      expect(misprints.map { |misprint| [misprint.invoice_id, misprint.row] }).to match_array([[invoice.id, :tax_0]])
+    end
+  end
+
+  context "more tests 5" do
+    # "A totals block whose tax label, such as `New York State and Local Sales and Use Tax`, wraps onto two lines in
+    # the PDF text reads as one tax row equal to the expected row, and FinancialSnapshot.misprints reports no misprint for it."
+    it "misprints is empty when the long tax name New York State and Local Sales and Use Tax wraps onto two PDF lines" do
+      tax_name = "New York State and Local Sales and Use Tax"
+      company = create(:company)
+      invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+      tax = create(
+        :invoice_tax, invoice:, tax_configuration: nil, name: tax_name,
+        calculation_method: :flat, value: 8.75, amount: 8.75
+      )
+      expect(tax.reload.name).to eq(tax_name)
+
+      wrapped_print = lambda do |rendered_invoice|
+        PdfGeneration::InvoiceTotals.new(rendered_invoice).printed_rows.map do |name, row|
+          next row unless name == :tax_0
+
+          amount = row.delete_prefix(tax_name).strip
+          "New York State and Local #{amount}\nSales and Use Tax"
+        end.join("\n")
+      end
+
+      snapshot = described_class.take(company_id: company.id, render: wrapped_print)
+
+      values = snapshot.fetch(:values)
+      expect(values).to have_key([:printed_row, invoice.id, :tax_0])
+      expect(values.fetch([:expected_row, invoice.id, :tax_0])).to start_with(tax_name)
+      expect(described_class.misprints(snapshot)).to eq([])
+    end
+  end
+
+  context "more tests 6" do
+    # "A wrapped label makes the invoice fail with its name; it cannot let a wrong total pass."
+    it "misprints reports only the tax row when a wrapped tax label prints a wrong amount" do
+      tax_name = "New York State and Local Sales and Use Tax"
+      company = create(:company)
+      invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+      tax = create(
+        :invoice_tax, invoice:, tax_configuration: nil, name: tax_name,
+        calculation_method: :flat, value: 8.75, amount: 8.75
+      )
+      expect(tax.reload.name).to eq(tax_name)
+
+      wrong_wrapped_print = lambda do |rendered_invoice|
+        PdfGeneration::InvoiceTotals.new(rendered_invoice).printed_rows.map do |name, row|
+          next row unless name == :tax_0
+
+          wrong_amount = row.delete_prefix(tax_name).strip.sub("8.75", "9.75")
+          "New York State and Local #{wrong_amount}\nSales and Use Tax"
+        end.join("\n")
+      end
+
+      snapshot = described_class.take(company_id: company.id, render: wrong_wrapped_print)
+
+      rows = described_class.misprints(snapshot).map { |misprint| [misprint.invoice_id, misprint.row] }
+      expect(rows).to match_array([[invoice.id, :tax_0]])
+    end
+  end
+
+  context "more tests 7" do
+    # "A wrapped label makes the invoice fail with its name; it cannot let a wrong total pass."
+    it "misprints reports only the tax row when a wrapped tax label prints a wrong amount" do
+      tax_name = "New York State and Local Sales and Use Tax"
+      company = create(:company)
+      invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+      tax = create(
+        :invoice_tax, invoice:, tax_configuration: nil, name: tax_name,
+        calculation_method: :flat, value: 8.75, amount: 8.75
+      )
+      expect(tax.reload.name).to eq(tax_name)
+
+      wrong_tax_print = lambda do |rendered_invoice|
+        rows = PdfGeneration::InvoiceTotals.new(rendered_invoice).printed_rows
+        rows.flat_map do |name, row|
+          name == :tax_0 ? ["New York State and Local $999.99", "Sales and Use Tax"] : [row]
+        end.join("\n")
+      end
+
+      snapshot = described_class.take(company_id: company.id, render: wrong_tax_print)
+
+      misprints = described_class.misprints(snapshot).select { |misprint| misprint.invoice_id == invoice.id }
+      expect(misprints.map(&:row)).to match_array([:tax_0])
+    end
+  end
 end
