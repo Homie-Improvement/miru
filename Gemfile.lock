@@ -365,6 +365,7 @@ GEM
     ferrum_pdf (3.1.0)
       actionpack (>= 6.0.0)
       ferrum (~> 0.15)
+    ffi (1.17.4-aarch64-linux-gnu)
     ffi (1.17.4-arm64-darwin)
     ffi (1.17.4-x86_64-darwin)
     ffi (1.17.4-x86_64-linux-gnu)
@@ -551,6 +552,8 @@ GEM
     netrc (0.11.0)
     nio4r (2.7.5)
     nkf (0.2.0)
+    nokogiri (1.19.7-aarch64-linux-gnu)
+      racc (~> 1.4)
     nokogiri (1.19.7-arm64-darwin)
       racc (~> 1.4)
     nokogiri (1.19.7-x86_64-darwin)
@@ -880,6 +883,7 @@ GEM
     sorbet (0.6.12982)
       sorbet-static (= 0.6.12982)
     sorbet-runtime (0.6.12982)
+    sorbet-static (0.6.12982-aarch64-linux)
     sorbet-static (0.6.12982-universal-darwin)
     sorbet-static (0.6.12982-x86_64-linux)
     sorbet-static-and-runtime (0.6.12982)
@@ -996,6 +1000,7 @@ GEM
     zeitwerk (2.8.2)
 
 PLATFORMS
+  aarch64-linux
   arm64-darwin-21
   arm64-darwin-22
   arm64-darwin-23
