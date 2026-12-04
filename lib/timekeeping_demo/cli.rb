@@ -13,7 +13,10 @@ module TimekeepingDemo
   # regression specs in every ownership state through TimekeepingDemo::Regression.
   # `up monolith` or `up timekeeping` starts one application alone, so each
   # can be stopped and started again while the other keeps running (AC4).
-  # `proof` runs every section 13 row through TimekeepingDemo::Proof.
+  # `proof` runs every section 13 row through TimekeepingDemo::Proof, and
+  # `proof <row id>`, such as `proof AC4`, runs only that row. `build` builds
+  # both applications' images through TimekeepingDemo::ImageBuilder and
+  # prints each image ID, so CI can build them before any spec starts.
   module CLI
     EX_OK = 0
     EX_FAILURE = 1
@@ -44,7 +47,7 @@ module TimekeepingDemo
     HOST_DIRECTORIES = { timekeeping: ["timekeeping/tmp"] }.freeze
     DEFAULT_PORTS = { monolith: 3000, timekeeping: 3100 }.freeze
     PORT_KEYS = { monolith: "MONOLITH_PORT", timekeeping: "TIMEKEEPING_PORT" }.freeze
-    USAGE = "usage: bin/timekeeping-demo up [monolith|timekeeping]|regression|proof"
+    USAGE = "usage: bin/timekeeping-demo up [monolith|timekeeping]|build|regression|proof [<row id>]"
     TEST_DATABASE_SUFFIX = "_test"
     RAILS_ENV_KEY = "RAILS_ENV"
     TEST_RAILS_ENV = "test"
@@ -67,6 +70,10 @@ module TimekeepingDemo
         regression(root:, caller_env:, runner: regression_runner)
       in ["proof"]
         proof(root:, caller_env:, runner: proof_runner)
+      in ["proof", String => id] if Proof.find_row(id)
+        proof(root:, caller_env:, runner: proof_runner, rows: [Proof.find_row(id)])
+      in ["build"]
+        build(root:, image_builder:, caller_env:)
       in ["up"]
         start(root:, supervisor:, image_builder:, state_dir:, caller_env:, app: nil)
       in ["up", String => name] if APPLICATIONS.key?(name)
@@ -156,12 +163,24 @@ module TimekeepingDemo
       app ? "versions-#{app}.json" : VERSIONS_FILE
     end
 
-    def proof(root:, caller_env:, runner:)
-      Proof.run(runner: runner || default_proof_runner(root:, caller_env:),
+    def proof(root:, caller_env:, runner:, rows: Proof::ROWS)
+      Proof.run(runner: runner || default_proof_runner(root:, caller_env:), rows:,
                 exists: ->(app, path) { File.exist?(File.join(application_directory(root, app), path)) })
     rescue ConfigurationError => e
       warn "timekeeping-demo: #{e.message}"
       EX_CONFIG
+    end
+
+    # Builds each application's image with the same dockerfile, target and tag
+    # that `up` builds, so a later `up` finds them in the build cache. Prints
+    # "<app> <image id>" per application and stops at the first failed build.
+    def build(root:, image_builder:, caller_env:)
+      image_builder ||= ImageBuilder.new(root:, docker_env: RuntimePlan.docker_client_env(caller_env))
+      APPLICATIONS.each_value { |app| $stdout.puts "#{app} #{image_builder.build(app)}" }
+      EX_OK
+    rescue ImageBuilder::BuildFailed => e
+      warn "timekeeping-demo: #{e.message}"
+      EX_FAILURE
     end
 
     def regression(root:, caller_env:, runner:)

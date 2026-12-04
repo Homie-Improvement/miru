@@ -157,4 +157,15 @@ RSpec.describe TimekeepingDemo::Proof do
       expect(File).to exist(File.join(directory, run.required)), "#{run.label}: #{run.required}"
     end
   end
+
+  context "more tests 2" do
+    it "find_row answers the AC4 row by its exact id and nil for an unknown, lower-case or empty id" do
+      ac4 = described_class::ROWS.find { |row| row.id == "AC4" }
+
+      expect(described_class.find_row("AC4")).to eq(ac4)
+      expect(described_class.find_row("AC9")).to be_nil
+      expect(described_class.find_row("ac4")).to be_nil
+      expect(described_class.find_row("")).to be_nil
+    end
+  end
 end

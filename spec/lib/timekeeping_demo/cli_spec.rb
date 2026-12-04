@@ -800,6 +800,24 @@ RSpec.describe TimekeepingDemo::CLI, "proof" do
     expect(described_class::USAGE).to match(/\bproof\b/)
     expect(described_class::USAGE).to include("up [monolith|timekeeping]")
   end
+
+  it "USAGE names the build command and proof with a row id" do
+    expect(described_class::USAGE).to match(/\bbuild\b/)
+    expect(described_class::USAGE).to include("proof [<row id>]")
+  end
+
+  it "proof with an unknown, lower-case or empty row id answers 64 and runs no row" do
+    ["ac4", "AC9", ""].each do |id|
+      runner = ->(_run, env:, argv:) { raise "a row ran for #{id.inspect}: #{env.size} #{argv.inspect}" }
+      status = nil
+
+      expect do
+        status = described_class.run(["proof", id], root: Rails.root.to_s, proof_runner: runner)
+      end.to output(/proof \[<row id>\]/).to_stderr.and output("").to_stdout
+
+      expect(status).to eq(described_class::EX_USAGE)
+    end
+  end
 end
 
 RSpec.describe TimekeepingDemo::CLI do
@@ -1351,5 +1369,150 @@ RSpec.describe TimekeepingDemo::CLI, "up with a dotenv file to mount" do
 
     unmounted = dotenv_mount_specs(caller_env)
     expect(unmounted.none? { |spec| spec.argv.any? { |argument| argument.include?(".env") } }).to be(true)
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  # "The section 12.3 contract suite is green after each restart, run through the AC4 row of `bin/timekeeping-demo proof` on the image runtime."
+  it "proof AC4 hands the runner only the AC4 row's runs, in order, and answers 0 when they are green" do
+    calls = []
+    runner = lambda do |run, env:, argv:|
+      next true unless argv.first == "rspec"
+
+      calls << run
+      File.write(argv[argv.index("--out") + 1],
+                 JSON.generate(summary: { example_count: 1, failure_count: 0, pending_count: 0 }))
+      env && true
+    end
+    ac4 = TimekeepingDemo::Proof::ROWS.find { |row| row.id == "AC4" }
+    status = nil
+
+    expect do
+      status = described_class.run(%w[proof AC4], root: Rails.root.to_s, proof_runner: runner)
+    end.to output(/\AAC4 .*green\n\z/).to_stdout
+
+    expect(status).to eq(0)
+    expect(calls).to eq(ac4.runs)
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  # "The contract suite fails after either restart." is one of the cases that must turn the proof red.
+  it "proof AC4 answers 1 when a contract suite fails after a restart" do
+    runner = lambda do |run, env:, argv:|
+      next true unless argv.first == "rspec"
+
+      failures = run.label == "Timekeeping contract suite" ? 1 : 0
+      File.write(argv[argv.index("--out") + 1],
+                 JSON.generate(summary: { example_count: 2, failure_count: failures, pending_count: 0 }))
+      env && failures.zero?
+    end
+    status = nil
+
+    expect do
+      status = described_class.run(%w[proof AC4], root: Rails.root.to_s, proof_runner: runner)
+    end.to output(/AC4 .*RED/).to_stdout
+
+    expect(status).to eq(1)
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  # "In the `timekeeping-runtime-live` job, build both images before the specs run"
+  it "build builds both application images and prints each application's image ID" do
+    builder = instance_double(TimekeepingDemo::ImageBuilder)
+    allow(builder).to receive(:build).with(:monolith).and_return("sha256:m")
+    allow(builder).to receive(:build).with(:timekeeping).and_return("sha256:t")
+    status = nil
+    printed = StringIO.new
+    original_stdout = $stdout
+    begin
+      $stdout = printed
+      status = described_class.run(["build"], root: Rails.root.to_s, image_builder: builder)
+    ensure
+      $stdout = original_stdout
+    end
+
+    expect(status).to eq(0)
+    expect(builder).to have_received(:build).with(:monolith).once
+    expect(builder).to have_received(:build).with(:timekeeping).once
+    expect(printed.string.lines.map(&:chomp)).to contain_exactly("monolith sha256:m", "timekeeping sha256:t")
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  # A failed image build must fail the CI step that runs it.
+  it "build answers 1 when an application's image fails to build" do
+    builder = instance_double(TimekeepingDemo::ImageBuilder)
+    allow(builder).to receive(:build).with(:monolith)
+                                     .and_raise(TimekeepingDemo::ImageBuilder::BuildFailed, "docker build failed for monolith")
+    allow(builder).to receive(:build).with(:timekeeping).and_return("sha256:t")
+    status = nil
+
+    expect do
+      status = described_class.run(["build"], root: Rails.root.to_s, image_builder: builder)
+    end.to output(/monolith/).to_stderr
+
+    expect(status).to eq(1)
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "build with an extra argument answers 64 and builds nothing" do
+    builder = instance_double(TimekeepingDemo::ImageBuilder)
+    allow(builder).to receive(:build)
+    status = nil
+
+    expect do
+      status = described_class.run(%w[build extra], root: Rails.root.to_s, image_builder: builder)
+    end.to output(/\bbuild\b/).to_stderr
+
+    expect(status).to eq(described_class::EX_USAGE)
+    expect(builder).not_to have_received(:build)
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  # "The contract suite fails after either restart." is listed among the cases that must turn the proof red.
+  it "R9: proof AC4 answers 1 when the contract suite fails after the monolith restart only" do
+    labels = []
+    restarted_monolith = false
+    runner = lambda do |run, env:, argv:|
+      next true unless argv.first == "rspec"
+
+      labels << run.label
+      restarted_monolith ||= run.label == "restart the monolith alone"
+      failing = restarted_monolith && run.label == "Timekeeping contract suite"
+      File.write(argv[argv.index("--out") + 1],
+                 JSON.generate(summary: { example_count: 1, failure_count: failing ? 1 : 0, pending_count: 0 }))
+      env && !failing
+    end
+    status = nil
+    expect do
+      status = described_class.run(%w[proof AC4], root: Rails.root.to_s, proof_runner: runner)
+    end.to output(/AC4/).to_stdout
+
+    expect(status).to eq(1)
+    expect(labels).to include("restart the monolith alone")
+    expect(labels).not_to include("money guard")
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  # "The timekeeping-runtime-live job in .github/workflows/validations.yml builds both images and runs the AC4 proof row on the container runtime, and it is green."
+  # One failed build part-way through must fail the step, not pass on the image that did build.
+  it "R11: build answers 1 when the Timekeeping image build fails after the monolith built" do
+    builder = Object.new
+    def builder.build(app)
+      raise TimekeepingDemo::ImageBuilder::BuildFailed, "docker build failed for #{app}" if app == :timekeeping
+
+      "sha256:#{'e' * 64}"
+    end
+    status = nil
+    expect do
+      status = described_class.run(["build"], root: Rails.root.to_s, image_builder: builder)
+    end.to output(/timekeeping/).to_stderr
+
+    expect(status).to eq(1)
   end
 end
