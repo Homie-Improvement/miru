@@ -25,7 +25,8 @@ module TimekeepingDemo
     # What the docker client program needs to find and reach the Docker
     # daemon. They stay in the client's own environment and are never
     # forwarded, so no host path or Ruby setting reaches a container.
-    DOCKER_CLIENT_KEYS = %w[PATH HOME DOCKER_HOST DOCKER_CONFIG DOCKER_CONTEXT XDG_RUNTIME_DIR].freeze
+    DOCKER_CLIENT_KEYS = %w[PATH HOME DOCKER_HOST DOCKER_CONFIG DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+                            XDG_RUNTIME_DIR].freeze
     DEFAULT_RAILS_ENV = "development"
     LOOPBACK = "127.0.0.1"
 
