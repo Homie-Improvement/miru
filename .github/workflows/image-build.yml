@@ -1,0 +1,103 @@
+name: Build application images
+
+# Builds both application images on every pull request, on both CPU types,
+# and checks that no local config or key from the checkout reaches either one.
+# It runs code from the pull request author, so it only reads the repository:
+# no registry login, no push, no deploy, no build cache, and no repository
+# credentials. spec/meta/image_build_workflow_spec.rb enforces those rules.
+on:
+  pull_request:
+
+# A newer push to the same pull request cancels the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.dockerfile }} on ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      # One failing leg must not cancel the others, so every broken build shows.
+      fail-fast: false
+      matrix:
+        include:
+          - dockerfile: Dockerfile
+            platform: linux/amd64
+            runner: ubuntu-24.04
+            image_root: /rails
+            image_tag: miru:ci
+          - dockerfile: Dockerfile
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            image_root: /rails
+            image_tag: miru:ci
+          - dockerfile: timekeeping/Dockerfile
+            platform: linux/amd64
+            runner: ubuntu-24.04
+            image_root: /app
+            image_tag: miru-timekeeping:ci
+          - dockerfile: timekeeping/Dockerfile
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            image_root: /app
+            image_tag: miru-timekeeping:ci
+
+    steps:
+      # The build runs code the pull request controls, so the job token is not
+      # left in .git/config where a build step could read it.
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
+        with:
+          version: v0.36.0
+          driver-opts: |
+            network=host
+            image=moby/buildkit@sha256:1f8167fcb0eca5b7126353d35299386945cbb8949cc516c592a49f80cfce4fa2
+
+      # A developer checkout can hold Bundler configs with registry credentials,
+      # keys and env files at any depth. These fake stand-ins prove the ignore
+      # files keep each kind out of both images.
+      - name: Write sentinel config, key and env files
+        run: |
+          mkdir -p .bundle config timekeeping/.bundle timekeeping/config timekeeping/credentials
+          for sentinel in .bundle/config config/master.key timekeeping/.bundle/config timekeeping/.env.local \
+            timekeeping/config/master.key timekeeping/master.key timekeeping/credentials/ci.key; do
+            echo "sentinel: must-not-reach-the-image" > "$sentinel"
+          done
+
+      - name: Build image
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          push: false
+          load: true
+          no-cache: true
+          tags: ${{ matrix.image_tag }}
+
+      # Runs as root so no unreadable directory hides a file from find, and
+      # prints only the paths it finds, never their contents.
+      - name: Check the image holds no local config, key or test hook switch
+        env:
+          IMAGE_ROOT: ${{ matrix.image_root }}
+          IMAGE_TAG: ${{ matrix.image_tag }}
+        run: |
+          docker run --rm --user root -e IMAGE_ROOT --entrypoint sh "$IMAGE_TAG" -c '
+            if [ ! -d "$IMAGE_ROOT" ]; then echo "$IMAGE_ROOT is missing from the image"; exit 1; fi
+            found=$(find "$IMAGE_ROOT" \( -path "*/.bundle/*" -o -name master.key -o -path "*/credentials/*.key" \
+              -o -name ".env*" -o -name "*.pem" \) -print)
+            if [ -n "$found" ]; then echo "Files that must not be in the image:"; echo "$found"; exit 1; fi
+            if [ -n "${TIMEKEEPING_TEST_HOOKS:-}" ]; then echo "TIMEKEEPING_TEST_HOOKS is set in the image"; exit 1; fi
+          '
