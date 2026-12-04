@@ -76,9 +76,16 @@ RSpec.describe "Companies logo", type: :request do
     it "reuses the stored logo variant when the logo is requested again" do
       company = create(:company, :with_logo)
 
-      2.times { follow_logo_representation(company) }
+      follow_logo_representation(company)
+      first_variant_blob_id = company.reload.logo.variant(resize_to_fill: [72, 72]).image.blob.id
 
+      follow_logo_representation(company)
+
+      # A unique index allows only one variant record per transformation, so
+      # the record count alone cannot show reuse; the stored blob must also be
+      # the same one, not a reprocessed replacement.
       expect(company.logo.reload.variant_records.count).to eq(1)
+      expect(company.reload.logo.variant(resize_to_fill: [72, 72]).image.blob.id).to eq(first_variant_blob_id)
     end
   end
 end
