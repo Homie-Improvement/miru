@@ -91,7 +91,6 @@ RSpec.describe IntegratedRuntime do
     end
   end
 
-  context "more tests 2" do
   it "recorded_containers reads names from the containers file and answers none when a launcher died before recording any" do
     Dir.mktmpdir("integrated-runtime-containers") do |root|
       # A launcher killed before its first container was recorded leaves no file; teardown must not fail on that.
@@ -108,7 +107,6 @@ RSpec.describe IntegratedRuntime do
       expect(described_class.recorded_containers(root).grep_v(/\Atimekeeping-demo-/)).to eq([])
       expect(File.exist?(File.join(root, TimekeepingDemo::CLI::DEFAULT_STATE_DIR, "process_groups"))).to be(false)
     end
-  end
   end
 end
 

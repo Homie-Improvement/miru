@@ -254,7 +254,6 @@ RSpec.describe TimekeepingDemo::Supervisor do
     end
   end
 
-  context "more tests 2" do
   it "records only container names in the containers file, never a value from the spec environment" do
     Dir.mktmpdir("timekeeping-demo-containers") do |dir|
       containers_path = File.join(dir, "containers")
@@ -284,38 +283,34 @@ RSpec.describe TimekeepingDemo::Supervisor do
       expect(text).not_to include("PRIVATE KEY")
     end
   end
-  end
 
-  context "more tests 3" do
   it "prepare runs the spec's own container argv after recording its container name and removing only that same-named leftover" do
-  Dir.mktmpdir("timekeeping-demo-containers") do |dir|
-    containers_path = File.join(dir, "containers")
-    seen_path = File.join(dir, "seen")
-    docker_calls = []
-    docker = lambda do |*args, **|
-      docker_calls << args.flatten.map(&:to_s)
-      true
+    Dir.mktmpdir("timekeeping-demo-containers") do |dir|
+      containers_path = File.join(dir, "containers")
+      seen_path = File.join(dir, "seen")
+      docker_calls = []
+      docker = lambda do |*args, **|
+        docker_calls << args.flatten.map(&:to_s)
+        true
+      end
+      name = "timekeeping-demo-timekeeping_prepare"
+      # Stands in for `docker run ... bin/rails db:prepare`: it copies what the
+      # containers file held at the moment it was started.
+      argv = ["sh", "-c", "cat #{containers_path} > #{seen_path}"]
+      spec = TimekeepingDemo::ProcessSpec.new(name: "timekeeping_prepare", app: :timekeeping, container: name,
+                                              argv:, env: { "PATH" => ENV.fetch("PATH") })
+
+      described_class.new(output: StringIO.new, containers_path:, docker:).prepare([spec])
+
+      # "It runs the prepare command from the spec instead of `PREPARE_COMMAND`, and it starts and stops containers by name, recorded in a containers file that replaces the process groups file."
+      expect(File.read(seen_path).lines.map(&:chomp)).to include(name)
+      # "A launcher killed abruptly leaves its containers running, so the next launch must not meet a leftover container with the same name."
+      removal = docker_calls.find { |call| call.include?("rm") && call.include?(name) }
+      expect(removal).not_to be_nil
+      expect(docker_calls.flatten.any? { |argument| argument.start_with?("timekeeping-demo-monolith") }).to be(false)
     end
-    name = "timekeeping-demo-timekeeping_prepare"
-    # Stands in for `docker run ... bin/rails db:prepare`: it copies what the
-    # containers file held at the moment it was started.
-    argv = ["sh", "-c", "cat #{containers_path} > #{seen_path}"]
-    spec = TimekeepingDemo::ProcessSpec.new(name: "timekeeping_prepare", app: :timekeeping, container: name,
-                                            argv:, env: { "PATH" => ENV.fetch("PATH") })
-
-    described_class.new(output: StringIO.new, containers_path:, docker:).prepare([spec])
-
-    # "It runs the prepare command from the spec instead of `PREPARE_COMMAND`, and it starts and stops containers by name, recorded in a containers file that replaces the process groups file."
-    expect(File.read(seen_path).lines.map(&:chomp)).to include(name)
-    # "A launcher killed abruptly leaves its containers running, so the next launch must not meet a leftover container with the same name."
-    removal = docker_calls.find { |call| call.include?("rm") && call.include?(name) }
-    expect(removal).not_to be_nil
-    expect(docker_calls.flatten.any? { |argument| argument.start_with?("timekeeping-demo-monolith") }).to be(false)
-  end
-  end
   end
 
-  context "more tests 4" do
   it "removes a leftover container of the same name before starting it, and only for this launch's own names" do
     Dir.mktmpdir("timekeeping-demo-leftover") do |dir|
       started_marker = File.join(dir, "started")
@@ -345,6 +340,5 @@ RSpec.describe TimekeepingDemo::Supervisor do
       expect(docker_calls.flat_map { |call| call[:args] }.grep(/\Atimekeeping-demo-timekeeping_/)).to eq([])
       expect(File.read(containers_path).lines.map(&:chomp)).to include("timekeeping-demo-monolith_web")
     end
-  end
   end
 end

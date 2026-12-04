@@ -1105,11 +1105,6 @@ RSpec.describe TimekeepingDemo::CLI do
   end
 end
 
-require "rails_helper"
-require "json"
-require "open3"
-require "tmpdir"
-
 RSpec.describe TimekeepingDemo::CLI do
   it "starts and records only the image ID resolved first when the demo tag is replaced later in the launch" do
     root = Rails.root.to_s
@@ -1152,11 +1147,6 @@ RSpec.describe TimekeepingDemo::CLI do
   end
 end
 
-require "rails_helper"
-require "json"
-require "open3"
-require "tmpdir"
-
 RSpec.describe TimekeepingDemo::CLI do
   it "restarting the monolith leaves the recorded Timekeeping image ID byte-identical" do
     root = Rails.root.to_s
@@ -1191,10 +1181,6 @@ RSpec.describe TimekeepingDemo::CLI do
   end
 end
 
-require "rails_helper"
-require "json"
-require "tmpdir"
-
 RSpec.describe TimekeepingDemo::CLI do
   it "a failed image build starts no container and writes no versions record for that application" do
     builder = Object.new
@@ -1224,10 +1210,6 @@ RSpec.describe TimekeepingDemo::CLI do
     end
   end
 end
-
-require "rails_helper"
-require "open3"
-require "tmpdir"
 
 RSpec.describe TimekeepingDemo::CLI do
   it "a second live launcher of Timekeeping refuses before building or touching containers while the monolith can still start" do
@@ -1274,9 +1256,6 @@ RSpec.describe TimekeepingDemo::CLI do
     end
   end
 end
-
-require "rails_helper"
-require "tmpdir"
 
 RSpec.describe TimekeepingDemo::CLI do
   it "equal or missing database users refuse the launch before any image is built" do

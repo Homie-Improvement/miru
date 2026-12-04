@@ -77,7 +77,6 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
     end.to raise_error(TimekeepingDemo::ConfigurationError, /database user/)
   end
 
-  context "more tests 10" do
   it "puts no credential or database password in any prepare or process docker run argv element" do
     credentials = TimekeepingDemo::Credentials.generate
     plan = described_class.build(
@@ -108,9 +107,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
       expect(leaked).to be(false), "#{spec.name}: an argv element holds a secret value"
     end
   end
-  end
 
-  context "more tests 11" do
   it "keeps the private key out of every Timekeeping container and TIMEKEEPING_DATABASE_URL out of every monolith container" do
     credentials = TimekeepingDemo::Credentials.generate
     timekeeping_url = "postgres://timekeeping_demo:tk-pw-91bd@127.0.0.1:5432/timekeeping_test"
@@ -141,9 +138,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
       expect(spec.env.fetch("TIMEKEEPING_DATABASE_URL", "")).to eq("")
     end
   end
-  end
 
-  context "more tests 12" do
   it "renders docker run argv that publishes no port, uses only bare -e KEY and forwards no host toolchain key" do
     images = { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
     plan = described_class.build(
@@ -177,9 +172,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
       expect(forwarded.all? { |key| spec.env.key?(key) }).to be(true), "#{spec.name} forwards a key its spawn env lacks"
     end
   end
-  end
 
-  context "more tests 13" do
   it "refuses a missing or shared explicit database user without echoing a database URL or password" do
     timekeeping_url = "postgres://timekeeping_demo:tk-pw-91bd@127.0.0.1:5432/timekeeping_test"
     refused = {
@@ -210,9 +203,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
       )
     end.not_to raise_error
   end
-  end
 
-  context "more tests 14" do
   it "renders one db:prepare container per application and one container per Procfile line, each started by docker run with that application's resolved image ID" do
     images = { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
     procfile = Rails.root.join("Procfile.timekeeping").read
@@ -249,9 +240,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
       expect(after_image).to eq(%w[bin/rails db:prepare])
     end
   end
-  end
 
-  context "more tests 15" do
   it "keeps every secret value off every docker run argv and forwards each container key as a bare -e KEY whose value is in the spawn env" do
     credentials = TimekeepingDemo::Credentials.generate
     timekeeping_url = "postgres://timekeeping_container_user:tk_container_secret@127.0.0.1:5432/timekeeping_demo"
@@ -276,7 +265,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
       leaked = spec.argv.any? { |element| secrets.any? { |secret| element.include?(secret) } }
       expect(leaked).to be(false), "#{spec.name}: an argv element holds a secret value"
 
-      forwarded = spec.argv.each_cons(2).select { |flag, _| flag == "-e" }.map(&:last)
+      forwarded = spec.argv.each_cons(2).filter_map { |flag, key| key if flag == "-e" }
       expect(forwarded).not_to be_empty
       expect(forwarded).to all(match(/\A[A-Z_][A-Z0-9_]*\z/))
       forwarded.each { |key| expect(spec.env).to have_key(key), "#{spec.name}: -e #{key} has no value in the spawn env" }
@@ -287,9 +276,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
       expect(spec.argv.none? { |element| element.include?("0.0.0.0") }).to be(true)
     end
   end
-  end
 
-  context "more tests 16" do
   it "never gives a Timekeeping container the private key nor a monolith container a TIMEKEEPING_DATABASE_URL value, and forwards no host toolchain key" do
     credentials = TimekeepingDemo::Credentials.generate
     timekeeping_url = "postgres://timekeeping_container_user@127.0.0.1:5432/timekeeping_demo"
@@ -324,14 +311,12 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
 
     # "Do not pass host toolchain keys (PATH, GEM_HOME, BUNDLE_GEMFILE) into containers."
     specs.each do |spec|
-      forwarded = spec.argv.each_cons(2).select { |flag, _| flag == "-e" }.map(&:last)
+      forwarded = spec.argv.each_cons(2).filter_map { |flag, key| key if flag == "-e" }
       expect(forwarded & %w[PATH GEM_HOME GEM_PATH BUNDLE_GEMFILE BUNDLE_PATH BUNDLE_APP_CONFIG]).to eq([])
       expect(forwarded).to include("RAILS_ENV")
     end
   end
-  end
 
-  context "more tests 17" do
   it "refuses a missing monolith user, a missing Timekeeping user or equal users, and accepts two different explicit users" do
     with_user = "postgres://timekeeping_container_user:tk_secret_value@127.0.0.1:5432/timekeeping_demo"
     without_user = "postgres://127.0.0.1:5432/timekeeping_demo"
@@ -358,9 +343,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
              { "DB_USER" => "monolith_container_user", "TIMEKEEPING_DATABASE_URL" => with_user }
            )).to be_nil
   end
-  end
 
-  context "more tests 18" do
   it "every forwarded container key is present in the docker client environment so a blanked key cannot be filled by the image or a dotenv file" do
     plan = described_class.build(
       root: Rails.root.to_s,
@@ -392,9 +375,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
       expect(spec.env.fetch_values("PGUSER", "PGPASSWORD", "PGHOST", "TIMEKEEPING_DATABASE_URL")).to eq(["", "", "", ""])
     end
   end
-  end
 
-  context "more tests 19" do
   it "blank or whitespace database users never pass the explicit-user check and the refusal carries no URL" do
     timekeeping_url = "postgres://timekeeping_role@127.0.0.1:5432/timekeeping_demo"
     refused = [
@@ -414,7 +395,6 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
     expect(described_class.ensure_separate_database_users!(
              "DB_USER" => "monolith_role", "TIMEKEEPING_DATABASE_URL" => timekeeping_url
            )).to be_nil
-  end
   end
 end
 
