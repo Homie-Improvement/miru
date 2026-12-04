@@ -8,9 +8,10 @@ name: Build application images
 on:
   pull_request:
 
-# A newer push to the same pull request cancels the older run.
+# A newer push to the same pull request cancels the older run. The group uses
+# the pull request number, not the branch name, because forks can share names.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:

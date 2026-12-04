@@ -23,6 +23,8 @@ module ImageBuildWorkflowRules
   LOGIN_ACTION = /\A[^@]*login[^@]*@/i
   SHELL_PUSH = /\bdocker\s+push\b|--push\b/
   SHELL_LOGIN = /\bdocker\s+login\b/
+  CACHE_INPUTS = %w[cache-from cache-to].freeze
+  SHELL_CACHE = /--cache-(from|to)\b|type=gha/
 
   def image_build_workflow_problems(workflow)
     # Psych reads an unquoted `on:` key as the boolean true; a missing key raises.
@@ -35,7 +37,24 @@ module ImageBuildWorkflowRules
       image_build_push_problems(steps) +
       image_build_login_problems(steps) +
       image_build_secret_problems(workflow) +
+      image_build_cache_problems(workflow) +
       image_build_matrix_problems(jobs)
+  end
+
+  # A cache written by one pull request and read by a later run would let one
+  # contributor's layers reach another run's image.
+  def image_build_cache_problems(workflow)
+    uses_cache = image_build_keys(workflow).intersect?(CACHE_INPUTS) ||
+      image_build_strings(workflow).any? { |text| text.match?(SHELL_CACHE) }
+    uses_cache ? ["the workflow imports or exports a build cache"] : []
+  end
+
+  def image_build_keys(node)
+    case node
+    when Hash then node.keys.map(&:to_s) + node.values.flat_map { |value| image_build_keys(value) }
+    when Array then node.flat_map { |value| image_build_keys(value) }
+    else []
+    end
   end
 
   def image_build_trigger_problems(triggers)
@@ -231,25 +250,8 @@ RSpec.describe "Build application images workflow cache" do
   it "image build workflow exports and imports no build cache in any step" do
     workflow = YAML.safe_load_file(Rails.root.join(".github/workflows/image-build.yml"), aliases: true)
 
-    collect_keys = lambda do |node|
-      case node
-      when Hash then node.keys.map(&:to_s) + node.values.flat_map { |value| collect_keys.call(value) }
-      when Array then node.flat_map { |value| collect_keys.call(value) }
-      else []
-      end
-    end
-    collect_strings = lambda do |node|
-      case node
-      when Hash then node.values.flat_map { |value| collect_strings.call(value) }
-      when Array then node.flat_map { |value| collect_strings.call(value) }
-      when String then [node]
-      else []
-      end
-    end
-
     # "Builds use no cache, so each run is clean and a pull request writes no cache a later run reads."
-    expect(collect_keys.call(workflow) & %w[cache-from cache-to]).to be_empty
-    expect(collect_strings.call(workflow).grep(/--cache-(from|to)\b|type=gha/)).to be_empty
+    expect(image_build_cache_problems(workflow)).to eq([])
   end
 end
 
@@ -635,5 +637,40 @@ RSpec.describe "image build workflow trigger and permission edges" do
     mutated.delete("on")
 
     expect { image_build_workflow_problems(mutated) }.to raise_error(KeyError)
+  end
+
+  it "reports a build step that exports a GitHub Actions build cache" do
+    build_step.fetch("with")["cache-to"] = "type=gha,mode=max"
+
+    expect(image_build_workflow_problems(mutated)).to include("the workflow imports or exports a build cache")
+  end
+end
+
+RSpec.describe "image build workflow leak sentinels and ignore rules" do
+  # Each kind of local file the leak check covers, at the root and nested under
+  # timekeeping/, including keys outside config/ that only the any-depth rules catch.
+  let(:expected_image_build_sentinels) do
+    %w[
+      .bundle/config .env.local config/master.key config/credentials/ci.key ci.pem
+      timekeeping/.bundle/config timekeeping/.env.local timekeeping/config/master.key
+      timekeeping/master.key timekeeping/credentials/ci.key timekeeping/ci.pem
+    ]
+  end
+
+  it "writes exactly the full set of sentinel files before building" do
+    workflow = YAML.safe_load_file(Rails.root.join(".github/workflows/image-build.yml"), aliases: true)
+    steps = workflow.fetch("jobs").values.flat_map { |job| job.fetch("steps") }
+    sentinel_script = steps.find { |step| step["name"].to_s.start_with?("Write sentinel") }.fetch("run")
+    listed = sentinel_script[/for sentinel in (.*?); do/m, 1].to_s.split(/[\s\\]+/).reject(&:empty?)
+
+    expect(listed).to match_array(expected_image_build_sentinels)
+  end
+
+  it "keeps master.key and credentials keys out of both images at any depth" do
+    %w[.dockerignore timekeeping/Dockerfile.dockerignore].each do |ignore_file|
+      rules = Rails.root.join(ignore_file).read.lines.map(&:strip)
+
+      expect(rules).to include("**/master.key", "**/credentials/*.key", "**/.bundle", "**/.env*", "**/*.pem"), ignore_file
+    end
   end
 end
