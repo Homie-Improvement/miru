@@ -115,8 +115,9 @@ module GenerateInvoice
         entries = owned_entries.entries.select { |entry| tests.all? { |test| test.call(entry) } }
         return entries if search_term.blank? || search_term == "*"
 
-        matching_ids = note_search_ids(entries, search_term).to_set
-        entries.select { |entry| matching_ids.include?(entry.id) }
+        # Kept in the search's rank order, best match first, as the scope returns it.
+        entries_by_id = entries.index_by(&:id)
+        note_search_ids(entries, search_term).filter_map { |id| entries_by_id[id] }
       end
 
       # One test per condition, built before any entry is read. Every store is

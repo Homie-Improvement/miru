@@ -199,9 +199,53 @@ RSpec.describe GenerateInvoice::NewLineItemsService do
       expect(TimesheetEntry.unscoped.where(id: [meeting_id, review_id])).not_to exist
     end
 
+    it "applies the week filter to entries that only the owner holds, keeping both ends of the week" do
+      workspace = owner_paused_workspace
+      week_start = Date.current.beginning_of_week
+      first_day, last_day, day_before, day_after =
+        [week_start, week_start.end_of_week, week_start - 1.day, week_start.end_of_week + 1.day].map do |work_date|
+          owner_paused_entry(workspace, work_date:, note: "Work")
+        end
+
+      offered_ids = described_class.new(workspace[:client], ActionController::Parameters.new(date_range: "week"),
+                                        acting_user: workspace[:user])
+        .process[:new_line_item_entries].pluck(:timesheet_entry_id)
+
+      expect(offered_ids).to contain_exactly(first_day, last_day)
+      expect(offered_ids).not_to include(day_before, day_after)
+      expect(TimesheetEntry.unscoped.where(id: [first_day, last_day, day_before, day_after])).not_to exist
+    end
+
+    it "lists owner-only search matches best match first, as the search ranks them" do
+      workspace = owner_paused_workspace
+      weaker = owner_paused_entry(workspace, work_date: Date.current, note: "meeting")
+      stronger = owner_paused_entry(workspace, work_date: Date.current, note: "meeting meeting meeting")
+
+      expect(owner_search_offered_ids(workspace, "meeting")).to eq([stronger, weaker])
+    end
+
     def owner_search_offered_ids(workspace, term)
       described_class.new(workspace[:client], ActionController::Parameters.new(search_term: term),
                           acting_user: workspace[:user]).process[:new_line_item_entries].pluck(:timesheet_entry_id)
+    end
+
+    def owner_paused_workspace
+      company_scope_workspace.tap do |workspace|
+        create(:employment, company: workspace[:company], user: workspace[:user])
+        workspace[:user].add_role :admin, workspace[:company]
+        allow(Timekeeping::EntryApiClient).to receive(:new)
+          .and_return(TimekeepingContract::FakeEntryApiClient.new(timekeeping: fake_timekeeping))
+        TimekeepingOwnership.current.update!(owner: "timekeeping", generation: 2, handoff_step: nil)
+      end
+    end
+
+    # Adds an entry only the owner holds, with an id from the projection's
+    # sequence so it cannot clash with a projection row.
+    def owner_paused_entry(workspace, work_date:, note:)
+      id = ActiveRecord::Base.connection.select_value("SELECT nextval(pg_get_serial_sequence('timesheet_entries', 'id'))")
+      fake_timekeeping.add_entry(company_id: workspace[:company].id, user_id: workspace[:user].id,
+                                 project_id: workspace[:project].id, work_date: work_date.iso8601,
+                                 duration: 30.0, note:, bill_status: "unbilled", id:).fetch("id")
     end
   end
 end
