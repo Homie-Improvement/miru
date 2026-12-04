@@ -394,7 +394,8 @@ RSpec.describe Timekeeping::Handoff::Runner do
     it "a wrong printed grand total stops the cutover before the flip, a resume fails again without raising the generation, and an abort still clears the handoff" do
       TimekeepingOwnership.ensure_initial!
       timekeeping = TimekeepingHandoffFakes::InMemoryTimekeepingStore.new
-      owners = TimekeepingHandoffFakes.owners(timekeeping:, settle: nil, relay: false)
+      monolith_admission = TimekeepingHandoffFakes::RecordingAdmission.new
+      owners = TimekeepingHandoffFakes.owners(timekeeping:, monolith_admission:, settle: nil, relay: false)
       template_dir = Dir.mktmpdir("broken-invoice-template")
       saved_view_paths = ActionController::Base.view_paths
 
@@ -436,6 +437,8 @@ RSpec.describe Timekeeping::Handoff::Runner do
           expect(ownership.owner).to eq("monolith")
           expect(ownership.handoff_step).to be_nil
           expect(timekeeping.calls).not_to include([:admit, 2])
+          # Clearing the row and reopening billing are separate operations, so the reopen is asserted on its own.
+          expect(monolith_admission.calls).to include([:admit, 2])
         end
       ensure
         ActionController::Base.view_paths = saved_view_paths
@@ -507,5 +510,4 @@ RSpec.describe Timekeeping::Handoff::Runner do
       FileUtils.rm_rf(report_root)
     end
   end
-
 end

@@ -15,6 +15,7 @@ RSpec.describe "Money guard workflow" do
         app/presenters/invoice_line_item_presenter.rb app/services/format_amount_service.rb
         app/services/invoice_payment/pdf_generation.rb
         lib/timekeeping/** app/services/timekeeping/** app/models/timekeeping*.rb timekeeping/**
+        gems/timekeeping*/** config/initializers/timekeeping*.rb lib/tasks/timekeeping*.rake
       ]
     end
     let(:money_guard_spec_path) { "spec/integration/timekeeping/money_guard_spec.rb" }
@@ -39,6 +40,30 @@ RSpec.describe "Money guard workflow" do
 
     it "finds no problem in the real workflow" do
       expect(money_guard_workflow_problems(money_guard_workflow)).to be_empty
+    end
+
+    # GitHub's path filter glob: "**" matches across folders, "*" within one folder.
+    def money_guard_trigger_matches?(pattern, file)
+      regex = Regexp.escape(pattern).gsub("\\*\\*", ".*").gsub("\\*", "[^/]*")
+      /\A#{regex}\z/.match?(file)
+    end
+
+    it "starts for a change to any one representative timekeeping or invoice rendering file" do
+      paths = money_guard_workflow.fetch(true) { money_guard_workflow["on"] }.fetch("pull_request").fetch("paths")
+      changed_files = %w[
+        gems/timekeeping_rules/lib/timekeeping_rules/entry_rules.rb
+        gems/timekeeping_relay/lib/timekeeping_relay.rb
+        gems/timekeeping_handoff/lib/timekeeping_handoff.rb
+        config/initializers/timekeeping_handoff.rb
+        lib/tasks/timekeeping.rake
+        lib/timekeeping/handoff/runner.rb
+        app/models/timekeeping_ownership.rb
+        app/views/pdfs/invoices.html.erb
+        app/presenters/invoice_line_item_presenter.rb
+      ]
+      unmatched = changed_files.reject { |file| paths.any? { |pattern| money_guard_trigger_matches?(pattern, file) } }
+
+      expect(unmatched).to eq([])
     end
 
     it "reports a branches filter added to the pull_request trigger" do
