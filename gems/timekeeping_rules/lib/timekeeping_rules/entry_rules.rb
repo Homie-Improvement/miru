@@ -94,7 +94,30 @@ module TimekeepingRules
       [->(_request) { true }, :ok]
     ].map(&:freeze).freeze
 
+    # The longest duration an entry may hold, as TimesheetEntry validates it.
+    MAX_DURATION = 6_000_000
+    UNBILLED = "unbilled"
+
+    # S3 and the duration bound, over the values an entry will hold after the
+    # write, in the order the legacy model reports them: the duration error
+    # comes first, and the main app shows only the first error. A project
+    # whose billable flag is unknown (nil) is read as not billable, as the
+    # model reads a missing project.
+    VALUE_TABLE = [
+      [->(values) { values[:duration] > MAX_DURATION }, :duration_out_of_range],
+      [->(values) { values[:bill_status] == UNBILLED && values[:project_billable] != true }, :unbilled_non_billable_project],
+      [->(_values) { true }, :ok]
+    ].map(&:freeze).freeze
+
     module_function
+
+    # S3 and the duration bound: :ok, or the refusal VALUE_TABLE gives.
+    # duration is a number; non-numeric and negative values are refused by
+    # each writer's field checks before this rule runs.
+    def value_decision(duration:, bill_status:, project_billable:)
+      values = { duration:, bill_status:, project_billable: }
+      VALUE_TABLE.find { |condition, _outcome| condition.call(values) }.last
+    end
 
     # A5: :acting records the entry for the caller, :requested for the named
     # same-company user; :forbidden and :not_found refuse the request.

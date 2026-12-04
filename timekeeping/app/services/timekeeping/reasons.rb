@@ -24,6 +24,8 @@ module Timekeeping
       version_conflict: 409,
       credential_in_body: 422,
       entry_locked: 422,
+      duration_out_of_range: 422,
+      unbilled_non_billable_project: 422,
       idempotency_key_reused: 422,
       idempotency_key_required: 422,
       reference_unavailable: 503,

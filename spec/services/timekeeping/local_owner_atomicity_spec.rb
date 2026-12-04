@@ -10,7 +10,7 @@ RSpec.describe Timekeeping::LocalOwner, "entry_written rollback, merged" do
     generation = prepare_local_ownership!.generation.to_s
     company = create(:company)
     owner = timekeeping_member(company, "owner")
-    project = create(:project, client: create(:client, company:))
+    project = create(:project, billable: true, client: create(:client, company:))
     actor = described_class::Actor.user(user_id: owner.id, role: "owner")
     created = described_class.call(
       operation: :create, company_id: company.id, generation:, actor:,
@@ -48,8 +48,8 @@ RSpec.describe Timekeeping::LocalOwner, "bulk_move rollback, merged" do
     generation = prepare_local_ownership!.generation.to_s
     company = create(:company)
     owner = timekeeping_member(company, "owner")
-    project = create(:project, client: create(:client, company:))
-    other_project = create(:project, client: create(:client, company:))
+    project = create(:project, billable: true, client: create(:client, company:))
+    other_project = create(:project, billable: true, client: create(:client, company:))
     entries = %w[first second].map do |note|
       Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
                                       work_date: Date.current, duration: 30.0, note:, bill_status: "unbilled")
@@ -80,7 +80,7 @@ RSpec.describe Timekeeping::LocalOwner, "outbox_written rollback, merged" do
     generation = prepare_local_ownership!.generation.to_s
     company = create(:company)
     owner = timekeeping_member(company, "owner")
-    project = create(:project, client: create(:client, company:))
+    project = create(:project, billable: true, client: create(:client, company:))
     entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
                                             work_date: Date.current, duration: 30.0, note: "before", bill_status: "unbilled")
     before = entry.reload.attributes
@@ -105,7 +105,7 @@ end
 RSpec.describe Timekeeping::LocalOwner, "when a failure is injected before commit" do
   let(:company) { create(:company) }
   let(:employee) { timekeeping_member(company, "employee") }
-  let(:project) { create(:project, client: create(:client, company:)) }
+  let(:project) { create(:project, billable: true, client: create(:client, company:)) }
 
   # Refuses a step name LocalOwner never reports, so a renamed step cannot
   # leave a checkpoint that never fires and a rollback example that proves nothing.
@@ -222,7 +222,7 @@ RSpec.describe Timekeeping::LocalOwner, "receipt backstop", committed_data: true
     generation = prepare_local_ownership!.generation.to_s
     company = create(:company)
     employee = timekeeping_member(company, "employee")
-    project = create(:project, client: create(:client, company:))
+    project = create(:project, billable: true, client: create(:client, company:))
     body = { "project_id" => project.id, "work_date" => Date.current.iso8601, "duration" => 30.0,
              "note" => "raced", "source" => "manual", "source_metadata" => {} }
     stored_answer = { "stored" => "by the other writer" }

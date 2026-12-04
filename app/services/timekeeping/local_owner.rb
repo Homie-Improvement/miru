@@ -484,8 +484,17 @@ module Timekeeping
         company = Company.find_by(id: company_id)
         return if company.nil?
 
-        ReferenceFacts.call(company:, project_ids: [project_id].grep(Integer))
+        ReferenceFacts.call(company:, project_ids: [project_id, stored_project_id].grep(Integer).uniq)
           .merge(primary_role: User.primary_roles_for(company, [actor.user_id]).fetch(actor.user_id))
+      end
+
+      # The project an update's target entry holds now, read without a lock,
+      # so the facts cover the billable rule when the body names no project.
+      # nil for any other route or an entry the company does not hold.
+      def stored_project_id
+        return unless operation == :update && target_id
+
+        LocalEntry.where(company_id:, id: target_id, discarded_at: nil).pick(:project_id)
       end
 
       def project_known?(facts)
@@ -528,11 +537,38 @@ module Timekeeping
 
           fields["user_id"] = user_id
         end
-        committed = stored_values(entry).merge(fields)
-        return Outcome.refusal(:not_found) unless agent_owned?(facts, committed["agent_id"], committed["user_id"])
+        refusal = committed_refusal(facts, stored_values(entry).merge(fields))
+        return refusal if refusal
 
         checkpoint.call(:rules_checked)
         single_change(entry, fields)
+      end
+
+      # The rules an update checks on the values the row will hold: S7 first,
+      # then S3 and the duration bound.
+      def committed_refusal(facts, committed)
+        return Outcome.refusal(:not_found) unless agent_owned?(facts, committed["agent_id"], committed["user_id"])
+
+        value_refusal(facts, committed)
+      end
+
+      # S3 and the duration bound on the values the row will hold. The facts
+      # name the committed project either as one of the company's projects or
+      # as missing, which the legacy model also reads as not billable. A
+      # project in neither list means the row moved to it after the facts
+      # were read, so the write answers version_conflict and the retry reads
+      # fresh facts instead of guessing.
+      def value_refusal(facts, committed)
+        committed_project_id = committed["project_id"]
+        project = facts[:projects].find { |candidate| candidate[:id] == committed_project_id }
+        unless project || facts[:missing_project_ids].include?(committed_project_id)
+          return Outcome.refusal(:version_conflict)
+        end
+
+        decision = TimekeepingRules::EntryDecision.values(
+          duration: committed["duration"], bill_status: committed["bill_status"], project_billable: project&.dig(:billable)
+        )
+        Outcome.refusal(decision) unless decision == :ok
       end
 
       # S7 on the agent and user the row will hold. The projection refuses any

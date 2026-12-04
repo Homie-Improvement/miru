@@ -85,7 +85,7 @@ module Timekeeping
       return WriteOutcome.refusal(:not_found) if project_id == :invalid
 
       check_fields!(route, body)
-      project_ids = [project_id].compact
+      project_ids = [project_id, stored_project_id(route, company_id, target_id)].compact.uniq
       # Read before the facts, so a detach that commits after them has a
       # higher receipt id (Timekeeping::ServiceCommands.agent_detached?).
       detach_fence = ServiceCommands.detach_fence
@@ -170,6 +170,17 @@ module Timekeeping
       :invalid
     end
 
+    # The project the update's entry holds now, read without a lock, so the
+    # facts also cover the project an update leaves unchanged and the writer
+    # can apply S3 to it. nil for any other route or a missing entry. The
+    # writer refuses the update when the locked row names a project these
+    # facts did not ask for.
+    def self.stored_project_id(route, company_id, entry_id)
+      return unless route == :update && entry_id
+
+      Entry.where(company_id:, id: entry_id, discarded_at: nil).pick(:project_id)
+    end
+
     def self.replay_only?(route, headers)
       REPLAY_ROUTES.include?(route) && headers[REPLAY_HEADER].to_s == REPLAY_ONLY_VALUE
     end
@@ -186,6 +197,7 @@ module Timekeeping
       raise ActionController::BadRequest, "invalid #{invalid.join(", ")}" unless invalid.empty?
     end
 
-    private_class_method :parse_named_fingerprint, :parse_entry_id, :parse_project_id, :replay_only?, :check_fields!
+    private_class_method :parse_named_fingerprint, :parse_entry_id, :parse_project_id, :stored_project_id,
+                         :replay_only?, :check_fields!
   end
 end

@@ -90,6 +90,20 @@ rules:
     outside the edit window, or another user's entry) refuses it first, which
     answers forbidden. A delete is never refused for being locked (A10).
   duration: a JSON number holding the stored float unchanged, never converted or rounded.
+  duration_out_of_range: >-
+    An update that would leave the entry with a duration above 6000000
+    answers duration_out_of_range and changes nothing. It is checked on the
+    duration the entry holds after the write, as the monolith's entry model
+    checks it.
+  unbilled_non_billable_project: >-
+    An update that would leave the entry unbilled on a project that is not
+    billable answers unbilled_non_billable_project and changes nothing (S3).
+    It is checked on the bill_status and project the entry holds after the
+    write, so moving a stored unbilled entry to a non-billable project is
+    refused too. A project the company does not hold counts as not billable.
+    When the entry moved to another project after the provider read its
+    project facts, the update answers version_conflict and changes nothing,
+    so the caller's retry is decided on fresh facts.
   target_user: >-
     The body's user_id names the entry's target user, not the acting user.
     An owner or admin may name a user of the same company; a user of another
@@ -174,3 +188,9 @@ errors:
   entry_locked:
     status: 422
     body: { reason: entry_locked }
+  duration_out_of_range:
+    status: 422
+    body: { reason: duration_out_of_range }
+  unbilled_non_billable_project:
+    status: 422
+    body: { reason: unbilled_non_billable_project }

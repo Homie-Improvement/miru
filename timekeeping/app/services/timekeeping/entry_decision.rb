@@ -11,7 +11,7 @@ module Timekeeping
   module EntryDecision
     extend SingleForwardable
 
-    def_delegators TimekeepingRules::EntryDecision, :target_user, :version, :change, :bulk
+    def_delegators TimekeepingRules::EntryDecision, :target_user, :version, :change, :bulk, :values
 
     module_function
 

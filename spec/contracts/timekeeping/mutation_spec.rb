@@ -126,7 +126,13 @@ RSpec.describe "Timekeeping contract examples against fakes with one rule broken
        owned_target_stored_operations.include?(operation.split.first)
      end } }],
     ["accepts another company's invoice", :reservations, { timekeeping: { invoice_owned: ->(**) { true } } }],
-    ["stores a receipt for a refused foreign invoice", :reservations, { timekeeping: { refused_invoice_receipt: true } }]
+    ["stores a receipt for a refused foreign invoice", :reservations, { timekeeping: { refused_invoice_receipt: true } }],
+    ["accepts an update above the duration bound", :entry_api,
+     { timekeeping: { entry_values: ->(**values) { TimekeepingRules::EntryRules.value_decision(**values, duration: 0) } } }],
+    ["accepts an unbilled entry on a non-billable project", :entry_api,
+     { timekeeping: { entry_values: lambda do |**values|
+       TimekeepingRules::EntryRules.value_decision(**values, project_billable: true)
+     end } }]
   ]
 
   it "passes every group with the unbroken fakes" do
