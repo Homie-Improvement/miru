@@ -21,88 +21,6 @@ RSpec.describe Timekeeping::EntryReader do
 
     expect(entries.map(&:id)).to eq([entry_a.id])
   end
-
-  context "more tests 2" do
-    it "list_for_projects keeps only this company's kept rows in the requested projects when Timekeeping answers rows of other companies and projects" do
-      company_a = create(:company)
-      company_b = create(:company)
-      admin = create(:user)
-      colleague = create(:user)
-      create(:employment, company: company_a, user: admin)
-      create(:employment, company: company_a, user: colleague)
-      admin.add_role(:admin, company_a)
-      client_a = create(:client, company: company_a)
-      project_a = create(:project, client: client_a)
-      other_project_a = create(:project, client: create(:client, company: company_a))
-      project_b = create(:project, client: create(:client, company: company_b))
-      ownership = TimekeepingOwnership.current
-      ownership.update!(owner: "timekeeping", generation: 2)
-
-      row = lambda do |id, company_id, project_id, user_id, discarded_at: nil|
-        { "id" => id, "company_id" => company_id, "version" => 1, "project_id" => project_id, "user_id" => user_id,
-          "work_date" => "2026-03-02", "duration" => 60.0, "note" => "entry #{id}", "bill_status" => "unbilled",
-          "review_status" => "not_required", "source" => "manual", "source_metadata" => {}, "agent_id" => nil,
-          "proof_url" => nil, "proof_metadata" => {}, "locked" => false, "discarded_at" => discarded_at }
-      end
-      answer = [row.call(92_001, company_a.id, project_a.id, colleague.id),
-                row.call(92_002, company_b.id, project_b.id, colleague.id),
-                row.call(92_003, company_a.id, project_b.id, colleague.id),
-                row.call(92_004, company_b.id, project_a.id, colleague.id),
-                row.call(92_005, company_a.id, other_project_a.id, colleague.id),
-                row.call(92_006, company_a.id, project_a.id, colleague.id, discarded_at: "2026-03-03T00:00:00Z")]
-      timekeeping_client = Class.new do
-        define_method(:list_company_entries) { |company_id:, acting_user_id:| answer }
-      end.new
-
-      entries = described_class.list_for_projects(company_id: company_a.id, project_ids: [project_a.id],
-                                                  acting_user_id: admin.id, ownership:, timekeeping_client:)
-
-      expect(entries.map(&:id)).to eq([92_001])
-      expect(entries.map(&:note)).not_to include("entry 92002", "entry 92003", "entry 92004")
-    end
-  end
-
-  context "more tests 3" do
-    it "list_for_projects drops another company's rows and rows naming another company's project or user when Timekeeping owns the data" do
-      company_a = create(:company)
-      company_b = create(:company)
-      admin = create(:user)
-      create(:employment, company: company_a, user: admin)
-      admin.add_role(:admin, company_a)
-      colleague = create(:user)
-      create(:employment, company: company_a, user: colleague)
-      outsider = create(:user)
-      create(:employment, company: company_b, user: outsider)
-      project_a = create(:project, client: create(:client, company: company_a))
-      project_b = create(:project, client: create(:client, company: company_b))
-      ownership = TimekeepingOwnership.current
-      ownership.update!(owner: "timekeeping", generation: 2)
-
-      listed = lambda do |id, company_id, project_id, user_id|
-        { "id" => id, "company_id" => company_id, "version" => 1, "project_id" => project_id, "user_id" => user_id,
-          "work_date" => "2026-03-02", "duration" => 60.0, "note" => "entry #{id}", "bill_status" => "unbilled",
-          "review_status" => "not_required", "source" => "manual", "source_metadata" => {}, "agent_id" => nil,
-          "proof_url" => nil, "proof_metadata" => {}, "locked" => false }
-      end
-      # The owner's answer is not trusted to stay inside the company.
-      answer = [listed.call(92_001, company_a.id, project_a.id, admin.id),
-                listed.call(92_002, company_a.id, project_a.id, colleague.id),
-                listed.call(92_003, company_b.id, project_b.id, outsider.id),
-                listed.call(92_004, company_b.id, project_a.id, outsider.id),
-                listed.call(92_005, company_a.id, project_b.id, admin.id),
-                listed.call(92_006, company_a.id, project_a.id, outsider.id)]
-      timekeeping_client = Class.new do
-        define_method(:list_company_entries) { |company_id:, acting_user_id:| answer }
-      end.new
-
-      entries = described_class.list_for_projects(company_id: company_a.id, project_ids: [project_a.id],
-                                                  acting_user_id: admin.id, ownership:, timekeeping_client:)
-
-      expect(entries.map(&:id)).to contain_exactly(92_001, 92_002)
-      expect(entries.map(&:company_id).uniq).to eq([company_a.id])
-      expect(entries.map(&:user_id)).not_to include(outsider.id)
-    end
-  end
 end
 
 RSpec.describe Timekeeping::EntryReader do
@@ -352,6 +270,63 @@ RSpec.describe Timekeeping::EntryReader, ".list_for_projects across owner states
                                       **options)
   end
 
+  it "keeps only this company's kept Timekeeping rows of its own users in the requested projects" do
+    TimekeepingOwnership.current.update!(owner: "timekeeping", generation: 2, handoff_step: nil)
+    other_company = create(:company)
+    outsider = create(:user).tap { |user| create(:employment, company: other_company, user:) }
+    foreign_project = create(:project, client: create(:client, company: other_company))
+    ours = project_list_company.id
+    theirs = other_company.id
+    row = lambda do |id, company_id, project, user, discarded_at: nil|
+      { "id" => id, "company_id" => company_id, "version" => 1, "project_id" => project.id, "user_id" => user.id,
+        "work_date" => "2026-03-02", "duration" => 60.0, "note" => "entry #{id}", "bill_status" => "unbilled",
+        "review_status" => "not_required", "source" => "manual", "source_metadata" => {}, "agent_id" => nil,
+        "proof_url" => nil, "proof_metadata" => {}, "locked" => false, "discarded_at" => discarded_at }
+    end
+    # The owner's answer is not trusted to stay inside the company.
+    answer = [row.call(92_001, ours, project_list_first, project_list_admin),
+              row.call(92_002, ours, project_list_second, project_list_colleague),
+              row.call(92_003, theirs, foreign_project, outsider),
+              row.call(92_004, ours, foreign_project, project_list_colleague),
+              row.call(92_005, theirs, project_list_first, project_list_colleague),
+              row.call(92_006, ours, project_list_third, project_list_colleague),
+              row.call(92_007, ours, project_list_first, project_list_colleague, discarded_at: "2026-03-03T00:00:00Z"),
+              row.call(92_008, ours, project_list_first, outsider)]
+    timekeeping_client = Class.new do
+      define_method(:list_company_entries) { |company_id:, acting_user_id:| answer }
+    end.new
+
+    listed = project_list_read(timekeeping_client:)
+
+    expect(listed.entries.map(&:id)).to contain_exactly(92_001, 92_002)
+    expect(listed.entries.map(&:note)).not_to include("entry 92003", "entry 92004", "entry 92005", "entry 92008")
+    expect(listed.user_ids).to contain_exactly(project_list_admin.id, project_list_colleague.id)
+  end
+
+  it "narrows the legacy and prepared reads by the given column conditions, and still names every user" do
+    narrowing_fields = { company_id: project_list_company.id, project_id: project_list_first.id, duration: 30.0 }
+    early_legacy = create(:timesheet_entry, user: project_list_admin, project: project_list_first,
+                                            work_date: Date.new(2026, 3, 2))
+    create(:timesheet_entry, user: project_list_colleague, project: project_list_first, work_date: Date.new(2026, 3, 20))
+
+    legacy = project_list_read(narrow_to: { work_date: Date.new(2026, 3, 1)..Date.new(2026, 3, 7) })
+
+    expect(legacy.entries.map(&:id)).to eq([early_legacy.id])
+    expect(legacy.user_ids).to contain_exactly(project_list_admin.id, project_list_colleague.id)
+
+    TimekeepingOwnership.current.update!(owner: "monolith", generation: 3, monolith_store: "prepared", handoff_step: nil)
+    unbilled = Timekeeping::LocalEntry.create!(narrowing_fields.merge(user_id: project_list_admin.id,
+                                                                      work_date: Date.new(2026, 3, 2),
+                                                                      bill_status: "unbilled"))
+    Timekeeping::LocalEntry.create!(narrowing_fields.merge(user_id: project_list_colleague.id,
+                                                           work_date: Date.new(2026, 3, 2), bill_status: "billed"))
+
+    prepared = project_list_read(narrow_to: { bill_status: "unbilled" })
+
+    expect(prepared.entries.map(&:id)).to eq([unbilled.id])
+    expect(prepared.user_ids).to contain_exactly(project_list_admin.id, project_list_colleague.id)
+  end
+
   it "reads every user's Timekeeping entries in the requested projects through the fake client, each id once" do
     TimekeepingOwnership.current.update!(owner: "timekeeping", generation: 2, handoff_step: nil)
     first = fake_timekeeping.add_entry(company_id: project_list_company.id, user_id: project_list_admin.id,
@@ -363,7 +338,7 @@ RSpec.describe Timekeeping::EntryReader, ".list_for_projects across owner states
 
     entries = project_list_read(
       timekeeping_client: TimekeepingContract::FakeEntryApiClient.new(timekeeping: fake_timekeeping)
-    )
+    ).entries
 
     expect(entries.map(&:id)).to contain_exactly(first.fetch("id"), second.fetch("id"))
     expect(entries).to all(be_readonly)
@@ -381,7 +356,7 @@ RSpec.describe Timekeeping::EntryReader, ".list_for_projects across owner states
       raise "Timekeeping must not be read while the monolith owns entries"
     end
 
-    entries = project_list_read(timekeeping_client: untouchable_client)
+    entries = project_list_read(timekeeping_client: untouchable_client).entries
 
     expect(entries.map(&:id)).to eq([own.id])
     expect(TimesheetEntry.unscoped.where(id: own.id)).not_to exist
@@ -393,6 +368,6 @@ RSpec.describe Timekeeping::EntryReader, ".list_for_projects across owner states
     unscoped.update_column(:company_id, nil)
     create(:timesheet_entry, user: project_list_colleague, project: project_list_third)
 
-    expect(project_list_read.map(&:id)).to eq([scoped.id])
+    expect(project_list_read.entries.map(&:id)).to eq([scoped.id])
   end
 end

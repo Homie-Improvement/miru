@@ -55,7 +55,6 @@ RSpec.describe Timekeeping::EntryApiClient do
     end
   end
 
-  context "more tests 2" do
   it "lists the whole company in one unfiltered request signed for the acting admin and raises its own error on failure" do
     requests = []
     stub_request(:get, entry_api_list_url).to_return do |request|
@@ -95,7 +94,6 @@ RSpec.describe Timekeeping::EntryApiClient do
         company_id: entry_api_company.id, acting_user_id: entry_api_admin.id
       )
     end.to raise_error(described_class::Error)
-  end
   end
 end
 

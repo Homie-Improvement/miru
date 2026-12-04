@@ -8,16 +8,25 @@ module GenerateInvoice
   # snapshot delivery is paused can be invoiced at once.
   class NewLineItemsService < ApplicationService
     # How one where-hash value matches an entry's attribute, read in memory as
-    # ActiveRecord would read it in SQL. cast turns a value into the
-    # attribute's type, so "5" matches user 5 and a time range covers dates.
+    # ActiveRecord would read it in SQL. Each builds, once per request, a test
+    # on the attribute's value. cast turns a value into the attribute's type,
+    # so "5" matches user 5 and a time range covers dates. A list becomes a
+    # Set, because the list of entries already invoiced grows with history.
     VALUE_MATCHERS = {
-      Array => ->(actual, expected, cast) { expected.map(&cast).include?(actual) },
-      Range => ->(actual, expected, cast) {
-        Range.new(cast.call(expected.begin), cast.call(expected.end), expected.exclude_end?).cover?(actual)
+      Array => ->(expected, cast) {
+        allowed = expected.to_set { |value| cast.call(value) }
+        ->(actual) { allowed.include?(actual) }
       },
-      NilClass => ->(actual, _expected, _cast) { actual.nil? }
+      Range => ->(expected, cast) {
+        range = Range.new(cast.call(expected.begin), cast.call(expected.end), expected.exclude_end?)
+        ->(actual) { range.cover?(actual) }
+      },
+      NilClass => ->(_expected, _cast) { ->(actual) { actual.nil? } }
     }.freeze
-    SCALAR_MATCHER = ->(actual, expected, cast) { cast.call(expected) == actual }
+    SCALAR_MATCHER = ->(expected, cast) {
+      value = cast.call(expected)
+      ->(actual) { actual == value }
+    }
 
     attr_reader :client, :projects, :params, :acting_user
     attr_accessor :total_count
@@ -41,17 +50,19 @@ module GenerateInvoice
 
     private
 
-      # Every kept entry of the client's projects in its company, from the
-      # owner. Read once per request and never cached beyond it.
+      # The kept entries of the client's projects in its company, from the
+      # owner, narrowed by the where-clause's plain column conditions where the
+      # store can apply them. Read once per request and never cached beyond it.
       def owned_entries
         @owned_entries ||= Timekeeping::EntryReader.list_for_projects(
-          company_id: client.company_id, project_ids: projects.ids, acting_user_id: acting_user.id
+          company_id: client.company_id, project_ids: projects.ids, acting_user_id: acting_user.id,
+          narrow_to: where_clause.reject { |_attribute, expected| expected.is_a?(Hash) }
         )
       end
 
       # Sending team members list for filter dropdown options
       def team_members_of_projects
-        @team_members_of_projects ||= User.where(id: owned_entries.map(&:user_id).uniq)
+        @team_members_of_projects ||= User.where(id: owned_entries.user_ids)
       end
 
       # The entries already on one of this company's kept invoices, directly or
@@ -73,17 +84,19 @@ module GenerateInvoice
       end
 
       def where_clause
-        allowed_project_ids = @projects.ids
-        filters = TimeEntries::Filters.process(params)
-        filters[:project_id] = Array(filters[:project_id]) & allowed_project_ids if filters[:project_id]
+        @where_clause ||= begin
+          allowed_project_ids = @projects.ids
+          filters = TimeEntries::Filters.process(params)
+          filters[:project_id] = Array(filters[:project_id]) & allowed_project_ids if filters[:project_id]
 
-        {
-          project_id: allowed_project_ids,
-          company_id: client.company_id,
-          id: { not: filtered_ids },
-          bill_status: "unbilled",
-          discarded_at: nil
-        }.merge(filters)
+          {
+            project_id: allowed_project_ids,
+            company_id: client.company_id,
+            id: { not: filtered_ids },
+            bill_status: "unbilled",
+            discarded_at: nil
+          }.merge(filters)
+        end
       end
 
       def search_term
@@ -98,28 +111,32 @@ module GenerateInvoice
       end
 
       def search_timesheet_entries(search_term, where_clause)
-        entries = owned_entries.select { |entry| matches_conditions?(entry, where_clause) }
+        tests = entry_tests(where_clause)
+        entries = owned_entries.entries.select { |entry| tests.all? { |test| test.call(entry) } }
         return entries if search_term.blank? || search_term == "*"
 
         matching_ids = note_search_ids(entries, search_term).to_set
         entries.select { |entry| matching_ids.include?(entry.id) }
       end
 
-      def matches_conditions?(entry, conditions)
-        conditions.all? do |attribute, expected|
-          if expected.is_a?(Hash) && expected.key?(:not)
-            !value_matches?(entry, attribute, expected[:not])
-          else
-            value_matches?(entry, attribute, expected)
+      # One test per condition, built before any entry is read. Every store is
+      # tested, including the ones already narrowed in their query, because
+      # Timekeeping's answer is not narrowed and all stores must match alike.
+      def entry_tests(conditions)
+        conditions.map do |attribute, expected|
+          negated = expected.is_a?(Hash) && expected.key?(:not)
+          value_test = value_test(attribute, negated ? expected[:not] : expected)
+          ->(entry) do
+            matches = value_test.call(entry.public_send(attribute))
+            negated ? !matches : matches
           end
         end
       end
 
-      def value_matches?(entry, attribute, expected)
+      def value_test(attribute, expected)
         type = TimesheetEntry.type_for_attribute(attribute.to_s)
-        cast = ->(value) { type.cast(value) }
         matcher = VALUE_MATCHERS.find { |klass, _matcher| expected.is_a?(klass) }&.last || SCALAR_MATCHER
-        matcher.call(entry.public_send(attribute), expected, cast)
+        matcher.call(expected, ->(value) { type.cast(value) })
       end
 
       # Runs the existing TimesheetEntry.pg_search scope, so the note search

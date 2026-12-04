@@ -97,50 +97,46 @@ RSpec.describe GenerateInvoice::NewLineItemsService do
     expect(team_members).to contain_exactly(workspace[:user])
   end
 
-  context "more tests 2" do
-    it "offers entries on the first, a middle and the last day of the current week for date_range week and not the next week" do
-      company = create(:company)
-      client = create(:client, company:)
-      project = create(:project, client:, billable: true)
-      member = create(:user, current_workspace_id: company.id)
-      acting_admin = create(:user, current_workspace_id: company.id)
-      create(:employment, company:, user: acting_admin)
-      acting_admin.add_role :admin, company
-      week_start = Date.current.beginning_of_week
-      dated_entry = ->(date) { create(:timesheet_entry, user: member, project:, bill_status: "unbilled", work_date: date) }
-      first_day = dated_entry.call(week_start)
-      middle_day = dated_entry.call(week_start + 3.days)
-      last_day = dated_entry.call(week_start.end_of_week)
-      next_week = dated_entry.call(week_start.end_of_week + 1.day)
+  it "offers entries on the first, a middle and the last day of the current week for date_range week and not the next week" do
+    company = create(:company)
+    client = create(:client, company:)
+    project = create(:project, client:, billable: true)
+    member = create(:user, current_workspace_id: company.id)
+    acting_admin = create(:user, current_workspace_id: company.id)
+    create(:employment, company:, user: acting_admin)
+    acting_admin.add_role :admin, company
+    week_start = Date.current.beginning_of_week
+    dated_entry = ->(date) { create(:timesheet_entry, user: member, project:, bill_status: "unbilled", work_date: date) }
+    first_day = dated_entry.call(week_start)
+    middle_day = dated_entry.call(week_start + 3.days)
+    last_day = dated_entry.call(week_start.end_of_week)
+    next_week = dated_entry.call(week_start.end_of_week + 1.day)
 
-      result = described_class.new(client, ActionController::Parameters.new(date_range: "week"), acting_user: acting_admin).process
+    result = described_class.new(client, ActionController::Parameters.new(date_range: "week"), acting_user: acting_admin).process
 
-      offered_ids = result[:new_line_item_entries].pluck(:timesheet_entry_id)
-      expect(offered_ids).to contain_exactly(first_day.id, middle_day.id, last_day.id)
-      expect(offered_ids).not_to include(next_week.id)
-      expect(result[:total_new_line_items]).to eq(3)
-    end
+    offered_ids = result[:new_line_item_entries].pluck(:timesheet_entry_id)
+    expect(offered_ids).to contain_exactly(first_day.id, middle_day.id, last_day.id)
+    expect(offered_ids).not_to include(next_week.id)
+    expect(result[:total_new_line_items]).to eq(3)
   end
 
-  context "more tests 3" do
-    it "keeps the stemmed note search so meetings matches a note about a meeting" do
-      company = create(:company)
-      client = create(:client, company:)
-      project = create(:project, client:, billable: true)
-      member = create(:user, current_workspace_id: company.id)
-      acting_admin = create(:user, current_workspace_id: company.id)
-      create(:employment, company:, user: acting_admin)
-      acting_admin.add_role :admin, company
-      meeting = create(:timesheet_entry, user: member, project:, bill_status: "unbilled", note: "Client meeting")
-      review = create(:timesheet_entry, user: member, project:, bill_status: "unbilled", note: "Code review")
+  it "keeps the stemmed note search so meetings matches a note about a meeting" do
+    company = create(:company)
+    client = create(:client, company:)
+    project = create(:project, client:, billable: true)
+    member = create(:user, current_workspace_id: company.id)
+    acting_admin = create(:user, current_workspace_id: company.id)
+    create(:employment, company:, user: acting_admin)
+    acting_admin.add_role :admin, company
+    meeting = create(:timesheet_entry, user: member, project:, bill_status: "unbilled", note: "Client meeting")
+    review = create(:timesheet_entry, user: member, project:, bill_status: "unbilled", note: "Code review")
 
-      result = described_class.new(client, ActionController::Parameters.new(search_term: "meetings"),
-                                   acting_user: acting_admin).process
+    result = described_class.new(client, ActionController::Parameters.new(search_term: "meetings"),
+                                 acting_user: acting_admin).process
 
-      offered_ids = result[:new_line_item_entries].pluck(:timesheet_entry_id)
-      expect(offered_ids).to eq([meeting.id])
-      expect(offered_ids).not_to include(review.id)
-    end
+    offered_ids = result[:new_line_item_entries].pluck(:timesheet_entry_id)
+    expect(offered_ids).to eq([meeting.id])
+    expect(offered_ids).not_to include(review.id)
   end
 
   describe "request filters read in memory" do

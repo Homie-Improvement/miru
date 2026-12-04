@@ -35,25 +35,40 @@ module Timekeeping
       end
     end
 
+    # The answer of list_for_projects. entries holds the kept entries of the
+    # projects; user_ids holds every user with a kept entry there, read before
+    # any narrowing, so a filter never shrinks the list of users to filter by.
+    ProjectEntries = Data.define(:entries, :user_ids)
+
     # Every kept entry of the company in the given projects, from every user,
     # for reads that span a client's projects, such as invoice candidate
     # selection, which decides money and so must read the owner (section 3.3).
     # Like list, it reads exactly one store and never merges or falls back.
-    # Timekeeping is read in one company-wide request, then narrowed here.
-    def list_for_projects(company_id:, project_ids:, acting_user_id:, ownership: TimekeepingOwnership.current,
-                          timekeeping_client: EntryApiClient.new)
+    #
+    # narrow_to is a where-hash on entry columns. The stores that are database
+    # tables apply it in their query, so a request does not load a client's
+    # whole history. Timekeeping is read in one company-wide request, then
+    # narrowed here to the projects only: the caller must still apply its own
+    # conditions to every entry it gets back.
+    def list_for_projects(company_id:, project_ids:, acting_user_id:, narrow_to: {},
+                          ownership: TimekeepingOwnership.current, timekeeping_client: EntryApiClient.new)
       company = Company.find(company_id)
       project_ids = project_ids.to_a
 
       case EntryOwner.for(ownership)
       when :legacy
-        TimesheetEntry.kept.where(company_id:, project_id: project_ids).includes(:user, project: :client).to_a
+        kept = TimesheetEntry.kept.where(company_id:, project_id: project_ids)
+        ProjectEntries.new(entries: kept.where(narrow_to).includes(:user, project: :client).to_a,
+                           user_ids: kept.distinct.pluck(:user_id))
       when :prepared
-        rows = LocalEntry.with_reserved.where(company_id:, project_id: project_ids, discarded_at: nil)
+        kept = LocalEntry.where(company_id:, project_id: project_ids, discarded_at: nil)
+        rows = kept.with_reserved.where(narrow_to)
           .map { |entry| entry.attributes.except("reserved").merge("locked" => entry.reserved) }
-        hydrate_rows(rows, company:, project_ids:)
+        ProjectEntries.new(entries: hydrate_rows(rows, company:, project_ids:), user_ids: kept.distinct.pluck(:user_id))
       when :timekeeping
-        hydrate_rows(timekeeping_client.list_company_entries(company_id:, acting_user_id:), company:, project_ids:)
+        entries = hydrate_rows(timekeeping_client.list_company_entries(company_id:, acting_user_id:),
+                               company:, project_ids:)
+        ProjectEntries.new(entries:, user_ids: entries.map(&:user_id).uniq)
       end
     end
 
