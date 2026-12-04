@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_05_000000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_05_120000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pg_stat_statements"
@@ -1278,6 +1278,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_05_000000) do
     t.index ["company_id", "name"], name: "index_tax_configurations_on_company_id_and_name"
     t.index ["company_id"], name: "index_tax_configurations_on_company_id"
     t.index ["discarded_at"], name: "index_tax_configurations_on_discarded_at"
+  end
+
+  create_table "timekeeping_fact_marks", force: :cascade do |t|
   end
 
   create_table "timekeeping_ownership", force: :cascade do |t|

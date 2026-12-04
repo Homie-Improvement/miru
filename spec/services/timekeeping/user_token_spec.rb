@@ -172,6 +172,24 @@ RSpec.describe Timekeeping::UserToken do
       )
     end
 
+    # The token travels in a request header, so its facts must cover only the
+    # ids one write names, never the company's whole staff.
+    it "signs a token whose size does not grow with the company's other users and agents" do
+      small = described_class.verify(mint(project_ids: [project_a.id]), public_key:)
+      small_size = mint(project_ids: [project_a.id]).bytesize
+
+      create_list(:user, 200).each do |colleague|
+        create(:employment, company: company_a, user: colleague)
+        create(:project_member, project: project_a, user: colleague)
+        create(:agent, company: company_a, user: colleague)
+      end
+      large = described_class.verify(mint(project_ids: [project_a.id]), public_key:)
+
+      expect(large.users).to eq(small.users)
+      expect(large.agents).to eq([])
+      expect(mint(project_ids: [project_a.id]).bytesize).to be_within(16).of(small_size)
+    end
+
     it "adds agent_id for the user's own agent" do
       agent = create(:agent, company: company_a, user:)
 

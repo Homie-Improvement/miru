@@ -212,6 +212,35 @@ module Timekeeping
       { "entry_ids" => entry_ids.sort_by(&:to_i), "project_id" => project_id }.compact
     end
 
+    # Pure: the ids one write's signed facts must cover. users holds the
+    # actor, the user the body names and the owner of every target entry, so
+    # a manager's edit of a colleague's entry is decided on that colleague's
+    # employment. projects and agents hold those the body names, the actor's
+    # agent, and those the target entries hold now, as the caller's lookup
+    # read them. targets respond to user_id, project_id and agent_id.
+    def self.fact_scope(actor:, agent:, body:, targets:)
+      fields = body.to_h
+      {
+        user_ids: id_list(actor.id, fields["user_id"], *targets.map(&:user_id)),
+        project_ids: id_list(fields["project_id"], *targets.map(&:project_id)),
+        agent_ids: id_list(agent&.id, fields["agent_id"], *targets.map(&:agent_id))
+      }
+    end
+
+    # Pure: the digest Timekeeping takes of the body it receives, computed
+    # over the JSON this client sends as Timekeeping parses it. A call with
+    # no body sends none, which Timekeeping reads as an empty object.
+    def self.body_digest(body)
+      TimekeepingRules::RequestFingerprint.digest(JSON.parse(JSON.generate(body || {})))
+    end
+
+    # Pure: the distinct ids among values, skipping nil and anything that is
+    # not a whole number.
+    def self.id_list(*values)
+      values.filter_map { |value| Integer(value.to_s, 10, exception: false) }.uniq
+    end
+    private_class_method :id_list
+
     # The EDIT_FIELDS of attributes, as sent.
     def self.edit_fields(attributes)
       forwarded_fields(attributes, actor_kind: "user", operation: :update)
@@ -235,6 +264,10 @@ module Timekeeping
     # same fingerprint the prepared monolith's local owner computes and a
     # receipt either owner stored matches a retry after ownership moves.
     # With no fingerprint no header is sent, and Timekeeping hashes the body.
+    #
+    # targets are the entries a write changes, as the caller's lookup found
+    # them, so its signed facts cover their owners, projects and agents
+    # (fact_scope).
 
     # Returns a CreateAnswer. idempotency_key replaces the key derived from
     # the request, for a caller whose retries run under a new request id,
@@ -252,18 +285,20 @@ module Timekeeping
     # Returns the updated entry Hash. Only the fields the context's writer may
     # forward on update are sent.
     # :reek:LongParameterList
-    def update_entry(context:, generation:, entry_id:, version:, body:, fingerprint: nil)
+    def update_entry(context:, generation:, entry_id:, version:, body:, fingerprint: nil, targets: [])
       path = format(ENTRY_PATH, company_id: context.company.id, entry_id:)
       fields = self.class.forwarded_fields(body, actor_kind: context.actor_kind, operation: :update)
       forward(Net::HTTP::Patch, path, operation: "update", context:, generation:, version:, fingerprint:,
-                                      idempotency_key: request_key(context, "update", entry_id), body: fields)
+                                      idempotency_key: request_key(context, "update", entry_id), body: fields,
+                                      targets:)
     end
 
     # Returns the discarded entry Hash.
-    def destroy_entry(context:, generation:, entry_id:, version:)
+    # :reek:LongParameterList
+    def destroy_entry(context:, generation:, entry_id:, version:, targets: [])
       path = format(ENTRY_PATH, company_id: context.company.id, entry_id:)
       forward(Net::HTTP::Delete, path, operation: "destroy", context:, generation:, version:,
-                                       idempotency_key: request_key(context, "destroy", entry_id))
+                                       idempotency_key: request_key(context, "destroy", entry_id), targets:)
     end
 
     # Moves the entries to the project in one call and returns Timekeeping's
@@ -271,21 +306,22 @@ module Timekeeping
     # entry_ids are ids the caller already resolved inside the company, never
     # raw params. A stale generation refuses the whole call.
     # :reek:LongParameterList
-    def bulk_move(context:, generation:, entry_ids:, project_id:, fingerprint: nil)
+    def bulk_move(context:, generation:, entry_ids:, project_id:, fingerprint: nil, targets: [])
       path = format(BULK_MOVE_PATH, company_id: context.company.id)
       body = self.class.bulk_body(entry_ids:, project_id:)
       forward(Net::HTTP::Post, path, operation: "bulk_move", context:, generation:, fingerprint:,
-                                     idempotency_key: bulk_key(context, "bulk_move", entry_ids), body:)
+                                     idempotency_key: bulk_key(context, "bulk_move", entry_ids), body:, targets:)
     end
 
     # Discards the entries in one call and returns Timekeeping's answer, whose
     # "results" list each entry id as "deleted" or "not_found". The same
     # rules as bulk_move apply to entry_ids and to a stale generation.
-    def bulk_delete(context:, generation:, entry_ids:, fingerprint: nil)
+    # :reek:LongParameterList
+    def bulk_delete(context:, generation:, entry_ids:, fingerprint: nil, targets: [])
       path = format(BULK_DELETE_PATH, company_id: context.company.id)
       forward(Net::HTTP::Post, path, operation: "bulk_delete", context:, generation:, fingerprint:,
                                      idempotency_key: bulk_key(context, "bulk_delete", entry_ids),
-                                     body: self.class.bulk_body(entry_ids:))
+                                     body: self.class.bulk_body(entry_ids:), targets:)
     end
 
     # Returns the stored answer of a destroy this request's key already committed.
@@ -310,13 +346,13 @@ module Timekeeping
     # first body's digest (contracts/timekeeping/entry_api.yml
     # headers.idempotency_answer_fields); with none no header is sent.
     # :reek:LongParameterList
-    def replay_update_entry(context:, generation:, entry_id:, body:, fingerprint: nil, answer_fields: [])
+    def replay_update_entry(context:, generation:, entry_id:, body:, fingerprint: nil, answer_fields: [], targets: [])
       path = format(ENTRY_PATH, company_id: context.company.id, entry_id:)
       fields = self.class.forwarded_fields(body, actor_kind: context.actor_kind, operation: :update)
       forward(Net::HTTP::Patch, path, operation: "update", context:, generation:, fingerprint:,
                                       idempotency_key: request_key(context, "update", entry_id),
                                       version: REPLAY_ONLY_IF_MATCH, body: fields, replay_only: true,
-                                      answer_fields:)
+                                      answer_fields:, targets:)
     end
 
     # Returns the stored answer of a bulk delete this request's key already
@@ -345,9 +381,9 @@ module Timekeeping
       # Returns the answered Hash of a successful call.
       # :reek:LongParameterList
       def forward(request_class, path, operation:, context:, generation:, idempotency_key:, version: nil, body: nil,
-                  replay_only: false, fingerprint: nil, answer_fields: [])
+                  replay_only: false, fingerprint: nil, answer_fields: [], targets: [])
         response = send_forward(request_class, path, operation:, context:, generation:, idempotency_key:, version:,
-                                                     body:, replay_only:, fingerprint:, answer_fields:)
+                                                     body:, replay_only:, fingerprint:, answer_fields:, targets:)
         parse_answer(response, operation:)
       end
 
@@ -355,11 +391,11 @@ module Timekeeping
       # headers as well as its body.
       # :reek:LongParameterList
       def send_forward(request_class, path, operation:, context:, generation:, idempotency_key:, version: nil,
-                       body: nil, replay_only: false, fingerprint: nil, answer_fields: [])
+                       body: nil, replay_only: false, fingerprint: nil, answer_fields: [], targets: [])
         raise Error, "#{EntryApiClient::BASE_URL_ENV} is not set" if @base_url.blank?
 
         request = request_class.new(URI.join(@base_url, path))
-        request["Authorization"] = "Bearer #{token_for(context, body)}"
+        request["Authorization"] = "Bearer #{token_for(context, body, targets)}"
         request["Ownership-Generation"] = generation.to_s
         request["Idempotency-Key"] = idempotency_key
         request["X-Request-Id"] = context.request_id.to_s
@@ -393,30 +429,20 @@ module Timekeeping
         raise Error, "Timekeeping entry #{operation} failed: #{error.class}"
       end
 
-      # The token carries project facts only for the project the body names.
-      # Each call mints a fresh token from facts read once per client.
-      def token_for(context, body)
-        project_ids = [body&.dig("project_id")].compact
-        UserToken.mint(user: context.actor, company: context.company, project_ids:, agent: context.agent,
-                       **token_facts(context, project_ids))
+      # Every call mints its token from facts read for that call alone, inside
+      # the caller's transaction, so a write is never decided on facts an
+      # earlier write of the same client read. Timekeeping decides on these
+      # signed facts and never calls back for them.
+      def token_for(context, body, targets)
+        company = context.company
+        scope = self.class.fact_scope(actor: context.actor, agent: context.agent, body:, targets:)
+        UserToken.mint(user: context.actor, company:, project_ids: scope.fetch(:project_ids), agent: context.agent,
+                       facts: ReferenceFacts.for_write(company:, **scope),
+                       body_digest: self.class.body_digest(body))
       rescue UserToken::NotInCompanyError, UserToken::AgentMismatchError => error
         raise Forbidden, "Timekeeping entry token refused: #{error.class}"
       rescue UserToken::MissingKeyError => error
         raise Error, "Timekeeping entry token unavailable: #{error.class}"
-      end
-
-      # One request or one import writes through one client, so the facts a
-      # token carries are read once per user, company and project set, not once
-      # per write. A Harvest import forwards every row through one client; a
-      # read per row was the per-row company and membership read the importer
-      # must not make.
-      def token_facts(context, project_ids)
-        actor = context.actor
-        company = context.company
-        (@token_facts ||= {})[[company.id, actor.id, project_ids]] ||= {
-          facts: ReferenceFacts.call(company:, project_ids:),
-          primary_role: actor.primary_role(company)
-        }
       end
 
       def refusal_for(operation, response)

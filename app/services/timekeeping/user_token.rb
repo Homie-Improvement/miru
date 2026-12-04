@@ -3,8 +3,8 @@
 module Timekeeping
   # Mints and verifies the short-lived signed token the monolith hands to the
   # Timekeeping service for a user-delegated read or write. The token carries
-  # the reference facts Timekeeping decides on (role, edit window, project
-  # facts) and its signed purpose, so one token speaks for one user in one
+  # the reference facts Timekeeping decides on (role, edit window, and the
+  # users, projects and agents one write names) and its signed purpose, so one token speaks for one user in one
   # company only, and for reads or for writes only.
   #
   # Every call into the jwt gem lives here; callers see only this class and its
@@ -29,7 +29,8 @@ module Timekeeping
     # The verified facts of a token. The role is only ever read beside the
     # company it was issued for.
     Claims = Data.define(:user_id, :company_id, :role, :primary_role, :purpose, :edit_days, :projects, :agent_id,
-                         :jti, :expires_at)
+                         :jti, :expires_at, :users, :missing_project_ids, :agents, :missing_agent_ids, :fact_mark,
+                         :body_digest)
 
     # purpose is :write (the default) or :read. role comes from the same facts
     # the reference endpoint serves, so the two always agree on a user's role
@@ -38,24 +39,32 @@ module Timekeeping
     # which the monolith's locked and billed checks read; Timekeeping's
     # locked and billed rules read it too, so a raised role never unlocks them.
     #
-    # facts and primary_role default to fresh reads. A caller that mints many
-    # tokens for one user, company and project set in one piece of work may
-    # pass the values it read once, so each mint does not read them again.
+    # facts are the write facts Timekeeping decides on
+    # (ReferenceFacts.for_write), signed as they are read, so Timekeeping
+    # never calls back for them while the forwarding request waits. They
+    # default to a fresh read for the user, the agent and project_ids; a
+    # forwarded write passes facts read for every id it names. body_digest
+    # binds the token to the one body it is sent with
+    # (TimekeepingRules::RequestFingerprint.digest); without one no claim is
+    # signed.
     # :reek:LongParameterList
     def self.mint(user:, company:, project_ids: [], agent: nil, purpose: :write, private_key: private_key_from_env,
-                  now: Time.current, facts: ReferenceFacts.call(company:, project_ids:),
-                  primary_role: user.primary_role(company))
+                  now: Time.current,
+                  facts: ReferenceFacts.for_write(company:, project_ids:, user_ids: [user.id],
+                                                  agent_ids: [agent&.id].compact),
+                  primary_role: user.primary_role(company), body_digest: nil)
       raise ArgumentError, "unknown token purpose #{purpose.inspect}" unless PURPOSES.include?(purpose)
 
-      user_facts = facts[:users].find { |listed| listed[:id] == user.id }
+      user_id = user.id
+      user_facts = facts[:users].find { |listed| listed[:id] == user_id }
       raise NotInCompanyError, "user is not employed in this company" unless user_facts
-      if agent && (agent.company_id != company.id || agent.user_id != user.id)
+      if agent && (agent.company_id != company.id || agent.user_id != user_id)
         raise AgentMismatchError, "agent must belong to the same user and company"
       end
 
       issued_at = now.to_i
       payload = {
-        sub: user.id,
+        sub: user_id,
         company_id: company.id,
         role: user_facts[:role],
         primary_role:,
@@ -66,14 +75,20 @@ module Timekeeping
             id: project[:id],
             company_id: project[:company_id],
             billable: project[:billable],
-            member: project[:member_user_ids].include?(user.id)
+            member: project[:member_user_ids].include?(user_id)
           }
         end,
+        users: facts[:users],
+        missing_project_ids: facts[:missing_project_ids],
+        agents: facts[:agents],
+        missing_agent_ids: facts[:missing_agent_ids],
+        fact_mark: facts[:fact_mark],
         iat: issued_at,
         exp: issued_at + TTL.to_i,
         jti: SecureRandom.uuid
       }
       payload[:agent_id] = agent.id if agent
+      payload[:body_digest] = body_digest if body_digest
 
       JWT.encode(payload, private_key, ALGORITHM)
     end
@@ -124,7 +139,13 @@ module Timekeeping
         projects: Array(payload["projects"]),
         agent_id: payload["agent_id"],
         jti: payload.fetch("jti"),
-        expires_at: Time.zone.at(payload.fetch("exp"))
+        expires_at: Time.zone.at(payload.fetch("exp")),
+        users: Array(payload["users"]),
+        missing_project_ids: Array(payload["missing_project_ids"]),
+        agents: Array(payload["agents"]),
+        missing_agent_ids: Array(payload["missing_agent_ids"]),
+        fact_mark: payload["fact_mark"],
+        body_digest: payload["body_digest"]
       )
     end
     private_class_method :claims_from

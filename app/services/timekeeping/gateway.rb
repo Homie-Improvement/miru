@@ -482,7 +482,7 @@ module Timekeeping
       def forward_bulk_move(ownership:, entries:, project:, identity:)
         answer = write_client.bulk_move(context:, generation: ownership.generation,
                                         entry_ids: movable_entry_ids(entries, project), project_id: project.id,
-                                        fingerprint: request_fingerprint(identity))
+                                        fingerprint: request_fingerprint(identity), targets: entries)
         reported?(answer, MOVED_RESULT)
       end
 
@@ -490,7 +490,7 @@ module Timekeeping
         return replay_timekeeping_bulk_delete(entry_ids, identity) if entries.empty?
 
         answer = write_client.bulk_delete(context:, generation: ownership.generation, entry_ids: entries.map(&:id),
-                                          fingerprint: request_fingerprint(identity))
+                                          fingerprint: request_fingerprint(identity), targets: entries)
         reported?(answer, DELETED_RESULT)
       end
 
@@ -623,7 +623,7 @@ module Timekeeping
         answer = write_client.replay_update_entry(
           context:, generation: ownership.generation, entry_id: entry.id,
           body: forwarded_update_body(entry, attributes, project_id: ENTRY_ID_TYPE.cast(project_id)),
-          fingerprint: request_fingerprint(identity), answer_fields: update_answer_fields(attributes)
+          fingerprint: request_fingerprint(identity), answer_fields: update_answer_fields(attributes), targets: [entry]
         )
         answer if supplied_source_matches?(attributes, answer)
       rescue *CONFIRMED_REPLAY_MISSES
@@ -639,7 +639,7 @@ module Timekeeping
         row = write_client.update_entry(context:, generation: ownership.generation, entry_id: entry.id,
                                         version: context.if_match || found.version,
                                         body: forwarded_update_body(entry, attributes, project_id: project.id),
-                                        fingerprint: request_fingerprint(identity))
+                                        fingerprint: request_fingerprint(identity), targets: [entry])
         hydrate(row, user_id: entry.user_id)
       end
 
@@ -1076,7 +1076,7 @@ module Timekeeping
                       body: {}, identity: {}, idempotency_key: request_key(:destroy, entry.id))
         when :timekeeping
           write_client.destroy_entry(context:, generation: ownership.generation, entry_id: entry.id,
-                                     version: found.version)
+                                     version: found.version, targets: [entry])
         end
         true
       end

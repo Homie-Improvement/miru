@@ -341,20 +341,68 @@ RSpec.describe Timekeeping::EntryWriteClient, "forwarded requests" do
                             "source" => "manual", "source_metadata" => {})
   end
 
-  # A Harvest import forwards every row through one client; reading the facts
-  # once per write was a per-row company and membership read.
-  it "reads a token's reference facts once per client and still signs a new token for each write" do
+  def forwarding_claims(request)
+    Timekeeping::UserToken.verify(request.headers["Authorization"].delete_prefix("Bearer "),
+                                  public_key: timekeeping_key_pair.public_key)
+  end
+
+  # A Harvest import forwards every row through one client. Timekeeping
+  # decides on the signed facts alone, so each row's token must be read
+  # afresh: a colleague whose employment ended between two rows is not
+  # employed for the second.
+  it "reads each write's facts afresh, so a colleague who left between two writes is absent from the next token" do
     requests = forwarding_record_requests(:post, forwarding_entries_url, status: 201)
-    allow(Timekeeping::ReferenceFacts).to receive(:call).and_call_original
     client = forwarding_client
 
-    2.times { client.create_entry(context: forwarding_context, generation: 3, body: forwarding_create_body) }
+    client.create_entry(context: forwarding_context, generation: 3, body: forwarding_create_body)
+    forwarding_company.employments.find_by!(user: forwarding_colleague).discard!
+    client.create_entry(context: forwarding_context, generation: 3, body: forwarding_create_body)
 
-    expect(Timekeeping::ReferenceFacts).to have_received(:call).once
-    tokens = requests.map { |request| request.headers["Authorization"].delete_prefix("Bearer ") }
-    claims = tokens.map { |token| Timekeeping::UserToken.verify(token, public_key: timekeeping_key_pair.public_key) }
+    claims = requests.map { |request| forwarding_claims(request) }
     expect(claims.map(&:jti).uniq.size).to eq(2)
     expect(claims.map(&:user_id)).to all(eq(forwarding_admin.id))
+    expect(claims.first.users.pluck("id")).to contain_exactly(forwarding_admin.id, forwarding_colleague.id)
+    expect(claims.last.users.pluck("id")).to eq([forwarding_admin.id])
+  end
+
+  it "signs the owner, project and agent of the entry an update changes, though the body names none of them" do
+    requests = forwarding_record_requests(:patch, "#{forwarding_entries_url}/41")
+    agent = create(:agent, company: forwarding_company, user: forwarding_colleague)
+    target = Data.define(:user_id, :project_id, :agent_id)
+      .new(user_id: forwarding_colleague.id, project_id: forwarding_project.id, agent_id: agent.id)
+
+    forwarding_client.update_entry(context: forwarding_context, generation: 3, entry_id: 41, version: 2,
+                                   body: { "duration" => 45.0 }, targets: [target])
+
+    claims = forwarding_claims(requests.last)
+    expect(claims.users).to contain_exactly({ "id" => forwarding_admin.id, "role" => "admin" },
+                                            { "id" => forwarding_colleague.id, "role" => "employee" })
+    expect(claims.projects.pluck("id")).to eq([forwarding_project.id])
+    expect(claims.agents).to eq([{ "id" => agent.id, "user_id" => forwarding_colleague.id }])
+    expect(claims.missing_agent_ids).to eq([])
+  end
+
+  it "binds the token to the digest of the body it is sent with" do
+    requests = forwarding_record_requests(:post, forwarding_entries_url, status: 201)
+
+    forwarding_client.create_entry(context: forwarding_context, generation: 3, body: forwarding_create_body)
+
+    expect(forwarding_claims(requests.last).body_digest)
+      .to eq(TimekeepingRules::RequestFingerprint.digest(JSON.parse(requests.last.body)))
+  end
+
+  # Timekeeping reads a request with no body as an empty object, so an
+  # ordinary delete and its replay-only form must sign the digest of {}.
+  it "signs the digest of an empty object for a delete that sends no body, replay-only included" do
+    requests = forwarding_record_requests(:delete, "#{forwarding_entries_url}/41")
+    client = forwarding_client
+
+    client.destroy_entry(context: forwarding_context, generation: 3, entry_id: 41, version: 2)
+    client.replay_destroy_entry(context: forwarding_context, generation: 3, entry_id: 41)
+
+    expect(requests.map(&:body)).to all(be_blank)
+    expect(requests.map { |request| forwarding_claims(request).body_digest })
+      .to all(eq(TimekeepingRules::RequestFingerprint.digest({})))
   end
 
   it "sends an update body with only the editable fields, never source, source_metadata or user_id" do
