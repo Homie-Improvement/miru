@@ -17,16 +17,9 @@ class IndependentRuntime < IntegratedRuntime
   APPLICATIONS = %i[monolith timekeeping].freeze
   STATE_DIR = TimekeepingDemo::CLI::DEFAULT_STATE_DIR
   KILL_WAIT_SECONDS = 15
-  # Answers a container's full ID and whether it is running.
-  CONTAINER_STATE_FORMAT = "{{.Id}} {{.State.Running}}"
-
-  # What one restart showed. groups are an application's deployed processes:
-  # its launcher's pid and the ID of every long-running container the
-  # launcher started. A container ID is new each time a container is
-  # started, so a restarted application gets all new identifiers while the
-  # other one keeps its own. versions are the parsed versions-<app>.json files.
-  Restart = Data.define(:app, :fixed_app, :fixed_groups_before, :fixed_groups_after, :restarted_groups_before,
-                        :restarted_groups_after, :versions_before, :versions_after, :restarted_version_rewritten)
+  # Answers a container's full ID, whether it is running and the ID of the
+  # image it runs.
+  CONTAINER_STATE_FORMAT = "{{.Id}} {{.State.Running}} {{.Image}}"
 
   def self.launch(root:, env:, credentials:, ports:, app: nil)
     spawn_env, argv, options = super(root:, env:, credentials:, ports:)
@@ -35,6 +28,23 @@ class IndependentRuntime < IntegratedRuntime
 
   def self.versions_path(root, app)
     File.join(root, STATE_DIR, TimekeepingDemo::CLI.versions_file(app))
+  end
+
+  # app's own record in versions-<app>.json, or nil when the file is missing
+  # or holds no record for app. Raises when the file records any other
+  # application, because each launcher must record only the application it
+  # deployed; a file naming both would let one deploy claim the other's.
+  def self.read_version(root, app)
+    path = versions_path(root, app)
+    return nil unless File.exist?(path)
+
+    record = JSON.parse(File.read(path))
+    raise RestartError, "#{path} is not a JSON object" unless record.is_a?(Hash)
+
+    others = record.keys - [app.to_s]
+    raise RestartError, "#{path} records #{others.join(', ')} besides #{app}" if others.any?
+
+    record[app.to_s]
   end
 
   # The containers of app that run until stopped: one per Procfile.timekeeping
@@ -47,19 +57,20 @@ class IndependentRuntime < IntegratedRuntime
     end
   end
 
-  # The ID of each of app's process containers, in Procfile order. Raises
-  # when one was never recorded or is not running, so a missing process fails
-  # the restart proof instead of shrinking what it compares.
+  # The ID and image of each of app's process containers, in Procfile order,
+  # as RestartVerdict::Container values. Raises when one was never recorded
+  # or is not running, so a missing process fails the restart proof instead
+  # of shrinking what it compares.
   def self.process_container_ids(root, app, env:)
     names = process_containers(root, app)
     unrecorded = names - recorded_containers(root)
     raise RestartError, "#{app} containers were never recorded: #{unrecorded.join(', ')}" if unrecorded.any?
 
     names.map do |name|
-      id, running = docker(env, "inspect", "--format", CONTAINER_STATE_FORMAT, name).to_s.split
+      id, running, image = docker(env, "inspect", "--format", CONTAINER_STATE_FORMAT, name).to_s.split
       raise RestartError, "#{app} container #{name} is not running" unless id && running == "true"
 
-      id
+      RestartVerdict::Container.new(id:, image:)
     end
   end
 
@@ -86,27 +97,32 @@ class IndependentRuntime < IntegratedRuntime
   end
 
   # Stops app abruptly while the other application keeps running, then starts
-  # it again from the current source and waits until both answer.
+  # it again under a new launcher, which rebuilds its image and runs new
+  # containers from the resolved image ID, and waits until both answer.
   #
   # app's launcher and every one of its containers get KILL, never TERM, so
   # nothing it was doing can finish on the way down. For Timekeeping its database goes down with it:
   # new connections are refused and every open session is ended before the
   # processes are killed, and connections are allowed again only just before
-  # the restart. The other application's processes and its recorded version
-  # are read before and after.
+  # the restart. Both applications are snapshotted before and after, as
+  # RestartVerdict::Deployment values, for RestartVerdict.failures to judge.
+  #
+  # The versions file counts as rewritten when its mtime is at or after the
+  # moment the restart began; RestartVerdict also checks that the recorded
+  # image is the one the new containers run.
   def restart!(app)
     fixed_app = (APPLICATIONS - [app]).first
-    fixed_groups_before = application_groups(fixed_app)
-    restarted_groups_before = application_groups(app)
-    versions_before = read_versions
+    fixed_before = deployment(fixed_app)
+    restarted_before = deployment(app)
     restarted_at = Time.now
     with_database_down(app) { kill_application!(app) }
     start_launcher(app)
     wait_until_ready
-    Restart.new(app:, fixed_app:, fixed_groups_before:, fixed_groups_after: application_groups(fixed_app),
-                restarted_groups_before:, restarted_groups_after: application_groups(app),
-                versions_before:, versions_after: read_versions,
-                restarted_version_rewritten: File.mtime(self.class.versions_path(@root, app)) >= restarted_at)
+    RestartVerdict::Restart.new(
+      app:, fixed_app:, fixed_before:, fixed_after: deployment(fixed_app), restarted_before:,
+      restarted_after: deployment(app),
+      restarted_version_rewritten: File.mtime(self.class.versions_path(@root, app)) >= restarted_at
+    )
   end
 
   private
@@ -154,10 +170,10 @@ class IndependentRuntime < IntegratedRuntime
       launcher_reaped[app] = true
     end
 
-    # The launcher's pid and the ID of each of app's process containers, all
-    # as strings so the two kinds compare and sort together.
-    def application_groups(app)
-      [launchers.fetch(app).to_s, *self.class.process_container_ids(@root, app, env: @env)]
+    def deployment(app)
+      RestartVerdict::Deployment.new(launcher: launchers.fetch(app).to_s,
+                                     containers: self.class.process_container_ids(@root, app, env: @env),
+                                     version: self.class.read_version(@root, app))
     end
 
     # The launcher's group and the group of every docker client it started:
@@ -215,13 +231,6 @@ class IndependentRuntime < IntegratedRuntime
         yield
       ensure
         ActiveRecord::Base.connection.execute("ALTER DATABASE #{quoted} WITH ALLOW_CONNECTIONS true")
-      end
-    end
-
-    def read_versions
-      APPLICATIONS.to_h do |app|
-        path = self.class.versions_path(@root, app)
-        [app, File.exist?(path) ? JSON.parse(File.read(path)) : nil]
       end
     end
 end

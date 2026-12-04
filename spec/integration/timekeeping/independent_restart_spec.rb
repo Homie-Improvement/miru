@@ -9,8 +9,10 @@ require "securerandom"
 # prior artifact, then the monolith while Timekeeping stays unchanged;
 # versions recorded". Each application runs under its own
 # `bin/timekeeping-demo up <app>` launcher (:independent_launchers,
-# spec/support/timekeeping/integrated_runtime_independent.rb), started from the
-# current source, which is what a local rebuild deploys.
+# spec/support/timekeeping/integrated_runtime_independent.rb), which builds
+# that application's image, runs its containers from the resolved image ID
+# and records that ID in versions-<app>.json. A restart starts a new launcher,
+# so the restarted application is rebuilt and runs in new containers.
 #
 # Each example puts three kinds of work in flight on both seeded companies
 # after a cutover, then stops one application abruptly (KILL, and for
@@ -21,14 +23,16 @@ require "securerandom"
 #   - unsent outbox rows: entry writes made while Timekeeping's relay is held;
 #   - a handoff in progress: a rollback stopped after close_admission.
 # It then shows that nothing in flight was lost by the restart, that the
-# other application kept its processes and its recorded version, and that
+# other application kept its launcher, its container IDs and its recorded
+# image (RestartVerdict, spec/support/timekeeping/restart_verdict.rb), that the
+# restarted one runs only new containers from the image it recorded, and that
 # resuming the handoff settles every item: the crashed operation is aborted
 # and its reservations are back as before the save, each queued snapshot
 # reaches the projection and none is applied twice, reconciliation is clean,
 # and no company's money changed.
 #
 # The section 12.3 contract suite runs after each restart from
-# `bin/timekeeping-demo proof` (TimekeepingDemo::Proof, row AC4), between this
+# `bin/timekeeping-demo proof AC4` (TimekeepingDemo::Proof, row AC4), between this
 # file's two examples, which it selects by their restarts tag: run inside an
 # example, it would empty the databases the example still uses.
 RSpec.describe "Timekeeping independent restart", :integrated_runtime, :independent_launchers, :two_tenant_seed,
@@ -73,7 +77,8 @@ RSpec.describe "Timekeeping independent restart", :integrated_runtime, :independ
 
           restart = @integrated_runtime.restart!(app)
 
-          expect_fixed_side_unchanged(restart)
+          restart_failures = RestartVerdict.failures(restart)
+          expect(restart_failures).to eq([]), restart_failures.join("\n")
           expect_in_flight_kept(crashed, queued, companies)
 
           # With the relay still held, the resumed run settles, stores the
@@ -154,22 +159,6 @@ RSpec.describe "Timekeeping independent restart", :integrated_runtime, :independ
 
   def restart_ownership
     TimekeepingOwnership.uncached { TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID) }
-  end
-
-  # "Rebuild and restart Timekeeping while the monolith stays at its prior
-  # artifact, then the monolith while Timekeeping stays unchanged; versions recorded"
-  def expect_fixed_side_unchanged(restart)
-    fixed = restart.fixed_app
-    expect(restart.fixed_groups_before.size).to be > 1, "#{fixed}: no started process was found"
-    expect(restart.fixed_groups_after).to eq(restart.fixed_groups_before),
-      "#{fixed} was redeployed while #{restart.app} restarted"
-    expect(restart.versions_before.fetch(fixed)).to be_present, "#{fixed}: no recorded version before the restart"
-    expect(restart.versions_after.fetch(fixed)).to eq(restart.versions_before.fetch(fixed)),
-      "#{fixed}: its recorded version changed while #{restart.app} restarted"
-    expect(restart.versions_after.fetch(restart.app)&.keys).to eq([restart.app.to_s])
-    expect(restart.restarted_version_rewritten).to be(true), "#{restart.app}: the restart recorded no new version"
-    expect(restart.restarted_groups_after & restart.restarted_groups_before).to eq([]),
-      "#{restart.app}: a process survived its restart"
   end
 
   def expect_in_flight_kept(crashed, queued, companies)
