@@ -15,6 +15,10 @@ RSpec.describe "Timekeeping money guard", :integrated_runtime, :two_tenant_seed,
     company_ids = [fork_and_leaf.id, copper_kettle.id]
     # "Use `Timekeeping::FinancialSnapshot.take(company_id:)` and `.compare` once for each company, never a combined total."
     baselines = company_ids.index_with { |id| Timekeeping::FinancialSnapshot.take(company_id: id) }
+    # A before/after compare cannot see a template that prints the same wrong
+    # total every time, so each invoice PDF is also checked against the totals
+    # it should print, before the first transfer and after each one.
+    company_ids.each { |id| Timekeeping::PrintedTotalsCheck.verify!(company_id: id) }
     # "Each baseline must hold invoice values."
     baselines.each do |id, baseline|
       expect(baseline.fetch(:values).keys.map(&:first)).to include(:invoice), "company #{id} baseline holds no invoice"
@@ -27,6 +31,7 @@ RSpec.describe "Timekeeping money guard", :integrated_runtime, :two_tenant_seed,
         company_ids.each do |id|
           later = Timekeeping::FinancialSnapshot.take(company_id: id)
           expect(Timekeeping::FinancialSnapshot.compare(baselines.fetch(id), later)).to eq([]), "#{direction}, company #{id}"
+          Timekeeping::PrintedTotalsCheck.verify!(company_id: id)
         end
       end
     end

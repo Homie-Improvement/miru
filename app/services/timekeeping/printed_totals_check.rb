@@ -12,6 +12,27 @@ module Timekeeping
     # printed value of nil means the PDF did not show that total.
     Mismatch = Data.define(:invoice_id, :field, :printed, :expected)
 
+    # Raised by verify! when any invoice prints a total it should not. The
+    # message names every invoice, field, printed value and expected value.
+    class Mismatched < StandardError
+      attr_reader :mismatches
+
+      def initialize(mismatches)
+        @mismatches = mismatches
+        super(describe(mismatches))
+      end
+
+      private
+
+        def describe(mismatches)
+          lines = mismatches.map do |mismatch|
+            "invoice #{mismatch.invoice_id} #{mismatch.field}: " \
+              "printed #{mismatch.printed.inspect}, expected #{mismatch.expected.inspect}"
+          end
+          "Invoice PDFs print totals that differ from the invoice totals:\n#{lines.join("\n")}"
+        end
+    end
+
     # A missing sub-total or grand total is always wrong. A discount is printed
     # only when the invoice has one, so an absent discount is right when none
     # is expected.
@@ -19,6 +40,41 @@ module Timekeeping
     OPTIONAL_FIELDS = %i[discount].freeze
 
     module_function
+
+    # Prints every invoice of the company to PDF, discarded ones included as
+    # in FinancialSnapshot, and raises Mismatched naming each wrong total. One
+    # browser serves the whole company, so a handoff pays one Chrome start.
+    # Printing errors are not rescued: an invoice that cannot be printed is a
+    # failed check, never a skipped one.
+    def verify!(company_id:)
+      invoices = Company.find(company_id).invoices.order(:id).to_a
+      found = PdfGeneration::BaseService.with_browser do |browser|
+        invoices.flat_map { |invoice| invoice_mismatches(invoice, browser) }
+      end
+      raise Mismatched, found if found.any?
+
+      nil
+    end
+
+    def invoice_mismatches(invoice, browser)
+      expected = PdfGeneration::InvoiceTotals.new(invoice).expected_print
+      pdf = PdfGeneration::InvoiceService.new(invoice).process(browser:)
+      printed = PdfGeneration::PrintedInvoiceText.read(
+        PdfGeneration::PdfText.extract(pdf), labels: printed_labels(expected)
+      )
+      mismatches(invoice_id: invoice.id, printed:, expected:)
+    end
+
+    # The labels the template prints in front of each total, read in the same
+    # locale the template renders in.
+    def printed_labels(expected)
+      {
+        sub_total: I18n.t("pdfs.invoices.sub_total"),
+        total: I18n.t("pdfs.invoices.total_due"),
+        discount: I18n.t("pdfs.invoices.discount"),
+        taxes: expected.fetch(:taxes).map(&:first)
+      }
+    end
 
     # printed and expected: { sub_total:, total:, discount:, taxes: [[label, value], ...] },
     # as PdfGeneration::PrintedInvoiceText.read and InvoiceTotals#expected_print return them.

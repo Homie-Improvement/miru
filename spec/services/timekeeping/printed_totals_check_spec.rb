@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 require "rails_helper"
 require "fileutils"
 require "tmpdir"
@@ -47,7 +49,6 @@ RSpec.describe Timekeeping::PrintedTotalsCheck do
   end
 
   context "more tests 11" do
-# frozen_string_literal: true
   # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
   it "reports a one-cent difference in the printed grand total as one mismatch naming the invoice and both totals" do
     expected = { sub_total: "$1,000.00", total: "$1,087.50", discount: nil, taxes: [["Sales tax", "$87.50"]] }
@@ -65,7 +66,6 @@ RSpec.describe Timekeeping::PrintedTotalsCheck do
   end
 
   context "more tests 12" do
-# frozen_string_literal: true
   it "accepts an absent discount when none is expected but fails a missing grand total" do
     expected = { sub_total: "$500.00", total: "$543.75", discount: nil, taxes: [["Sales tax", "$43.75"]] }
 
@@ -81,7 +81,6 @@ RSpec.describe Timekeeping::PrintedTotalsCheck do
   end
 
   context "more tests 13" do
-# frozen_string_literal: true
   context "with the seeded businesses and a template that prints the wrong grand total", :two_tenant_seed do
     # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
     it "fails when the invoice PDF prints the sub-total as the grand total, naming the invoice and the printed and expected totals" do
@@ -117,7 +116,6 @@ RSpec.describe Timekeeping::PrintedTotalsCheck do
   end
 
   context "more tests 14" do
-# frozen_string_literal: true
   context "with the seeded businesses and the real invoice template", :two_tenant_seed do
     # "The money check reads the totals from the rendered invoice PDF (the document a client receives), before and after each transfer (cutover, rollback, re-cutover), as AC2 and section 10.4 ask."
     it "passes for both seeded companies when the real template prints every total, with and without a discount" do

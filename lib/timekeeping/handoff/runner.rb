@@ -309,6 +309,7 @@ module Timekeeping
           unless loaded&.digest == source_copy.fetch(:load).digest
             raise Refused, "The incoming owner no longer holds the checkpoint this handoff loaded"
           end
+          verify_printed_totals
           @reconciliation = Reconciliation.run(
             source: source_copy.fetch(:source), checkpoint: loaded, projection: read_projection,
             source_intents:, intents:, next_entry_id:,
@@ -495,6 +496,14 @@ module Timekeeping
         # money is ever compared with or summed into another's.
         def take_money
           Company.order(:id).pluck(:id).index_with { |company_id| FinancialSnapshot.take(company_id:) }
+        end
+
+        # Fails the handoff before the flip when any invoice PDF prints a total
+        # it should not. It runs here and not in take_money, because an abort
+        # repeats an unfinished settle, and a settle that raised on a broken
+        # template would leave billing fenced with no way to abort.
+        def verify_printed_totals
+          Company.order(:id).pluck(:id).each { |company_id| PrintedTotalsCheck.verify!(company_id:) }
         end
 
         def read_projection
