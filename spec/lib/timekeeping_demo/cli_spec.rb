@@ -140,7 +140,7 @@ RSpec.describe TimekeepingDemo::CLI, "up with a recording supervisor" do
     end
   end
 
-  it "up hands the supervisor only the two web apps, both relay workers and the invoice-operation worker, and writes versions.json" do
+  it "up hands the supervisor only the two web apps, the reference listener, both relay workers and the invoice-operation worker, and writes versions.json" do
     saved = ENV.to_h.slice("TIMEKEEPING_DATABASE_URL", "DB_USER", "DATABASE_URL")
     supervisor = recording_supervisor_class.new
     Dir.mktmpdir("timekeeping-demo-state") do |state_dir|
@@ -157,8 +157,10 @@ RSpec.describe TimekeepingDemo::CLI, "up with a recording supervisor" do
       prepare_names = %w[monolith_prepare timekeeping_prepare]
       expect(supervisor.specs.map(&:name)).to include(*prepare_names)
       names = supervisor.specs.map(&:name).uniq - prepare_names
-      expect(names).to contain_exactly("monolith_web", "monolith_relay", "monolith_invoice_operations",
-                                       "timekeeping_web", "timekeeping_relay")
+      # The monolith's reference listener runs beside them, so Timekeeping's
+      # reference read never waits for a monolith web thread.
+      expect(names).to contain_exactly("monolith_web", "monolith_reference", "monolith_relay",
+                                       "monolith_invoice_operations", "timekeeping_web", "timekeeping_relay")
       expect(supervisor.specs.flat_map(&:argv)).not_to include("config/solid_queue.yml")
 
       # "`bin/timekeeping-demo up` starts the runtime and records each application's version or artifact digest to a file."
@@ -703,7 +705,7 @@ RSpec.describe TimekeepingDemo::CLI, "up with one application" do
 
   # "Rebuild and restart Timekeeping while the monolith stays at its prior artifact, then the monolith while Timekeeping stays unchanged; versions recorded"
   {
-    "monolith" => %w[monolith_web monolith_relay monolith_invoice_operations],
+    "monolith" => %w[monolith_web monolith_reference monolith_relay monolith_invoice_operations],
     "timekeeping" => %w[timekeeping_web timekeeping_relay]
   }.each do |app, names|
     it "up #{app} prepares and starts only #{app}'s processes and records only its version in versions-#{app}.json" do
@@ -1351,5 +1353,17 @@ RSpec.describe TimekeepingDemo::CLI, "up with a dotenv file to mount" do
 
     unmounted = dotenv_mount_specs(caller_env)
     expect(unmounted.none? { |spec| spec.argv.any? { |argument| argument.include?(".env") } }).to be(true)
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "gives the reference listener port 3002 by default, takes MONOLITH_REFERENCE_PORT, and refuses one that is not a port" do
+    expect(described_class.ports({})).to eq(monolith: 3000, timekeeping: 3100, monolith_reference: 3002)
+    expect(described_class.ports("MONOLITH_REFERENCE_PORT" => "4102").fetch(:monolith_reference)).to eq(4102)
+
+    %w[abc 0 65536].each do |value|
+      expect { described_class.ports("MONOLITH_REFERENCE_PORT" => value) }
+        .to raise_error(TimekeepingDemo::ConfigurationError, /MONOLITH_REFERENCE_PORT/)
+    end
   end
 end
