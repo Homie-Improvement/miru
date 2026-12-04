@@ -422,13 +422,15 @@ RSpec.describe Timekeeping::Handoff::Reconciliation, "check by check" do
   end
 
   it "reports a stored discount and the printed values it moves, by identifiers only" do
+    # Both sides print their expected total line, so no misprint joins the stored changes listed below.
+    printed_total = { [:printed_row, 9, :total] => "Total Due", [:expected_row, 9, :total] => "Total Due" }
     before_values = {
       [:invoice, 9, :discount] => BigDecimal("5"), [:pdf_total, 9, :invoice_discount] => "$5.00",
-      [:pdf_total, 9, :total] => "$95.00"
+      [:pdf_total, 9, :total] => "$95.00", **printed_total
     }
     after_values = {
       [:invoice, 9, :discount] => BigDecimal("15"), [:pdf_total, 9, :invoice_discount] => "$15.00",
-      [:pdf_total, 9, :total] => "$85.00"
+      [:pdf_total, 9, :total] => "$85.00", **printed_total
     }
     money_before = { 101 => recon_checks_snapshot(101, before_values), 202 => recon_checks_snapshot(202) }
     money_after = { 101 => recon_checks_snapshot(101, after_values), 202 => recon_checks_snapshot(202) }
@@ -834,6 +836,124 @@ RSpec.describe Timekeeping::Handoff::Reconciliation, "check by check" do
   it "keeps the check table frozen" do
     expect(described_class::CHECKS).to be_frozen
     expect(described_class::INTENT_RULES).to be_frozen
+  end
+
+  context "more tests 2", "check by check" do
+  # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
+  # The same misprint on both sides must still fail: a before/after diff alone would cancel it out.
+  it "fails only the company whose printed PDF total misprints, and keeps the printed and expected totals out of the report and its events" do
+    misprinted_values = {
+      [:invoice, 9, :amount] => BigDecimal("108.75"),
+      [:printed_row, 9, :sub_total] => "Sub Total $100.00",
+      [:expected_row, 9, :sub_total] => "Sub Total $100.00",
+      [:printed_row, 9, :total] => "Total Due $100.00",
+      [:expected_row, 9, :total] => "Total Due $108.75"
+    }
+    money = { 101 => recon_checks_snapshot(101, misprinted_values), 202 => recon_checks_snapshot(202) }
+
+    result = recon_checks_run(money_before: money, money_after: money)
+
+    misprinted = result.companies.fetch(101).checks.fetch(:money).select { |difference| difference.reason == :misprinted }
+    expect(misprinted).not_to be_empty
+    expect(misprinted.map(&:company_id).uniq).to eq([101])
+    expect(misprinted.map { |difference| difference.row_key }).to all(include(9))
+    expect(result.companies.fetch(101)).to be_abort
+    expect(result.companies.fetch(202)).not_to be_abort
+    expect(result.companies.fetch(202).checks.values.flatten).to eq([])
+
+    # The handoff report and its signals carry identifiers only, never money values.
+    report_json = JSON.generate(result.to_h)
+    expect(report_json).not_to include("100.00")
+    expect(report_json).not_to include("108.75")
+
+    financial = RailsEventViewer::Entry.where(name: "Timekeeping::FinancialSnapshotChanged")
+    reconciliation = RailsEventViewer::Entry.where(name: "Timekeeping::ReconciliationDifferenceFound")
+    expect { described_class.report(result) }.not_to change { financial.count }
+    stored = reconciliation.order(:id).last(misprinted.size).map { |row| JSON.generate(row.payload) }
+    expect(stored).not_to be_empty
+    stored.each do |payload|
+      expect(payload).not_to include("100.00")
+      expect(payload).not_to include("108.75")
+    end
+  end
+  end
+
+  context "more tests 3", "check by check" do
+  # A wrong grand total that is the same before and after the transfer must still fail the money check.
+  it "fails the money check of a company whose before and after snapshots print the same wrong grand total" do
+    misprinted_values = {
+      [:invoice, 9, :amount] => BigDecimal("108.75"),
+      [:expected_row, 9, :sub_total] => "Sub Total $100.00",
+      [:printed_row, 9, :sub_total] => "Sub Total $100.00",
+      [:expected_row, 9, :total] => "Total Due $108.75",
+      [:printed_row, 9, :total] => "Total Due $100.00"
+    }
+    money_before = { 101 => recon_checks_snapshot(101, misprinted_values), 202 => recon_checks_snapshot(202) }
+    money_after = { 101 => recon_checks_snapshot(101, misprinted_values), 202 => recon_checks_snapshot(202) }
+
+    result = recon_checks_run(money_before:, money_after:)
+
+    money = result.companies.fetch(101).checks.fetch(:money)
+    expect(money.map(&:reason)).to include(:misprinted)
+    expect(money.map(&:company_id).uniq).to eq([101])
+    expect(result.companies.fetch(101)).to be_abort
+    expect(result.companies.fetch(202)).not_to be_abort
+    expect(result.companies.fetch(202).checks.values.flatten).to eq([])
+    # The report carries identifiers only, never money values.
+    expect(JSON.generate(result.companies.fetch(101).to_report)).not_to include("108.75")
+  end
+  end
+
+  context "more tests 4", "check by check" do
+  # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
+  # The report keeps to identifiers, so the totals themselves are named by FinancialSnapshot.misprints instead.
+  it "names the misprinted invoice and row in the money check without putting either total in the report" do
+    clean = {
+      [:invoice, 9, :amount] => BigDecimal("100"),
+      [:printed_row, 9, :sub_total] => "Sub Total $91.25", [:expected_row, 9, :sub_total] => "Sub Total $91.25",
+      [:printed_row, 9, :total] => "Total Due $99.23", [:expected_row, 9, :total] => "Total Due $99.23"
+    }
+    misprinted = clean.merge([:printed_row, 9, :total] => "Total Due $91.25")
+    money_before = recon_checks_snapshots.merge(101 => recon_checks_snapshot(101, clean))
+    money_after = recon_checks_snapshots.merge(101 => recon_checks_snapshot(101, misprinted))
+
+    result = recon_checks_run(money_before:, money_after:)
+
+    misprints = result.companies.fetch(101).checks.fetch(:money).select { |d| d.reason == :misprinted }
+    expect(misprints).not_to be_empty
+    expect(misprints.map(&:company_id).uniq).to eq([101])
+    expect(misprints).to all(satisfy { |d| d.row_key.include?(9) && d.field.to_s == "total" })
+    expect(result.companies.fetch(101)).to be_abort
+    expect(result.companies.fetch(202)).not_to be_abort
+    report = JSON.generate(result.companies.fetch(101).to_report)
+    expect(report).not_to include("99.23")
+    expect(report).not_to include("91.25")
+  end
+  end
+
+  context "more tests 5", "check by check" do
+  # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
+  # The same defect on both sides cancels out of a before/after compare, so it must still fail here.
+  it "fails the money check of a company whose before and after snapshots carry the same wrong printed total, without money in the report" do
+    misprinted = {
+      [:invoice, 9, :amount] => BigDecimal("108.75"),
+      [:expected_row, 9, :sub_total] => "Sub Total $100.00",
+      [:printed_row, 9, :sub_total] => "Sub Total $100.00",
+      [:expected_row, 9, :total] => "Total Due $108.75",
+      [:printed_row, 9, :total] => "Total Due $100.00"
+    }
+    snapshots = { 101 => recon_checks_snapshot(101, misprinted), 202 => recon_checks_snapshot(202) }
+
+    result = recon_checks_run(money_before: snapshots, money_after: snapshots)
+
+    money = result.companies.fetch(101).checks.fetch(:money)
+    expect(money.map(&:reason)).to include(:misprinted)
+    expect(money.select { |difference| difference.reason == :misprinted }.map(&:company_id).uniq).to eq([101])
+    expect(money.select { |difference| difference.reason == :misprinted }.map(&:row_key).flatten).to include(9)
+    expect(result.companies.fetch(101)).to be_abort
+    expect(result.companies.fetch(202)).not_to be_abort
+    expect(JSON.generate(result.companies.fetch(101).to_report)).not_to include("108.75")
+  end
   end
 end
 
