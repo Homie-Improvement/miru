@@ -12,7 +12,7 @@ RSpec.describe Timekeeping::LocalOwner, "entry writes naming an agent against a 
   let(:company) { create(:company) }
   let(:other_company) { create(:company) }
   let(:employee) { create(:user) }
-  let(:project) { create(:project, client: create(:client, company:)) }
+  let(:project) { create(:project, billable: true, client: create(:client, company:)) }
   let!(:user_actor) { described_class::Actor.user(user_id: employee.id, role: "employee") }
 
   before do

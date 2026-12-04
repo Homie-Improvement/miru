@@ -198,6 +198,9 @@ module Timekeeping
         committed = stored_values(entry).merge(fields)
         return WriteOutcome.refusal(:not_found) unless agent_owned?(command, committed["agent_id"], committed["user_id"])
 
+        refusal = value_refusal(command, committed)
+        return refusal if refusal
+
         single_change(entry, fields)
       end
 
@@ -312,6 +315,26 @@ module Timekeeping
       # the projection's own agent checks stay as the backstop.
       def agent_owned?(command, agent_id, user_id)
         EntryDecision.agent_owner(agent_id:, user_id:, company_agents: command.facts.agent_owners) == :ok
+      end
+
+      # The duration bound and S3, the monolith entry model's own rules, on the
+      # values the entry holds after the write. A project the facts list as
+      # missing is not billable, as the model reads a missing project. A
+      # project they never asked about means the row moved to it after the
+      # facts were read; guessing its billable flag could refuse a valid
+      # update, so the write answers version_conflict and the retry reads
+      # fresh facts.
+      def value_refusal(command, committed)
+        project_id = committed["project_id"]
+        facts = command.facts
+        project = facts.projects.find { |candidate| candidate.id == project_id }
+        unless project || facts.missing_project_ids.include?(project_id)
+          return WriteOutcome.refusal(:version_conflict)
+        end
+
+        decision = EntryDecision.values(duration: committed["duration"], bill_status: committed["bill_status"],
+                                        project_billable: project&.billable)
+        WriteOutcome.refusal(decision) unless decision == :ok
       end
 
       def stored_values(entry)

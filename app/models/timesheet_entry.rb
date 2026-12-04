@@ -58,7 +58,9 @@ class TimesheetEntry < ApplicationRecord
   after_create { notify_created }
 
   validates :duration, :work_date, :bill_status, :review_status, presence: true
-  validates :duration, numericality: { less_than_or_equal_to: 6000000, greater_than_or_equal_to: 0.0 }
+  validates :duration, numericality: {
+    less_than_or_equal_to: TimekeepingRules::EntryRules::MAX_DURATION, greater_than_or_equal_to: 0.0
+  }
   validates :source, inclusion: { in: SOURCES }
   validates :proof_url, length: { maximum: 2000 }, allow_blank: true
   validate :validate_agent_exists, if: -> { !agent_id.nil? && will_save_change_to_agent_id? }

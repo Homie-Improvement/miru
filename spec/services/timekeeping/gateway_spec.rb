@@ -7455,3 +7455,110 @@ RSpec.describe Timekeeping::Gateway, "legacy update and delete receipts by idemp
     end
   end
 end
+
+RSpec.describe Timekeeping::Gateway, "the request's If-Match on updates" do
+  let(:request_if_match_company) { create(:company) }
+  let(:request_if_match_project) do
+    create(:project, billable: true, client: create(:client, company: request_if_match_company))
+  end
+  let(:request_if_match_user) { timekeeping_member(request_if_match_company, "admin") }
+
+  def request_if_match_context(if_match, key: nil)
+    Timekeeping::WriteContext.new(company: request_if_match_company, actor: request_if_match_user, actor_kind: "user",
+                                  request_id: SecureRandom.uuid, if_match:, idempotency_key: key)
+  end
+
+  context "when Timekeeping owns the entries", committed_data: true do
+    # Stands for the entry Timekeeping stores after a second writer moved it to version 2.
+    let(:request_if_match_entry) do
+      Timekeeping::LocalEntry.create!(
+        company_id: request_if_match_company.id, user_id: request_if_match_user.id,
+        project_id: request_if_match_project.id, work_date: Date.current, duration: 30.0, note: "Second writer",
+        bill_status: "unbilled", version: 2
+      )
+    end
+
+    before do
+      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(owner: "timekeeping", generation: 2)
+    end
+
+    def request_if_match_answer
+      Timekeeping::LocalOwner::RESPONSE_FIELDS.index_with do |field|
+        Timekeeping::EntryOutbox.json_value(field == "locked" ? false : request_if_match_entry.read_attribute(field))
+      end
+    end
+
+    def forward_note_update(if_match, write_client)
+      read_client = instance_double(Timekeeping::EntryApiClient)
+      allow(read_client).to receive(:show_entry) { request_if_match_answer }
+      described_class.new(context: request_if_match_context(if_match), write_client:, read_client:)
+                     .update(entry_id: request_if_match_entry.id, project: request_if_match_project,
+                             attributes: { note: "Stale writer" }, authorize: ->(_) { })
+    end
+
+    it "sends the request's If-Match, not the version the lookup read, and raises the owner's 409 without a resend" do
+      sent_versions = []
+      write_client = instance_double(Timekeeping::EntryWriteClient)
+      allow(write_client).to receive(:update_entry) do |**arguments|
+        sent_versions << arguments[:version]
+        raise Timekeeping::EntryWriteClient::Conflict
+      end
+
+      expect { forward_note_update("1", write_client) }.to raise_error(Timekeeping::EntryWriteClient::Conflict)
+
+      expect(sent_versions).to eq(["1"])
+    end
+
+    it "sends the version the lookup read when the request carries no If-Match" do
+      sent_versions = []
+      write_client = instance_double(Timekeeping::EntryWriteClient)
+      allow(write_client).to receive(:update_entry) do |**arguments|
+        sent_versions << arguments[:version]
+        request_if_match_answer.merge("note" => "Stale writer", "version" => 3)
+      end
+
+      forward_note_update(nil, write_client)
+
+      expect(sent_versions).to eq([2])
+    end
+  end
+
+  context "when the legacy store owns the entries" do
+    let(:request_if_match_entry) do
+      create(:timesheet_entry, user: request_if_match_user, project: request_if_match_project, bill_status: :unbilled,
+                               note: "Second writer")
+    end
+
+    def legacy_note_update(if_match, note, key: nil)
+      described_class.new(context: request_if_match_context(if_match, key:))
+                     .update(entry_id: request_if_match_entry.id, project: request_if_match_project,
+                             attributes: { note: }, authorize: ->(_) { })
+    end
+
+    it "refuses an If-Match naming a version the entry does not hold and leaves the row unchanged" do
+      expect(request_if_match_entry.version).to eq(0)
+
+      expect { legacy_note_update("1", "Stale writer") }.to raise_error(Timekeeping::EntryWriteClient::Conflict)
+
+      expect(request_if_match_entry.reload.note).to eq("Second writer")
+    end
+
+    it "saves an update whose If-Match names the stored version, and one with no If-Match" do
+      legacy_note_update("0", "Matching writer")
+      expect(request_if_match_entry.reload.note).to eq("Matching writer")
+
+      legacy_note_update(nil, "Unconditional writer")
+      expect(request_if_match_entry.reload.note).to eq("Unconditional writer")
+    end
+
+    it "replays a committed update's receipt to a retry whose If-Match no longer matches" do
+      first = legacy_note_update(nil, "Committed edit", key: "legacy-if-match-retry")
+      request_if_match_entry.update_columns(note: "Later edit")
+
+      replayed = legacy_note_update("1", "Committed edit", key: "legacy-if-match-retry")
+
+      expect([replayed.id, replayed.note]).to eq([first.id, "Committed edit"])
+      expect(request_if_match_entry.reload.note).to eq("Later edit")
+    end
+  end
+end

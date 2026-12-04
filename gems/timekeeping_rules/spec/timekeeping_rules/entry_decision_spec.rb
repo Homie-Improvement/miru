@@ -38,4 +38,42 @@ RSpec.describe TimekeepingRules::EntryDecision do
       expect(described_class.version(if_match: "2", current_version: 3)).to eq(:version_conflict)
     end
   end
+
+  context "more tests 2" do
+    # "Duration above the bound (6,000,001; `timesheet_entry.rb:61` allows at most 6,000,000)"
+    it "values accepts exactly 6000000 and refuses 6000000.5 and 6000001 as duration_out_of_range" do
+      decide = ->(duration) { described_class.values(duration:, bill_status: "unbilled", project_billable: true) }
+
+      expect(TimekeepingRules::EntryRules::MAX_DURATION).to eq(6_000_000)
+      expect(decide.call(6_000_000)).to eq(:ok)
+      expect(decide.call(6_000_000.0)).to eq(:ok)
+      expect(decide.call(0.0)).to eq(:ok)
+      expect(decide.call(6_000_000.5)).to eq(:duration_out_of_range)
+      expect(decide.call(6_000_001)).to eq(:duration_out_of_range)
+    end
+  end
+
+  context "more tests 3" do
+    # "`bill_status` "unbilled" on an entry of a non-billable project: before cutover 422 "You can't create an unbilled entry for non-billable projects""
+    it "values refuses unbilled on a non-billable or unknown project and allows every other pairing" do
+      decide = lambda do |bill_status, project_billable|
+        described_class.values(duration: 30.0, bill_status:, project_billable:)
+      end
+
+      expect(decide.call("unbilled", false)).to eq(:unbilled_non_billable_project)
+      expect(decide.call("unbilled", nil)).to eq(:unbilled_non_billable_project)
+      expect(decide.call("unbilled", true)).to eq(:ok)
+      expect(decide.call("non_billable", false)).to eq(:ok)
+      expect(decide.call("billed", false)).to eq(:ok)
+    end
+  end
+
+  context "more tests 4" do
+    # The legacy model lists the duration error before the billable-project error,
+    # and the main app renders only the first one.
+    it "values reports the duration refusal first when both rules are broken" do
+      expect(described_class.values(duration: 6_000_001, bill_status: "unbilled", project_billable: false))
+        .to eq(:duration_out_of_range)
+    end
+  end
 end

@@ -45,6 +45,41 @@ RSpec.describe Timekeeping::LocalOwner do
     expect(entry_a.reload.attributes).to eq(attributes_before)
     expect(timekeeping_row_counts).to eq(counts_before)
   end
+
+  context "more tests 2" do
+    # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
+    # The billable flag must come only from the entry's own company: a billable project of
+    # another company must never decide this entry's rule.
+    it "refuses an unbilled update on a non-billable stored project even when another company holds a billable project, and the refusal names no project" do
+      generation = prepare_local_ownership!.generation.to_s
+      company_a = create(:company)
+      company_b = create(:company)
+      owner = timekeeping_member(company_a, "owner")
+      timekeeping_member(company_b, "owner", user: owner)
+      project_a = create(:project, billable: false, client: create(:client, company: company_a))
+      project_b = create(:project, billable: true, client: create(:client, company: company_b))
+      entry = Timekeeping::LocalEntry.create!(
+        company_id: company_a.id, user_id: owner.id, project_id: project_a.id, work_date: Date.current,
+        duration: 30.0, note: "seed", bill_status: "non_billable"
+      )
+      attributes_before = entry.reload.attributes
+      counts_before = timekeeping_row_counts
+
+      outcome = described_class.call(
+        operation: :update, company_id: company_a.id, generation:,
+        actor: described_class::Actor.user(user_id: owner.id, role: "owner"),
+        params: { "idempotency_key" => "tenant-billable-#{project_b.id}", "entry_id" => entry.id,
+                  "body" => { "bill_status" => "unbilled" } }
+      )
+
+      expect(outcome.status).to eq(422)
+      expect(outcome.body).to eq("reason" => "unbilled_non_billable_project")
+      expect(outcome.body.to_json).not_to include(project_a.id.to_s)
+      expect(outcome.body.to_json).not_to include(project_b.id.to_s)
+      expect(entry.reload.attributes).to eq(attributes_before)
+      expect(timekeeping_row_counts).to eq(counts_before)
+    end
+  end
 end
 
 RSpec.describe Timekeeping::LocalOwner, "foreign project differing only in company" do

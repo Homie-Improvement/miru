@@ -83,6 +83,13 @@ RSpec.describe TimesheetEntry, type: :model do
         .is_greater_than_or_equal_to(0.0)
     end
 
+    it "reads its duration bound from the shared entry rules and keeps the legacy message" do
+      entry = build(:timesheet_entry, project:, duration: TimekeepingRules::EntryRules::MAX_DURATION + 1)
+
+      expect(entry).not_to be_valid
+      expect(entry.errors.full_messages).to include("Duration must be less than or equal to 6000000")
+    end
+
     it "is invalid when agent_id names no agent" do
       entry = build(:timesheet_entry, project:)
       entry.agent_id = Agent.maximum(:id).to_i + 1_000

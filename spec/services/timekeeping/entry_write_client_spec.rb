@@ -166,6 +166,20 @@ RSpec.describe Timekeeping::EntryWriteClient do
     end
   end
 
+  context "more tests 6" do
+    # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
+    it "maps 422 duration_out_of_range and unbilled_non_billable_project to their own Rejected errors" do
+      duration = described_class.refusal_error(operation: "update", status: 422, reason: "duration_out_of_range")
+      billable = described_class.refusal_error(operation: "update", status: 422, reason: "unbilled_non_billable_project")
+
+      expect(duration).to be_a(Timekeeping::EntryWriteClient::DurationOutOfRange)
+      expect(duration).to be_a(Timekeeping::EntryWriteClient::Rejected)
+      expect(billable).to be_a(Timekeeping::EntryWriteClient::UnbilledNonBillableProject)
+      expect(billable).to be_a(Timekeeping::EntryWriteClient::Rejected)
+      expect(duration).not_to be_a(Timekeeping::EntryWriteClient::UnbilledNonBillableProject)
+    end
+  end
+
   describe "#replay_update_entry" do
     include_context "timekeeping replay-only update client"
 

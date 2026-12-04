@@ -10,7 +10,7 @@ require "rails_helper"
 RSpec.describe Timekeeping::LocalOwner, "with competing writers", committed_data: true do
   let(:company) { create(:company) }
   let(:employee) { create(:user) }
-  let(:project) { create(:project, client: create(:client, company:)) }
+  let(:project) { create(:project, billable: true, client: create(:client, company:)) }
   let!(:actor) { described_class::Actor.user(user_id: employee.id, role: "employee") }
 
   before do

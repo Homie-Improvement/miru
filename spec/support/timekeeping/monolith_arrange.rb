@@ -44,8 +44,10 @@ module TimekeepingContract
       user.id
     end
 
-    def project(company:)
-      create(:project, client: create(:client, company_id: company)).id
+    # billable is set explicitly because the factory's default project is not
+    # billable, and S3 refuses an unbilled entry on such a project.
+    def project(company:, billable: true)
+      create(:project, billable:, client: create(:client, company_id: company)).id
     end
 
     def token_for(user_id)
