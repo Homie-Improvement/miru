@@ -213,7 +213,7 @@ module Timekeeping
         _entries, decision = locked_decision(request)
         return conflict_refusal(decision[:conflicts]) unless decision[:conflicts].empty?
 
-        admitted = request.entry_ids.map { |entry_id| { "entry_id" => entry_id, "company_id" => request.company_id } }
+        admitted = request.entry_ids.uniq.map { |entry_id| { "entry_id" => entry_id, "company_id" => request.company_id } }
         WriteOutcome.success(200, "entries" => admitted)
       end
 

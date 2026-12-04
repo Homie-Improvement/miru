@@ -257,7 +257,7 @@ module Timekeeping
           return conflict_refusal(decision[:conflicts]) unless decision[:conflicts].empty?
 
           checkpoint.call(:rules_checked)
-          Outcome.success(200, "entries" => entry_answers(request.entry_ids))
+          Outcome.success(200, "entries" => entry_answers(request.entry_ids.uniq))
         end
 
         def prepare_decision(entries)
