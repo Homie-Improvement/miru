@@ -299,14 +299,19 @@ module Timekeeping
     # Timekeeping never writes on this call: with no stored answer it answers
     # 404 (RecordNotFound), with another request's receipt under the key 422
     # (KeyReused), and an instance that predates replay-only updates refuses
-    # the fixed If-Match as a version conflict (Conflict).
+    # the fixed If-Match as a version conflict (Conflict). answer_fields names
+    # the body's fields read from the entry as it is now, which Timekeeping
+    # takes from the stored answer when it matches a receipt stored under the
+    # first body's digest (contracts/timekeeping/entry_api.yml
+    # headers.idempotency_answer_fields); with none no header is sent.
     # :reek:LongParameterList
-    def replay_update_entry(context:, generation:, entry_id:, body:, fingerprint: nil)
+    def replay_update_entry(context:, generation:, entry_id:, body:, fingerprint: nil, answer_fields: [])
       path = format(ENTRY_PATH, company_id: context.company.id, entry_id:)
       fields = self.class.forwarded_fields(body, actor_kind: context.actor_kind, operation: :update)
       forward(Net::HTTP::Patch, path, operation: "update", context:, generation:, fingerprint:,
                                       idempotency_key: request_key(context, "update", entry_id),
-                                      version: REPLAY_ONLY_IF_MATCH, body: fields, replay_only: true)
+                                      version: REPLAY_ONLY_IF_MATCH, body: fields, replay_only: true,
+                                      answer_fields:)
     end
 
     # Returns the stored answer of a bulk delete this request's key already
@@ -343,9 +348,9 @@ module Timekeeping
       # Returns the answered Hash of a successful call.
       # :reek:LongParameterList
       def forward(request_class, path, operation:, context:, generation:, idempotency_key:, version: nil, body: nil,
-                  replay_only: false, fingerprint: nil)
+                  replay_only: false, fingerprint: nil, answer_fields: [])
         response = send_forward(request_class, path, operation:, context:, generation:, idempotency_key:, version:,
-                                                     body:, replay_only:, fingerprint:)
+                                                     body:, replay_only:, fingerprint:, answer_fields:)
         parse_answer(response, operation:)
       end
 
@@ -353,7 +358,7 @@ module Timekeeping
       # headers as well as its body.
       # :reek:LongParameterList
       def send_forward(request_class, path, operation:, context:, generation:, idempotency_key:, version: nil,
-                       body: nil, replay_only: false, fingerprint: nil)
+                       body: nil, replay_only: false, fingerprint: nil, answer_fields: [])
         raise Error, "#{EntryApiClient::BASE_URL_ENV} is not set" if @base_url.blank?
 
         request = request_class.new(URI.join(@base_url, path))
@@ -361,7 +366,7 @@ module Timekeeping
         request["Ownership-Generation"] = generation.to_s
         request["Idempotency-Key"] = idempotency_key
         request["X-Request-Id"] = context.request_id.to_s
-        optional_headers(version:, replay_only:, fingerprint:).each { |name, value| request[name] = value }
+        optional_headers(version:, replay_only:, fingerprint:, answer_fields:).each { |name, value| request[name] = value }
         unless body.nil?
           request["Content-Type"] = "application/json"
           request.body = JSON.generate(body)
@@ -376,11 +381,12 @@ module Timekeeping
       end
 
       # The headers a call sends only when it has their value.
-      def optional_headers(version:, replay_only:, fingerprint:)
+      def optional_headers(version:, replay_only:, fingerprint:, answer_fields:)
         {
           "If-Match" => version&.to_s,
           REPLAY_ONLY_HEADER => (REPLAY_ONLY_VALUE if replay_only),
-          TimekeepingRules::RequestFingerprint::HEADER => fingerprint
+          TimekeepingRules::RequestFingerprint::HEADER => fingerprint,
+          TimekeepingRules::AnswerFields::HEADER => answer_fields.join(TimekeepingRules::AnswerFields::SEPARATOR).presence
         }.compact
       end
 

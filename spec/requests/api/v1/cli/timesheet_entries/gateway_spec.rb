@@ -174,4 +174,149 @@ RSpec.describe "Api::V1::Cli::TimesheetEntries through the entry gateway", type:
       expect(entry.reload).to have_attributes(note: "Before", duration: 30.0, discarded_at: nil)
     end
   end
+
+  context "more tests 2", type: :request do
+  let(:fake) do
+    TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key,
+                                             policies: { named_fingerprint: false })
+  end
+  let(:billing_owner) { create(:user, current_workspace_id: company.id) }
+
+  around { |example| with_forwarded_timekeeping_env { example.run } }
+
+  before do
+    create(:employment, company:, user: billing_owner)
+    billing_owner.add_role :owner, company
+    arrange_forwarded_timekeeping(fake, company:, users: { user => "employee", billing_owner => "owner" }, project:)
+  end
+
+  it "replays the stored 200 for a same-key CLI update retry whose older body-digest receipt left out source_metadata after the metadata changed and the entry was billed" do
+    entry_id = fake.add_entry(company_id: company.id, user_id: user.id, project_id: project.id,
+                              work_date: Date.current.iso8601, source: "cli", source_metadata: {}).fetch("id")
+    headers = cli_headers.merge("Idempotency-Key" => "cli-older-receipt-source-metadata")
+    params = { timesheet_entry: { project_id: project.id, duration_minutes: 45, work_date: Date.current.iso8601,
+                                  note: "Edited from CLI" } }
+
+    send_request :patch, api_v1_cli_timesheet_entry_path(entry_id), params:, headers: headers
+    expect(response).to have_http_status(:ok)
+    first_answer = json_response.deep_dup
+
+    # A later update by an owner changes the metadata and bills the entry.
+    later = fake.call("PATCH", "/v1/companies/#{company.id}/entries/#{entry_id}",
+                      headers: { "Authorization" => "Bearer #{Timekeeping::UserToken.mint(user: billing_owner, company:)}",
+                                 "Idempotency-Key" => SecureRandom.uuid, "Ownership-Generation" => fake.generation.to_s },
+                      body: { "source_metadata" => { "tool" => "runner" }, "bill_status" => "billed" })
+    expect(later.status).to eq(200)
+    entry_after_billing = fake.stored_entry(entry_id)
+    receipts_after_billing = fake.stored_receipts(company_id: company.id)
+
+    send_request :patch, api_v1_cli_timesheet_entry_path(entry_id), params:, headers: headers
+
+    # "A test where an older body-digest receipt comes from a CLI update that left out source_metadata, that metadata later changes and the entry is billed, and the same-key retry returns the stored 200 instead of the edit policy's 403."
+    expect(response).to have_http_status(:ok)
+    expect(json_response).to eq(first_answer)
+    expect(fake.stored_entry(entry_id)).to eq(entry_after_billing)
+    expect(fake.stored_entry(entry_id)).to include("bill_status" => "billed", "source_metadata" => { "tool" => "runner" })
+    expect(fake.stored_receipts(company_id: company.id)).to eq(receipts_after_billing)
+  end
+  end
+
+  context "more tests 3", type: :request do
+  context "with an older body-digest receipt for a CLI update that left out source_metadata" do
+    let(:body_digest_owner) { create(:user, current_workspace_id: company.id) }
+
+    around { |example| with_forwarded_timekeeping_env { example.run } }
+
+    before do
+      create(:employment, company:, user: body_digest_owner)
+      body_digest_owner.add_role :owner, company
+      arrange_forwarded_timekeeping(fake, company:, users: { user => caller_role, body_digest_owner => "owner" }, project:)
+    end
+
+    # "A test where an older body-digest receipt comes from a CLI update that left out source_metadata, that metadata
+    # later changes and the entry is billed, and the same-key retry returns the stored 200 instead of the edit policy's 403."
+    it "replays the stored 200 for a same-key CLI retry whose older body-digest receipt left out source_metadata after the metadata changed and the entry was billed" do
+      entry_id = fake.add_entry(company_id: company.id, user_id: user.id, project_id: project.id,
+                                work_date: Date.current.iso8601, note: "Before", source: "cli",
+                                source_metadata: {}).fetch("id")
+      retry_headers = cli_headers.merge("Idempotency-Key" => "cli-body-digest-retry")
+      update_params = {
+        timesheet_entry: { project_id: project.id, duration_minutes: 45, work_date: Date.current.iso8601, note: "CLI edit" }
+      }
+
+      # A gateway released before Idempotency-Fingerprint sent no named fingerprint, so the receipt holds only the body form.
+      allow_any_instance_of(Timekeeping::EntryWriteClient).to receive(:update_entry)
+        .and_wrap_original { |original, **kwargs| original.call(**kwargs.merge(fingerprint: nil)) }
+      send_request :patch, api_v1_cli_timesheet_entry_path(entry_id), params: update_params, headers: retry_headers
+      expect(response).to have_http_status(:ok)
+      first_answer = json_response.deep_dup
+
+      # A later write changes the metadata (which also changes the source a save infers from it) and bills the entry.
+      owner_token = Timekeeping::UserToken.mint(user: body_digest_owner, company:)
+      later = fake.call("PATCH", "/v1/companies/#{company.id}/entries/#{entry_id}",
+                        headers: { "Authorization" => "Bearer #{owner_token}",
+                                   "Ownership-Generation" => fake.generation.to_s,
+                                   "Idempotency-Key" => "owner-bills-entry" },
+                        body: { "source" => "cli", "source_metadata" => { "tool" => "runner" }, "bill_status" => "billed" })
+      expect(later.status).to eq(200)
+      entry_before_retry = fake.stored_entry(entry_id)
+      expect(entry_before_retry).to include("bill_status" => "billed", "source_metadata" => { "tool" => "runner" })
+      receipts_before_retry = fake.stored_receipts(company_id: company.id)
+
+      send_request :patch, api_v1_cli_timesheet_entry_path(entry_id), params: update_params, headers: retry_headers
+
+      expect(response).to have_http_status(:ok)
+      expect(json_response).to eq(first_answer)
+      expect(fake.stored_entry(entry_id)).to eq(entry_before_retry)
+      expect(fake.stored_receipts(company_id: company.id)).to eq(receipts_before_retry)
+    end
+  end
+  end
+
+  context "more tests 4", type: :request do
+  context "with an older body-digest receipt and a retry that changes a supplied value" do
+    let(:admin) { create(:user, current_workspace_id: company.id) }
+    let(:fake) do
+      TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key,
+                                               policies: { named_fingerprint: false })
+    end
+
+    around { |example| with_forwarded_timekeeping_env { example.run } }
+
+    before do
+      create(:employment, company:, user: admin)
+      admin.add_role :admin, company
+      arrange_forwarded_timekeeping(fake, company:, users: { user => "employee", admin => "admin" }, project:)
+    end
+
+    # "Follow-up work should rebuild omitted source values from the receipt's stored answer while still checking every value the retry supplies."
+    it "refuses a same-key CLI retry that supplies different source_metadata against an older body-digest receipt with the edit policy's 403" do
+      entry_id = fake.add_entry(company_id: company.id, user_id: user.id, project_id: project.id,
+                                work_date: Date.current.iso8601, source: "cli", source_metadata: {}).fetch("id")
+      headers = cli_headers.merge("Idempotency-Key" => "cli-update-older-receipt-changed-metadata")
+      first_params = { timesheet_entry: { project_id: project.id, duration_minutes: 45,
+                                          work_date: Date.current.iso8601, note: "CLI edit" } }
+
+      send_request :patch, api_v1_cli_timesheet_entry_path(entry_id), params: first_params, headers: headers
+      expect(response).to have_http_status(:ok)
+
+      later = fake.call("PATCH", "/v1/companies/#{company.id}/entries/#{entry_id}",
+                        headers: { "Authorization" => "Bearer #{Timekeeping::UserToken.mint(user: admin, company:)}",
+                                   "Idempotency-Key" => SecureRandom.uuid,
+                                   "Ownership-Generation" => fake.generation.to_s },
+                        body: { "source_metadata" => { "tool" => "runner" }, "bill_status" => "billed" })
+      expect(later.status).to eq(200)
+      receipts_before = fake.stored_receipts(company_id: company.id)
+      entry_before = fake.stored_entry(entry_id)
+
+      changed_params = { timesheet_entry: first_params[:timesheet_entry].merge(source_metadata: { skill: "other" }) }
+      send_request :patch, api_v1_cli_timesheet_entry_path(entry_id), params: changed_params, headers: headers
+
+      expect(response).to have_http_status(:forbidden)
+      expect(fake.stored_entry(entry_id)).to eq(entry_before)
+      expect(fake.stored_entry(entry_id)).to include("bill_status" => "billed", "source_metadata" => { "tool" => "runner" })
+      expect(fake.stored_receipts(company_id: company.id)).to eq(receipts_before)
+    end
+  end
+  end
 end
