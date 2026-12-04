@@ -82,7 +82,7 @@ RSpec.describe "Timekeeping local relay", committed_data: true do
     company = create(:company)
     other_company = create(:company)
     user, actor = local_relay_owner_actor(company)
-    project = create(:project, client: create(:client, company:))
+    project = create(:project, billable: true, client: create(:client, company:))
     other_project = create(:project, client: create(:client, company: other_company))
     other_user = create(:user)
     create(:employment, company: other_company, user: other_user)
@@ -132,7 +132,7 @@ RSpec.describe "Timekeeping local relay", committed_data: true do
     prepare_local_relay_owner
     company = create(:company)
     _user, actor = local_relay_owner_actor(company)
-    project = create(:project, client: create(:client, company:))
+    project = create(:project, billable: true, client: create(:client, company:))
     entry = local_relay_create_entry(company:, actor:, project:, duration: 30.0, note: "refused delivery")
     expect(Timekeeping::LocalOutboxEntry.where(company_id: company.id, sent_at: nil)).to exist
 
@@ -162,7 +162,7 @@ RSpec.describe "Timekeeping local relay", committed_data: true do
     prepare_local_relay_owner
     company = create(:company)
     _user, actor = local_relay_owner_actor(company)
-    project = create(:project, client: create(:client, company:))
+    project = create(:project, billable: true, client: create(:client, company:))
     entry = local_relay_create_entry(company:, actor:, project:, duration: 60.0, note: "subnormal")
     local_relay_update_entry(company:, actor:, entry:, body: { "duration" => 5e-324 })
 
@@ -177,7 +177,7 @@ RSpec.describe "Timekeeping local relay", committed_data: true do
     prepare_local_relay_owner
     company = create(:company)
     _user, actor = local_relay_owner_actor(company)
-    project = create(:project, client: create(:client, company:))
+    project = create(:project, billable: true, client: create(:client, company:))
     entry = local_relay_create_entry(company:, actor:, project:, duration: 60.0, note: "first")
     local_relay_update_entry(company:, actor:, entry:, body: { "note" => "newest", "duration" => 90.0 })
 
