@@ -14,9 +14,13 @@ module Timekeeping
   # answer body may describe other users' data and is never passed on.
   #
   # It never retries. A call whose answer was lost may still have committed in
-  # Timekeeping; a resend under the same client Idempotency-Key, or with none
-  # under the same request id, carries the same forwarded key, so Timekeeping
-  # replays its answer instead of writing twice.
+  # Timekeeping; a resend under the same client Idempotency-Key carries the
+  # same forwarded key, so Timekeeping replays its answer instead of writing
+  # twice. A create sent without a key reaches here under the key
+  # Timekeeping::PendingCreateKeys holds for it, so its resend under a new
+  # request id is replayed too. Any other write without a key is seeded by its
+  # request id (WriteContext#key_seed), so only a resend under the same
+  # request id is replayed.
   # A committed destroy or bulk delete hides its entries from the lookup before
   # the write, so its resend goes through replay_destroy_entry or
   # replay_bulk_delete, which only ever read the stored answer.
