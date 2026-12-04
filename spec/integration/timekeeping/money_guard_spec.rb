@@ -12,11 +12,6 @@ require "rails_helper"
 # runs it on every pull request.
 RSpec.describe "Timekeeping money guard", :integrated_runtime, :two_tenant_seed, committed_data: true,
                                           owner_state: "legacy" do
-  # spec/support/pdf_generation_stub.rb replaces Chrome with a fake PDF in every
-  # example outside the PDF service specs. This check reads the real printed
-  # PDF, so it needs the real browser.
-  before { allow(Ferrum::Browser).to receive(:new).and_call_original }
-
   # Prints the invoice from its rendered HTML after the given change, so a
   # template defect can be shown without editing app/views/pdfs/invoices.html.erb.
   def money_guard_print_altered(invoice)
