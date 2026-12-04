@@ -38,10 +38,8 @@ class Api::V1::TimesheetEntryController < Api::V1::ApplicationController
   end
 
   def update
-    # The legacy and prepared stores replay a retry of a committed update
-    # before the gateway resolves the project, so it replays even after the
-    # project was archived. An update Timekeeping committed itself is replayed
-    # only after the project resolves, so its retry still needs a kept project.
+    # Every owner replays a retry of a committed update before the gateway
+    # resolves the project, so it replays even after the project was archived.
     timesheet_entry = entry_gateway.update(
       entry_id: params[:id], requested_project_id: params[:project_id], attributes: timesheet_entry_params.to_h,
       authorize: method(:authorize), authorize_replay: method(:authorize_replayed_entry)
