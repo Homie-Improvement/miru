@@ -9,9 +9,21 @@ RSpec.describe Timekeeping::FinancialSnapshot do
     snapshot[:values].keys.group_by(&:first).transform_values { |keys| keys.map { |key| key[1] }.uniq }
   end
 
+  # The default suite stubs Chrome (spec/support/pdf_generation_stub.rb), so the
+  # examples that take a snapshot without their own render print each invoice
+  # as exactly the totals lines it should print.
+  def print_expected_totals_by_default
+    stub_const(
+      "Timekeeping::FinancialSnapshot::PRINT_INVOICE",
+      ->(invoice) { PdfGeneration::InvoiceTotals.new(invoice).printed_rows.values.join("\n") }
+    )
+  end
+
   # All examples that read the seeded businesses share one group, so the
   # seed loads once. Each example's writes roll back with its transaction.
   context "with the two seeded businesses", :two_tenant_seed do
+    before { print_expected_totals_by_default }
+
     let(:stored_snapshot_events) { RailsEventViewer::Entry.where(name: "Timekeeping::FinancialSnapshotChanged") }
 
     # "Timekeeping::FinancialSnapshot.take(company_id:) returns invoice amount, tax, discount, outstanding_amount,
@@ -207,17 +219,20 @@ RSpec.describe Timekeeping::FinancialSnapshot do
       invoice = line_item.invoice
       invoice_tax = create(:invoice_tax, invoice:, amount: BigDecimal("25"), value: BigDecimal("5"))
       i, l, t = invoice.id, line_item.id, invoice_tax.id
+      # The totals lines a change moves, on both the expected and the printed side.
+      totals_lines = ->(*rows) { rows.flat_map { |row| [[:expected_row, i, row], [:printed_row, i, row]] } }
+      tax_row = :"tax_#{invoice.reload.invoice_taxes.map(&:id).index(t)}"
 
       # update_column skips model callbacks, but the printed PDF totals still read the changed column,
       # so each change is checked against its full set of stored and printed keys.
       mutations = [
         [invoice, :amount, [[:invoice, i, :amount], [:pdf_total, i, :invoice_amount]]],
-        [invoice, :tax, [[:invoice, i, :tax], [:pdf_total, i, :invoice_tax], [:pdf_total, i, :total]]],
-        [invoice, :discount, [[:invoice, i, :discount], [:pdf_total, i, :invoice_discount], [:pdf_total, i, :total]]],
+        [invoice, :tax, [[:invoice, i, :tax], [:pdf_total, i, :invoice_tax], [:pdf_total, i, :total], *totals_lines.call(:total)]],
+        [invoice, :discount, [[:invoice, i, :discount], [:pdf_total, i, :invoice_discount], [:pdf_total, i, :total], *totals_lines.call(:discount, :total)]],
         [invoice, :outstanding_amount, [[:invoice, i, :outstanding_amount]]],
-        [line_item, :rate, [[:line_item, l, :rate], [:pdf_total, i, :sub_total], [:pdf_total, i, :total]]],
-        [line_item, :quantity, [[:line_item, l, :quantity], [:pdf_total, i, :sub_total], [:pdf_total, i, :total]]],
-        [invoice_tax, :amount, [[:invoice_tax, t, :amount], [:pdf_invoice_tax, t, :amount]]],
+        [line_item, :rate, [[:line_item, l, :rate], [:pdf_total, i, :sub_total], [:pdf_total, i, :total], *totals_lines.call(:sub_total, :total)]],
+        [line_item, :quantity, [[:line_item, l, :quantity], [:pdf_total, i, :sub_total], [:pdf_total, i, :total], *totals_lines.call(:sub_total, :total)]],
+        [invoice_tax, :amount, [[:invoice_tax, t, :amount], [:pdf_invoice_tax, t, :amount], *totals_lines.call(tax_row)]],
         [invoice_tax, :value, [[:invoice_tax, t, :value]]],
         # amount_paid and amount_due are not compared stored values, so these changes move only a printed PDF amount.
         [invoice, :amount_paid, [[:pdf_total, i, :invoice_amount_paid]]],
@@ -313,6 +328,8 @@ RSpec.describe Timekeeping::FinancialSnapshot do
   end
 
   context "with a company built for the example" do
+    before { print_expected_totals_by_default }
+
     let(:company) { create(:company) }
 
     # A wrong company id must not yield an empty snapshot: two empty snapshots
@@ -390,5 +407,417 @@ RSpec.describe Timekeeping::FinancialSnapshot do
       expect(values[[:line_item, line_item.id, :rate]]).to be_a(BigDecimal)
       expect(values[[:pdf_total, invoice.id, :sub_total]]).to be_a(String)
     end
+  end
+
+  context "more tests 10" do
+  it "reports the same wrong printed total in a repeated snapshot even though the two snapshots compare as unchanged" do
+  company = create(:company)
+  invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+  invoice.update_columns(tax: BigDecimal("12.50"), discount: BigDecimal("0"))
+  invoice.reload
+  printed = PdfGeneration::InvoiceService.printed_totals(invoice)
+  expect(printed[:sub_total]).not_to eq(printed[:total])
+
+  # A template that prints the sub-total on the grand total line.
+  wrong_total_render = lambda do |rendered_invoice|
+    rows = PdfGeneration::InvoiceTotals.new(rendered_invoice).printed_rows
+    sub_total = PdfGeneration::InvoiceService.printed_totals(rendered_invoice)[:sub_total]
+    rows.merge(total: "#{I18n.t('pdfs.invoices.total_due')} #{sub_total}").values.join("\n")
+  end
+
+  before_snapshot = described_class.take(company_id: company.id, render: wrong_total_render)
+  after_snapshot = described_class.take(company_id: company.id, render: wrong_total_render)
+
+  # The same defect on both sides cancels out of a before/after compare.
+  expect(described_class.compare(before_snapshot, after_snapshot)).to eq([])
+
+  # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
+  [before_snapshot, after_snapshot].each do |snapshot|
+    total_misprints = described_class.misprints(snapshot).select { |misprint| misprint.row == :total }
+    expect(total_misprints.size).to eq(1)
+    misprint = total_misprints.first
+    expect(misprint.company_id).to eq(company.id)
+    expect(misprint.invoice_id).to eq(invoice.id)
+    expect(misprint.printed).to include(printed[:sub_total])
+    expect(misprint.expected).to include(printed[:total])
+  end
+  end
+  end
+
+  context "more tests 11" do
+  it "keeps a misprint after the snapshot is written to and read back from the money snapshot file" do
+  company = create(:company)
+  invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+  invoice.update_columns(tax: BigDecimal("12.50"), discount: BigDecimal("0"))
+  invoice.reload
+
+  wrong_total_render = lambda do |rendered_invoice|
+    rows = PdfGeneration::InvoiceTotals.new(rendered_invoice).printed_rows
+    sub_total = PdfGeneration::InvoiceService.printed_totals(rendered_invoice)[:sub_total]
+    rows.merge(total: "#{I18n.t('pdfs.invoices.total_due')} #{sub_total}").values.join("\n")
+  end
+  snapshot = described_class.take(company_id: company.id, render: wrong_total_render)
+  misprints = described_class.misprints(snapshot)
+  expect(misprints.map { |misprint| [misprint.invoice_id, misprint.row] }).to include([invoice.id, :total])
+
+  # A resumed handoff compares against the step 2 snapshot read back from its file,
+  # so the printed and expected rows must survive that round trip unchanged.
+  text = Timekeeping::Handoff::MoneySnapshotFile.dump({ company.id => snapshot })
+  reloaded = Timekeeping::Handoff::MoneySnapshotFile.load(text).fetch(company.id)
+
+  expect(reloaded).to eq(snapshot)
+  expect(described_class.misprints(reloaded)).to eq(misprints)
+  end
+  end
+
+  context "more tests 12" do
+  it "reports every invoice of a snapshot stored without printed rows instead of passing it clean" do
+  company = create(:company)
+  first_invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+  second_invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+
+  correct_render = lambda do |rendered_invoice|
+    PdfGeneration::InvoiceTotals.new(rendered_invoice).printed_rows.values.join("\n")
+  end
+  snapshot = described_class.take(company_id: company.id, render: correct_render)
+  expect(described_class.misprints(snapshot)).to eq([])
+
+  # A snapshot written before printed rows existed holds only the older keys.
+  old_values = snapshot.fetch(:values).reject { |key, _value| %i[printed_row expected_row].include?(key.first) }
+  old_format = { company_id: company.id, values: old_values }
+
+  # "The money check reads the totals from the rendered invoice PDF (the document a client receives), before and after each transfer (cutover, rollback, re-cutover), as AC2 and section 10.4 ask."
+  misprints = described_class.misprints(old_format)
+  expect(misprints.map(&:invoice_id).uniq).to contain_exactly(first_invoice.id, second_invoice.id)
+  expect(misprints.map(&:company_id).uniq).to eq([company.id])
+  expect(misprints.select { |misprint| misprint.row == :total }.map(&:printed)).to all(be_nil)
+  end
+  end
+
+  context "more tests 13" do
+  context "with printed totals checked per company", :two_tenant_seed do
+    it "misprints of one company's snapshot render and name only that company's invoices" do
+      own_invoice_ids = Invoice.where(company_id: copper_kettle.id).pluck(:id)
+      other_invoice_ids = Invoice.where(company_id: fork_and_leaf.id).pluck(:id)
+      # An empty company would pass every ownership check below, so require seeded rows on both sides.
+      expect(own_invoice_ids).not_to be_empty
+      expect(other_invoice_ids).not_to be_empty
+
+      rendered_invoice_ids = []
+      # A document with no totals lines misprints every invoice it is used for.
+      blank_render = lambda do |invoice|
+        rendered_invoice_ids << invoice.id
+        ""
+      end
+
+      snapshot = described_class.take(company_id: copper_kettle.id, render: blank_render)
+      misprints = described_class.misprints(snapshot)
+
+      expect(rendered_invoice_ids).to match_array(own_invoice_ids)
+      expect(misprints).not_to be_empty
+      expect(misprints.map(&:company_id).uniq).to eq([copper_kettle.id])
+      expect(misprints.map(&:invoice_id).uniq).to match_array(own_invoice_ids)
+      expect(misprints.map(&:invoice_id) & other_invoice_ids).to be_empty
+    end
+  end
+  end
+
+  context "more tests 14" do
+  context "with one company misprinted and the other printed correctly", :two_tenant_seed do
+    it "a misprinted company leaves the other seeded company's misprints empty" do
+      # Prints exactly the rows the invoice should print, one "label value" line each.
+      correct_render = ->(invoice) { PdfGeneration::InvoiceTotals.new(invoice).printed_rows.values.join("\n") }
+      blank_render = ->(_invoice) { "" }
+
+      broken = described_class.take(company_id: copper_kettle.id, render: blank_render)
+      clean = described_class.take(company_id: fork_and_leaf.id, render: correct_render)
+
+      expect(described_class.misprints(broken)).not_to be_empty
+      expect(described_class.misprints(clean)).to eq([])
+      expect(clean.fetch(:company_id)).to eq(fork_and_leaf.id)
+    end
+  end
+  end
+
+  context "more tests 15" do
+  # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
+  it "misprints names the invoice, the printed sub-total and the expected total when the PDF prints the sub-total as the grand total" do
+    company = create(:company)
+    invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+    invoice.update_columns(tax: BigDecimal("10"), discount: BigDecimal("0"))
+    invoice.reload
+    expected_printed = PdfGeneration::InvoiceService.printed_totals(invoice)
+    expect(expected_printed[:total]).not_to eq(expected_printed[:sub_total])
+
+    # Builds the text a PDF of this invoice would hold, with the grand total line printing the sub-total.
+    wrong_pdf_text = lambda do |rendered_invoice|
+      printed = PdfGeneration::InvoiceService.printed_totals(rendered_invoice)
+      lines = ["Invoice #{rendered_invoice.invoice_number}", "#{I18n.t('pdfs.invoices.sub_total')} #{printed[:sub_total]}"]
+      if rendered_invoice.discount.to_d.positive?
+        lines << "#{I18n.t('pdfs.invoices.discount')} -#{printed[:invoice_discount]}"
+      end
+      if printed[:invoice_taxes].any?
+        printed[:invoice_taxes].each { |tax| lines << "#{tax[:name]} #{tax[:amount]}" }
+      elsif rendered_invoice.tax.to_d.positive?
+        lines << "#{I18n.t('pdfs.invoices.tax')} #{printed[:invoice_tax]}"
+      end
+      lines << "#{I18n.t('pdfs.invoices.total_due')} #{printed[:sub_total]}"
+      lines.join("\n")
+    end
+
+    snapshot = described_class.take(company_id: company.id, render: wrong_pdf_text)
+    misprints = described_class.misprints(snapshot)
+
+    total_misprint = misprints.find { |misprint| misprint.invoice_id == invoice.id && misprint.row == :total }
+    expect(total_misprint).to be_present
+    expect(total_misprint.company_id).to eq(company.id)
+    expect(total_misprint.printed).to include(expected_printed[:sub_total])
+    expect(total_misprint.expected).to include(expected_printed[:total])
+    expect(total_misprint.printed).not_to eq(total_misprint.expected)
+    expect(misprints.map(&:company_id).uniq).to eq([company.id])
+  end
+  end
+
+  context "more tests 16" do
+  # A correct PDF must not fail the check: the discount row is printed only when the discount is above zero,
+  # and each invoice tax prints its own row, so an absent optional row is not a misprint.
+  it "misprints is empty for correctly printed invoices with no discount and with a discount and two invoice tax rows" do
+    company = create(:company)
+    plain_invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+    plain_invoice.update_columns(tax: BigDecimal("0"), discount: BigDecimal("0"))
+    discounted_invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+    create(:invoice_tax, invoice: discounted_invoice)
+    create(:invoice_tax, invoice: discounted_invoice)
+    discounted_invoice.update_columns(discount: BigDecimal("5"))
+
+    correct_pdf_text = lambda do |rendered_invoice|
+      printed = PdfGeneration::InvoiceService.printed_totals(rendered_invoice)
+      lines = ["Invoice #{rendered_invoice.invoice_number}", "#{I18n.t('pdfs.invoices.sub_total')} #{printed[:sub_total]}"]
+      if rendered_invoice.discount.to_d.positive?
+        lines << "#{I18n.t('pdfs.invoices.discount')} -#{printed[:invoice_discount]}"
+      end
+      if printed[:invoice_taxes].any?
+        printed[:invoice_taxes].each { |tax| lines << "#{tax[:name]} #{tax[:amount]}" }
+      elsif rendered_invoice.tax.to_d.positive?
+        lines << "#{I18n.t('pdfs.invoices.tax')} #{printed[:invoice_tax]}"
+      end
+      lines << "#{I18n.t('pdfs.invoices.total_due')} #{printed[:total]}"
+      lines.join("\n")
+    end
+
+    snapshot = described_class.take(company_id: company.id, render: correct_pdf_text)
+    values = snapshot.fetch(:values)
+
+    # An empty result proves nothing unless both sides were recorded for each invoice.
+    [plain_invoice, discounted_invoice].each do |invoice|
+      expect(values).to have_key([:printed_row, invoice.id, :total])
+      expect(values).to have_key([:expected_row, invoice.id, :total])
+    end
+    expect(described_class.misprints(snapshot)).to eq([])
+  end
+  end
+
+  context "more tests 17" do
+  it "misprints reports each invoice of a snapshot that holds no printed totals, so an old-format snapshot never passes clean" do
+    company = create(:company)
+    first_invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+    second_invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+    pdf_text = lambda do |rendered_invoice|
+      printed = PdfGeneration::InvoiceService.printed_totals(rendered_invoice)
+      "#{I18n.t('pdfs.invoices.sub_total')} #{printed[:sub_total]}\n#{I18n.t('pdfs.invoices.total_due')} #{printed[:total]}"
+    end
+    snapshot = described_class.take(company_id: company.id, render: pdf_text)
+
+    old_format_values = snapshot.fetch(:values).reject { |key, _value| %i[printed_row expected_row].include?(key.first) }
+    old_format = { company_id: company.id, values: old_format_values }
+
+    misprinted_ids = described_class.misprints(old_format).map(&:invoice_id).uniq
+    expect(misprinted_ids).to contain_exactly(first_invoice.id, second_invoice.id)
+  end
+  end
+
+  context "more tests 18" do
+  it "misprints reports the grand total when the PDF prints the total due line twice" do
+    company = create(:company)
+    invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+    invoice.update_columns(tax: BigDecimal("0"), discount: BigDecimal("0"))
+    doubled_total_text = lambda do |rendered_invoice|
+      printed = PdfGeneration::InvoiceService.printed_totals(rendered_invoice)
+      total_line = "#{I18n.t('pdfs.invoices.total_due')} #{printed[:total]}"
+      ["#{I18n.t('pdfs.invoices.sub_total')} #{printed[:sub_total]}", total_line, total_line].join("\n")
+    end
+
+    snapshot = described_class.take(company_id: company.id, render: doubled_total_text)
+
+    rows = described_class.misprints(snapshot).select { |misprint| misprint.invoice_id == invoice.id }.map(&:row)
+    expect(rows).to include(:total)
+  end
+  end
+
+  context "more tests 19" do
+  it "take raises an error naming the invoice when printing that invoice fails instead of skipping it" do
+    company = create(:company)
+    invoice = create(:invoice_with_invoice_line_items, company:, length: 1)
+    failing_render = ->(_rendered_invoice) { raise "printer unavailable" }
+
+    expect { described_class.take(company_id: company.id, render: failing_render) }
+      .to raise_error(StandardError, /#{invoice.id}/)
+  end
+  end
+
+  context "more tests 20", :two_tenant_seed do
+  # "The money check reads the totals from the rendered invoice PDF (the document a client receives), before and after each transfer (cutover, rollback, re-cutover), as AC2 and section 10.4 ask."
+  it "take prints every invoice of the company exactly once, discarded ones included, and a correct print leaves no misprint" do
+    discarded = fork_and_leaf.invoices.order(:id).first
+    discarded.update_column(:discarded_at, Time.current)
+    printed_ids = []
+    correct_print = lambda do |invoice|
+      printed_ids << invoice.id
+      PdfGeneration::InvoiceTotals.new(invoice).printed_rows.values.join("\n")
+    end
+
+    snapshot = described_class.take(company_id: fork_and_leaf.id, render: correct_print)
+
+    company_invoice_ids = Invoice.where(company_id: fork_and_leaf.id).pluck(:id)
+    expect(company_invoice_ids).not_to be_empty
+    expect(printed_ids).to match_array(company_invoice_ids)
+    expect(printed_ids).to include(discarded.id)
+    expect(described_class.misprints(snapshot)).to eq([])
+  end
+  end
+
+  context "more tests 21", :two_tenant_seed do
+  # "A stored-amount change still fails the check (today's control keeps passing as a failure)."
+  it "a one-cent stored outstanding amount change between two printed snapshots still fails compare while misprints stays empty" do
+    correct_print = ->(invoice) { PdfGeneration::InvoiceTotals.new(invoice).printed_rows.values.join("\n") }
+    invoice = fork_and_leaf.invoices.order(:id).first
+    old_value = invoice.outstanding_amount.to_d
+
+    before_snapshot = described_class.take(company_id: fork_and_leaf.id, render: correct_print)
+    invoice.update_column(:outstanding_amount, old_value + BigDecimal("0.01"))
+    after_snapshot = described_class.take(company_id: fork_and_leaf.id, render: correct_print)
+
+    differences = described_class.compare(before_snapshot, after_snapshot)
+    expect(differences.map { |d| [d.kind, d.record_id, d.field] }).to eq([[:invoice, invoice.id, :outstanding_amount]])
+    expect(differences.first).to have_attributes(
+      company_id: fork_and_leaf.id, old_value:, new_value: old_value + BigDecimal("0.01")
+    )
+    expect(described_class.misprints(before_snapshot)).to eq([])
+    expect(described_class.misprints(after_snapshot)).to eq([])
+  end
+  end
+
+  context "more tests 22", :two_tenant_seed do
+  # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
+  it "a grand total that starts printing wrong after a transfer shows as a printed total change in compare and as a misprint naming the invoice" do
+    correct_print = ->(invoice) { PdfGeneration::InvoiceTotals.new(invoice).printed_rows.values.join("\n") }
+    target = fork_and_leaf.invoices.order(:id).detect do |invoice|
+      totals = PdfGeneration::InvoiceService.printed_totals(invoice)
+      totals.fetch(:sub_total) != totals.fetch(:total)
+    end
+    expect(target).to be_present
+    totals = PdfGeneration::InvoiceService.printed_totals(target)
+    total_label = I18n.t("pdfs.invoices.total_due")
+    wrong_print = lambda do |invoice|
+      rows = PdfGeneration::InvoiceTotals.new(invoice).printed_rows
+      rows = rows.merge(total: "#{total_label} #{totals.fetch(:sub_total)}") if invoice.id == target.id
+      rows.values.join("\n")
+    end
+
+    before_snapshot = described_class.take(company_id: fork_and_leaf.id, render: correct_print)
+    after_snapshot = described_class.take(company_id: fork_and_leaf.id, render: wrong_print)
+
+    changed = described_class.compare(before_snapshot, after_snapshot).map { |d| [d.kind, d.record_id, d.field] }
+    expect(changed).to eq([[:printed_row, target.id, :total]])
+    expect(described_class.misprints(before_snapshot)).to eq([])
+    misprints = described_class.misprints(after_snapshot)
+    expect(misprints.size).to eq(1)
+    expect(misprints.first).to have_attributes(company_id: fork_and_leaf.id, invoice_id: target.id, row: :total)
+    expect(misprints.first.printed).to include(totals.fetch(:sub_total))
+    expect(misprints.first.expected).to include(totals.fetch(:total))
+  end
+  end
+
+  context "more tests 23" do
+  # "The money check reads the totals from the rendered invoice PDF (the document a client receives), before and after each transfer (cutover, rollback, re-cutover), as AC2 and section 10.4 ask."
+  # A snapshot in the format written before this change has invoice rows but no
+  # printed totals; comparing it must not certify totals nobody read.
+  it "misprints reports an invoice whose snapshot holds no printed or expected rows instead of passing it clean" do
+    old_format = {
+      company_id: 101,
+      values: {
+        [:invoice, 9, :amount] => BigDecimal("108.75"),
+        [:pdf_total, 9, :total] => "$108.75"
+      }
+    }
+
+    misprints = described_class.misprints(old_format)
+
+    expect(misprints).not_to be_empty
+    expect(misprints.map(&:company_id).uniq).to eq([101])
+    expect(misprints.map(&:invoice_id).uniq).to eq([9])
+    expect(misprints.map(&:row)).to include(:total)
+  end
+  end
+
+  context "more tests 24" do
+  # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
+  it "misprints names the invoice, the printed total and the expected total when the grand total line shows the sub-total" do
+    snapshot = {
+      company_id: 101,
+      values: {
+        [:invoice, 9, :amount] => BigDecimal("108.75"),
+        [:expected_row, 9, :sub_total] => "Sub Total $100.00",
+        [:printed_row, 9, :sub_total] => "Sub Total $100.00",
+        [:expected_row, 9, :tax_0] => "Sales Tax $8.75",
+        [:printed_row, 9, :tax_0] => "Sales Tax $8.75",
+        [:expected_row, 9, :total] => "Total Due $108.75",
+        [:printed_row, 9, :total] => "Total Due $100.00"
+      }
+    }
+
+    expect(described_class.misprints(snapshot)).to eq([
+      Timekeeping::FinancialSnapshot::Misprint.new(
+        company_id: 101, invoice_id: 9, row: :total, printed: "Total Due $100.00", expected: "Total Due $108.75"
+      )
+    ])
+  end
+  end
+
+  context "more tests 25" do
+  # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
+  # A grand total the reader could not read (nil) and an extra printed row must
+  # each fail, never compare equal by absence.
+  it "misprints reports a nil printed total and a printed row the invoice should not print" do
+    snapshot = {
+      company_id: 101,
+      values: {
+        [:invoice, 9, :amount] => BigDecimal("100"),
+        [:expected_row, 9, :sub_total] => "Sub Total $100.00",
+        [:printed_row, 9, :sub_total] => "Sub Total $100.00",
+        [:printed_row, 9, :tax_0] => "Sales Tax $8.75",
+        [:expected_row, 9, :total] => "Total Due $100.00",
+        [:printed_row, 9, :total] => nil
+      }
+    }
+
+    rows = described_class.misprints(snapshot).to_h { |misprint| [misprint.row, [misprint.printed, misprint.expected]] }
+
+    expect(rows.fetch(:total)).to eq([nil, "Total Due $100.00"])
+    expect(rows.fetch(:tax_0)).to eq(["Sales Tax $8.75", nil])
+    expect(rows).not_to have_key(:sub_total)
+  end
+  end
+
+  context "more tests 26" do
+  # "The money check reads the totals from the rendered invoice PDF (the document a client receives), before and after each transfer (cutover, rollback, re-cutover), as AC2 and section 10.4 ask."
+  # A print failure must stop the snapshot; a snapshot with the invoice left out would pass unchecked.
+  it "take raises naming the invoice when printing one invoice fails instead of skipping it" do
+    invoice = create(:invoice)
+    failing_render = ->(_invoice) { raise IOError, "browser closed" }
+
+    expect { described_class.take(company_id: invoice.company_id, render: failing_render) }
+      .to raise_error(StandardError, /\b#{invoice.id}\b/)
+  end
   end
 end

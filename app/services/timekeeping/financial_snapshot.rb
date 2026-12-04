@@ -8,9 +8,14 @@ module Timekeeping
   #
   # take only reads. It starts every query from the company, so another
   # company's rows can never appear, and it includes discarded invoices so a
-  # change to any invoice row is caught. The printed PDF totals are read
-  # without rendering the PDF, because the stored amount can differ from the
-  # total the PDF prints.
+  # change to any invoice row is caught.
+  #
+  # The stored amount can differ from the total a client sees, so take also
+  # prints each invoice to PDF and records its totals lines (:printed_row)
+  # beside the lines the invoice should print, computed without printing
+  # (:expected_row). A before/after compare cannot see a template defect,
+  # because both sides print it the same way; misprints compares the two
+  # sides inside one snapshot instead.
   #
   # A snapshot is a frozen hash: { company_id:, values: { [kind, id, field] => value } }.
   # Values are BigDecimal, Integer, String or nil, never Float.
@@ -27,9 +32,58 @@ module Timekeeping
     # A row present on one side only has nil on the other side.
     Difference = Data.define(:company_id, :kind, :record_id, :field, :old_value, :new_value)
 
-    def self.take(company_id:)
-      new(company: Company.find(company_id)).take
+    # One totals line of one invoice whose printed text is not the expected
+    # text. A side that has no line, or a line that could not be read, is nil.
+    Misprint = Data.define(:company_id, :invoice_id, :row, :printed, :expected)
+
+    # Raised when one invoice cannot be printed or read. Skipping the invoice
+    # would leave its totals unchecked while the snapshot still looked whole.
+    class PrintFailed < StandardError; end
+
+    # Prints the invoice the way a client receives it and returns the PDF's text.
+    PRINT_INVOICE = lambda do |invoice|
+      PdfGeneration::PdfText.extract(PdfGeneration::InvoiceService.new(invoice).process)
     end
+
+    # The grand total row is checked for every invoice, so a snapshot holding
+    # no printed rows at all (one written before they existed) still fails.
+    REQUIRED_ROW = :total
+
+    # render: invoice -> the text of its printed PDF.
+    def self.take(company_id:, render: PRINT_INVOICE)
+      new(company: Company.find(company_id), render:).take
+    end
+
+    # Every totals line, in every invoice of the snapshot, whose printed text
+    # differs from the expected text or is missing on either side.
+    def self.misprints(snapshot)
+      company_id = snapshot.fetch(:company_id)
+      values = snapshot.fetch(:values)
+
+      rows_by_invoice(values).flat_map do |invoice_id, rows|
+        rows.filter_map do |row|
+          printed = values[[:printed_row, invoice_id, row]]
+          expected = values[[:expected_row, invoice_id, row]]
+          next if !printed.nil? && printed == expected
+
+          Misprint.new(company_id:, invoice_id:, row:, printed:, expected:)
+        end
+      end
+    end
+
+    # { invoice_id => [row, ...] } for every invoice the snapshot holds, with
+    # rows in the order the snapshot recorded them and the required row always present.
+    def self.rows_by_invoice(values)
+      rows = Hash.new { |hash, invoice_id| hash[invoice_id] = [] }
+      values.each_key do |kind, record_id, field|
+        case kind
+        when :invoice then rows[record_id]
+        when :expected_row, :printed_row then rows[record_id] << field
+        end
+      end
+      rows.sort.map { |invoice_id, fields| [invoice_id, (fields | [REQUIRED_ROW])] }
+    end
+    private_class_method :rows_by_invoice
 
     def self.compare(before, after)
       unless before.fetch(:company_id) == after.fetch(:company_id)
@@ -61,8 +115,9 @@ module Timekeeping
       differences.each { |difference| Rails.event.notify(FinancialSnapshotChanged.new(difference)) }
     end
 
-    def initialize(company:)
+    def initialize(company:, render: PRINT_INVOICE)
       @company = company
+      @render = render
     end
 
     def take
@@ -76,7 +131,7 @@ module Timekeeping
 
     private
 
-      attr_reader :company
+      attr_reader :company, :render
 
       def add_invoice_values(values, invoice)
         add_row_values(values, :invoice, invoice, INVOICE_FIELDS)
@@ -86,6 +141,22 @@ module Timekeeping
         printed.fetch(:invoice_taxes).each do |invoice_tax|
           values[[:pdf_invoice_tax, invoice_tax.fetch(:id), :amount]] = invoice_tax.fetch(:amount)
         end
+
+        add_totals_rows(values, invoice)
+      end
+
+      def add_totals_rows(values, invoice)
+        expected_rows = PdfGeneration::InvoiceTotals.new(invoice).printed_rows
+        printed_rows = PdfGeneration::PrintedTotalsReader.read(print_text(invoice), expected_rows)
+
+        expected_rows.each { |row, line| values[[:expected_row, invoice.id, row]] = line }
+        printed_rows.each { |row, line| values[[:printed_row, invoice.id, row]] = line }
+      end
+
+      def print_text(invoice)
+        render.call(invoice)
+      rescue StandardError => error
+        raise PrintFailed, "invoice #{invoice.id} could not be printed: #{error.class}: #{error.message}"
       end
 
       def add_row_values(values, kind, record, fields)
