@@ -17,8 +17,9 @@ module Timekeeping
   # Timekeeping; a resend under the same client Idempotency-Key carries the
   # same forwarded key, so Timekeeping replays its answer instead of writing
   # twice. A create sent without a key reaches here under the key
-  # Timekeeping::PendingCreateKeys holds for it, so its resend under a new
-  # request id is replayed too. Any other write without a key is seeded by its
+  # Timekeeping::PendingCreateKeys gives it, which a try that did not succeed
+  # keeps for the next try, so its resend under a new request id after a
+  # failed answer is replayed too. Any other write without a key is seeded by its
   # request id (WriteContext#key_seed), so only a resend under the same
   # request id is replayed.
   # A committed destroy or bulk delete hides its entries from the lookup before

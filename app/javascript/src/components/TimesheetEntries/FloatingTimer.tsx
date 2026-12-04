@@ -97,7 +97,9 @@ const FloatingTimer: React.FC<FloatingTimerProps> = ({
   const { user, company } = useUserContext();
   const queryClient = useQueryClient();
   const saveKeys = useSaveKeys();
-  const pendingWorkDates = useRef(new Map<string, string>());
+  const pendingWorkDates = useRef(
+    new Map<string, { valuesSignature: string; workDate: string }>()
+  );
   const isInline = placement === "inline";
 
   const [isMinimized, setIsMinimized] = useState(false);
@@ -410,22 +412,32 @@ const FloatingTimer: React.FC<FloatingTimerProps> = ({
     // Each timer is its own save, so two timers with the same values never
     // share a key. A click after a failed save of this timer reuses its key.
     const draftId = `timer:${timer.id}`;
-    // The work date is fixed at the timer's first save attempt, so a retry
-    // after midnight sends the same values and keeps the same key.
-    const workDate =
-      pendingWorkDates.current.get(draftId) ??
-      new Date().toISOString().split("T")[0];
+    const values = {
+      duration: Math.floor(timer.elapsedTime / 1000 / 60), // Convert to minutes
+      note: timer.description,
+      bill_status: isBillable ? "unbilled" : "non_billable",
+    } as const;
 
-    pendingWorkDates.current.set(draftId, workDate);
+    // The work date is fixed at the first attempt to save these values, so a
+    // retry after midnight sends the same body and keeps the same key. Any
+    // other values, such as a longer duration after a save the duration check
+    // refused, are a new save and take the date of this click.
+    const valuesSignature = saveSignature({
+      projectId: timer.projectId,
+      values,
+      userId: user?.id,
+    });
+    const pinned = pendingWorkDates.current.get(draftId);
+    const workDate =
+      pinned?.valuesSignature === valuesSignature
+        ? pinned.workDate
+        : new Date().toISOString().split("T")[0];
+
+    pendingWorkDates.current.set(draftId, { valuesSignature, workDate });
 
     const entry: TimerEntryPayload = {
       project_id: timer.projectId,
-      timesheet_entry: {
-        work_date: workDate,
-        duration: Math.floor(timer.elapsedTime / 1000 / 60), // Convert to minutes
-        note: timer.description,
-        bill_status: isBillable ? "unbilled" : "non_billable",
-      },
+      timesheet_entry: { work_date: workDate, ...values },
     };
 
     const idempotencyKey = saveKeys.keyFor(

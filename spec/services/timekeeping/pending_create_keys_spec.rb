@@ -11,6 +11,7 @@ RSpec.describe Timekeeping::PendingCreateKeys do
     other_slot = Digest::SHA256.hexdigest("slot-two")
 
     key = described_class.claim(company_id: company.id, slot:)
+    described_class.keep_for_resend(slot:, key:)
     again = described_class.claim(company_id: company.id, slot:)
     other = described_class.claim(company_id: other_company.id, slot: other_slot)
 
@@ -29,6 +30,7 @@ RSpec.describe Timekeeping::PendingCreateKeys do
     slot = Digest::SHA256.hexdigest("pending-create-resend-slot")
 
     first_try = described_class.claim(company_id: company.id, slot:)
+    described_class.keep_for_resend(slot:, key: first_try)
     resend = described_class.claim(company_id: company.id, slot:)
 
     expect(first_try).to be_a(String)
@@ -64,6 +66,7 @@ RSpec.describe Timekeeping::PendingCreateKeys do
     held_key = described_class.claim(company_id: company.id, slot:)
 
     described_class.release(slot:, key: old_key)
+    described_class.keep_for_resend(slot:, key: held_key)
 
     expect(described_class.claim(company_id: company.id, slot:)).to eq(held_key)
   end
@@ -79,6 +82,7 @@ RSpec.describe Timekeeping::PendingCreateKeys do
     started_at = Time.current
 
     first_try = described_class.claim(company_id: company.id, slot:, now: started_at)
+    described_class.keep_for_resend(slot:, key: first_try)
     resend = described_class.claim(company_id: company.id, slot:, now: started_at + 1.hour)
 
     expect(resend).to eq(first_try)
@@ -105,6 +109,7 @@ RSpec.describe Timekeeping::PendingCreateKeys do
                                                                                       actor_kind: "cli")
 
     first_key = described_class.claim(company_id: company.id, slot: own.pending_create_slot)
+    described_class.keep_for_resend(slot: own.pending_create_slot, key: first_key)
     resend_key = described_class.claim(company_id: company.id, slot: own_resend.pending_create_slot)
     foreign_key = described_class.claim(company_id: other_company.id, slot: foreign.pending_create_slot)
 
@@ -123,6 +128,7 @@ RSpec.describe Timekeeping::PendingCreateKeys do
 
     # "a save that is re-sent after a failed answer stores ONE entry, whichever client sends it"
     first = described_class.claim(company_id: company.id, slot:, now: started)
+    described_class.keep_for_resend(slot:, key: first)
     resend = described_class.claim(company_id: company.id, slot:, now: started + 1.hour)
 
     expect(first).to be_present
@@ -165,8 +171,10 @@ RSpec.describe Timekeeping::PendingCreateKeys do
     slot = SecureRandom.hex(32)
 
     first_try = described_class.claim(company_id: company.id, slot:)
-    # The first try answered 503 and nothing released its key, so the re-send must find it.
+    # The first try answered 503, so its key was kept for the re-send, which must find it.
+    described_class.keep_for_resend(slot:, key: first_try)
     resend = described_class.claim(company_id: company.id, slot:)
+    described_class.keep_for_resend(slot:, key: resend)
     resend_an_hour_later = described_class.claim(company_id: company.id, slot:, now: 1.hour.from_now)
 
     expect(first_try).to be_present
@@ -200,6 +208,7 @@ RSpec.describe Timekeeping::PendingCreateKeys do
 
     held = described_class.claim(company_id: company.id, slot:)
     described_class.release(slot:, key: "#{held}-stale")
+    described_class.keep_for_resend(slot:, key: held)
     resend = described_class.claim(company_id: company.id, slot:)
 
     expect(resend).to eq(held)
@@ -207,9 +216,10 @@ RSpec.describe Timekeeping::PendingCreateKeys do
   end
 
   context "more tests 22", committed_data: true do
-  # "a save that is re-sent after a failed answer stores ONE entry, whichever client sends it: the web form (Save clicked again), the CLI/MCP path, and an API call with no `Idempotency-Key`."
-  # A re-send can arrive while the first try is still in flight; both must forward one key.
-  it "gives two concurrent claims of one pending create slot a single key" do
+  # Identical creates sent at the same time are separate saves: neither has had
+  # a failed answer, so sharing one key would answer both with one entry and
+  # silently drop the other person's save.
+  it "gives concurrent identical keyless creates with no failed answer between them separate keys" do
     company = create(:company)
     slot = SecureRandom.hex(32)
 
@@ -221,8 +231,88 @@ RSpec.describe Timekeeping::PendingCreateKeys do
       end
     end.map(&:value)
 
-    expect(keys.uniq.size).to eq(1)
-    expect(keys.first).to be_present
+    expect(keys.uniq.size).to eq(4)
   end
+
+  # "a save that is re-sent after a failed answer stores ONE entry, whichever client sends it: the web form (Save clicked again), the CLI/MCP path, and an API call with no `Idempotency-Key`."
+  # A re-send can arrive while the failed first try is still running in
+  # Timekeeping; it takes the kept key, and Timekeeping's per-key lock makes it
+  # wait for that try. Tries racing for one kept key never both get it, or two
+  # requests would share one receipt.
+  it "gives the key a failed try kept to exactly one of several concurrent re-sends" do
+    company = create(:company)
+    slot = SecureRandom.hex(32)
+    failed_try = described_class.claim(company_id: company.id, slot:)
+    described_class.keep_for_resend(slot:, key: failed_try)
+
+    keys = Array.new(4) do
+      Thread.new do
+        ActiveRecord::Base.connection_pool.with_connection do
+          described_class.claim(company_id: company.id, slot:)
+        end
+      end
+    end.map(&:value)
+
+    expect(keys.count(failed_try)).to eq(1)
+    expect(keys.uniq.size).to eq(4)
+  end
+  end
+
+  context "with a key a try is still using" do
+    # A re-send only follows a failed answer; while the first try runs, an
+    # identical create is a separate save and gets its own key.
+    it "does not give the key of a try still in flight to another create of the slot" do
+      company = create(:company)
+      slot = SecureRandom.hex(32)
+
+      in_flight = described_class.claim(company_id: company.id, slot:)
+      other = described_class.claim(company_id: company.id, slot:)
+
+      expect(other).not_to eq(in_flight)
+    end
+
+    # Each failed save keeps its own key, so each of two failed saves' re-sends
+    # replays its own receipt and both saves stay stored.
+    it "gives each of two failed identical saves' re-sends a different kept key" do
+      company = create(:company)
+      slot = SecureRandom.hex(32)
+      first = described_class.claim(company_id: company.id, slot:)
+      second = described_class.claim(company_id: company.id, slot:)
+      described_class.keep_for_resend(slot:, key: first)
+      described_class.keep_for_resend(slot:, key: second)
+
+      resends = Array.new(2) { described_class.claim(company_id: company.id, slot:) }
+
+      expect(resends).to contain_exactly(first, second)
+    end
+
+    # Timekeeping keeps a receipt until it is removed, so no timer may replace
+    # a kept key whose receipt could still answer the re-send.
+    it "gives a re-send days after the failed answer the same kept key" do
+      company = create(:company)
+      slot = SecureRandom.hex(32)
+      started = Time.zone.parse("2026-12-04 10:00:00")
+      failed_try = described_class.claim(company_id: company.id, slot:, now: started)
+      described_class.keep_for_resend(slot:, key: failed_try)
+
+      travel_to(started + 3.days) do
+        expect(described_class.claim(company_id: company.id, slot:)).to eq(failed_try)
+      end
+    end
+
+    # Requests and runners turn the query cache on; a cached take would hand
+    # back an earlier answer instead of the key the slot now keeps.
+    it "takes the kept key with the query cache on" do
+      company = create(:company)
+      slot = SecureRandom.hex(32)
+
+      ApplicationRecord.cache do
+        in_flight = described_class.claim(company_id: company.id, slot:)
+        described_class.claim(company_id: company.id, slot:)
+        described_class.keep_for_resend(slot:, key: in_flight)
+
+        expect(described_class.claim(company_id: company.id, slot:)).to eq(in_flight)
+      end
+    end
   end
 end

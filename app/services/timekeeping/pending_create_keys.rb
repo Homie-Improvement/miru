@@ -3,86 +3,87 @@
 require "securerandom"
 
 module Timekeeping
-  # Holds the Idempotency-Key of a create sent without one while that create
-  # is pending, so a re-send of the same create forwards the same key.
+  # Holds the Idempotency-Key of a create sent without one after that create
+  # got a failed answer, so its re-send forwards the same key.
   #
-  # A create whose answer was lost (a timeout, a 503) may still have committed
+  # A create whose answer failed (a timeout, a 503) may still have committed
   # in the store that owns the entries. Its client re-sends it under a new
   # request id, so a key derived from the request id would differ and a second
   # entry would be written. The slot (WriteContext#pending_create_slot) names
-  # the company, actor, agent, path and body of the create, so every re-send
-  # claims the same row and forwards its key, and the stored receipt answers.
+  # the company, actor, agent, path and body of the create. A try that did not
+  # succeed leaves its key in the slot, and the next try of that slot takes it,
+  # so the stored receipt answers the re-send.
   #
-  # The key itself is random: a key built from the request values would be
-  # predictable and could replay another action's answer. Only a successful
-  # answer releases the row, so a later create with the same values is a new
-  # save under a new key, not a replay of the first one. A refusal keeps the
-  # row: another try under the same key may still commit, and a refused try
-  # stores no receipt, so its re-send is evaluated again under that key.
+  # A key is in flight while one try uses it, and no other try is given it.
+  # Two identical creates sent at the same time are two saves, not a save and
+  # its re-send, because neither has had a failed answer yet; each gets its own
+  # key and both are stored. The key itself is random: a key built from the
+  # request values would be predictable and could replay another action's
+  # answer. Only a successful answer deletes the row, so a later create with
+  # the same values is a new save under a new key. A refusal keeps the row:
+  # another try under the same key may still commit, and a refused try stores
+  # no receipt, so its re-send is evaluated again under that key.
+  #
+  # Rows have no expiry: Timekeeping keeps a receipt until it is removed
+  # (contracts/timekeeping/idempotency.yml retention_hours is a minimum), so a
+  # timer could replace a key whose receipt still answers.
   module PendingCreateKeys
-    # The receipts a held key can still be replayed from are kept this long
-    # (contracts/timekeeping/idempotency.yml retention_hours), so an older
-    # held key is replaced by the next claim.
-    RETENTION = 24.hours
-
-    # A release can delete the row between the insert that found it and the
-    # read of its key; the claim then simply runs again.
-    CLAIM_ATTEMPTS = 3
-
-    # Inserts a new key for the slot, or keeps the unexpired key already held
-    # there. Concurrent claims of one slot wait on each other through the
-    # unique index, so they all return one key.
-    CLAIM_SQL = <<~SQL.squish
-      INSERT INTO timekeeping_pending_create_keys (company_id, slot_digest, key, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT (slot_digest) DO UPDATE
-        SET company_id = EXCLUDED.company_id, key = EXCLUDED.key,
-            created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at
-        WHERE timekeeping_pending_create_keys.expires_at <= EXCLUDED.created_at
+    # Takes one key a failed try of the slot left, in one statement, so two
+    # tries never take the same key. SKIP LOCKED lets a concurrent take pass
+    # over the row another take has locked instead of waiting for it.
+    TAKE_SQL = <<~SQL.squish
+      UPDATE timekeeping_pending_create_keys SET in_flight = TRUE
+      WHERE id = (
+        SELECT id FROM timekeeping_pending_create_keys
+        WHERE slot_digest = ? AND NOT in_flight
+        ORDER BY id LIMIT 1
+        FOR UPDATE SKIP LOCKED
+      ) AND NOT in_flight
       RETURNING key
     SQL
-    HELD_SQL = "SELECT key FROM timekeeping_pending_create_keys WHERE slot_digest = ?"
+    INSERT_SQL = <<~SQL.squish
+      INSERT INTO timekeeping_pending_create_keys (company_id, slot_digest, key, in_flight, created_at)
+      VALUES (?, ?, ?, TRUE, ?)
+      RETURNING key
+    SQL
+    KEEP_SQL = "UPDATE timekeeping_pending_create_keys SET in_flight = FALSE WHERE slot_digest = ? AND key = ?"
     RELEASE_SQL = "DELETE FROM timekeeping_pending_create_keys WHERE slot_digest = ? AND key = ?"
-    PRUNE_SQL = "DELETE FROM timekeeping_pending_create_keys WHERE expires_at <= ?"
 
     module_function
 
-    # Returns the key the slot holds, claiming a new random one when it holds
-    # none or only an expired one.
+    # Returns a key a failed try of the slot left, or a new random one. The
+    # key is in flight until keep_for_resend or release is called with it.
     def claim(company_id:, slot:, now: Time.current)
-      CLAIM_ATTEMPTS.times do
-        key = held_or_inserted_key(company_id:, slot:, now:)
-        return key if key
-      end
-      # Rendered as the retryable 503, which is what the client should do.
-      raise EntryWriteClient::Error, "the pending create key was released while it was being claimed"
+      select_key(TAKE_SQL, slot) || select_key(INSERT_SQL, company_id, slot, SecureRandom.uuid, now)
     end
 
-    # Drops the slot's key once the create it names has a final answer. Only
-    # the named key is dropped, so a late answer of an older attempt never
-    # drops the key a pending re-send holds now.
+    # Leaves the key for the slot's next try after this try did not succeed.
+    def keep_for_resend(slot:, key:)
+      execute(KEEP_SQL, slot, key)
+    end
+
+    # Drops the key once the create it names succeeded. Only the named key is
+    # dropped, so the key another try holds is never dropped.
     def release(slot:, key:)
       execute(RELEASE_SQL, slot, key)
-    end
-
-    def held_or_inserted_key(company_id:, slot:, now:)
-      execute(PRUNE_SQL, now)
-      select_key(CLAIM_SQL, company_id, slot, SecureRandom.uuid, now, now + RETENTION) || select_key(HELD_SQL, slot)
     end
 
     # with_connection, not connection: the latter leases the connection to the
     # thread for good, so a worker thread would never return it to the pool.
     def execute(sql, *values)
       ApplicationRecord.with_connection do |connection|
-        connection.exec_delete(ApplicationRecord.sanitize_sql_array([sql, *values]))
+        connection.exec_update(ApplicationRecord.sanitize_sql_array([sql, *values]))
       end
     end
 
+    # exec_query, not select_value: a select goes through the query cache, so
+    # a second identical take in one cached block would get the first answer
+    # back instead of running.
     def select_key(sql, *values)
       ApplicationRecord.with_connection do |connection|
-        connection.select_value(ApplicationRecord.sanitize_sql_array([sql, *values]))
+        connection.exec_query(ApplicationRecord.sanitize_sql_array([sql, *values])).rows.dig(0, 0)
       end
     end
-    private_class_method :held_or_inserted_key, :execute, :select_key
+    private_class_method :execute, :select_key
   end
 end

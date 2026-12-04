@@ -19,8 +19,8 @@ module Timekeeping
   #
   # pending_create_slot is set only for a POST that sent no Idempotency-Key.
   # It names that create by its company, actor, agent, path and body, so a
-  # re-send under a new request id finds the key its first try forwarded
-  # (Timekeeping::PendingCreateKeys).
+  # re-send under a new request id after a failed answer finds the key its
+  # failed try forwarded (Timekeeping::PendingCreateKeys).
   class WriteContext < Data.define(:company, :actor, :actor_kind, :request_id, :agent, :idempotency_key, :if_match,
                                    :pending_create_slot)
     ACTOR_KINDS = %w[user cli agent service import agent_destroy].freeze

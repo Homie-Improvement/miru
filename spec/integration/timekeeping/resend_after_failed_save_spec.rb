@@ -83,7 +83,11 @@ RSpec.describe "Timekeeping re-sent failed saves", :integrated_runtime, :two_ten
                                                "#{path}: no save answered 5xx while its write committed, so nothing was tested"
         end
 
+        original_keys = resend_original_forwarded_keys(company, saves)
         last_answers = saves.to_h { |save| [save.fetch(:note), resend_until_success(save)] }
+        # Readings that stop changing do not prove a queued first try has
+        # finished; its receipt does.
+        resend_wait_for_receipts(timekeeping, company, original_keys)
         stored_ids = resend_settled_ids(timekeeping, company, saves)
 
         # "a save that is re-sent after a failed answer stores ONE entry, whichever client sends it"
@@ -212,6 +216,44 @@ RSpec.describe "Timekeeping re-sent failed saves", :integrated_runtime, :two_ten
 
       if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
         raise "Timekeeping's stored entries did not settle within #{resend_settle_deadline_seconds}s"
+      end
+
+      sleep 1
+    end
+  end
+
+  # The keys the monolith forwarded for the first tries that may still be
+  # running in Timekeeping: each client's own Idempotency-Key, and for a
+  # keyless save the key the monolith kept after its failed answer. A first
+  # try the monolith answered with success released its kept key, and that
+  # answer already proves its write finished.
+  def resend_original_forwarded_keys(company, saves)
+    client_keys = saves.filter_map { |save| save[:headers]&.fetch("Idempotency-Key", nil) }
+    kept_keys = ApplicationRecord.connection.select_values(
+      ApplicationRecord.sanitize_sql_array(
+        ["SELECT key FROM timekeeping_pending_create_keys WHERE company_id = ?", company.id]
+      )
+    )
+    (client_keys + kept_keys).map do |key|
+      Timekeeping::EntryWriteClient.idempotency_key(request_id: key, operation: "create")
+    end
+  end
+
+  # Waits until Timekeeping stores a receipt for every forwarded key. A first
+  # try still queued in Timekeeping stores its own receipt when it finishes,
+  # or replays the receipt its re-send stored under the same key, so once
+  # every key has one no first try is left to write a later entry.
+  def resend_wait_for_receipts(timekeeping, company, forwarded_keys)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + resend_settle_deadline_seconds
+    loop do
+      stored = timekeeping.exec_params(
+        "SELECT key FROM idempotency_receipts WHERE company_id = $1", [company.id]
+      ).column_values(0)
+      missing = forwarded_keys - stored
+      return if missing.empty?
+
+      if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        raise "Timekeeping stored no receipt for #{missing.size} first tries within #{resend_settle_deadline_seconds}s"
       end
 
       sleep 1

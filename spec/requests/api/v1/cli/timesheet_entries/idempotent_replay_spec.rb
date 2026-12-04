@@ -136,21 +136,31 @@ RSpec.describe "Api::V1::Cli::TimesheetEntries legacy replay by Idempotency-Key"
 
     it "replays a prepared-store keyless create re-sent while its first try's key is still held" do
       prepare_local_ownership!
-      # The first try's answer is lost after its write commits, so nothing releases its key.
-      allow(Timekeeping::PendingCreateKeys).to receive(:release).and_return(0)
+      # The first try's write commits, then its answer fails with a 503 before
+      # it leaves the gateway, as a timeout after the commit would.
+      answer_lost = false
+      allow_any_instance_of(Timekeeping::Gateway).to receive(:create).and_wrap_original do |original, **args, &block|
+        original.call(**args, &block).tap do
+          if !answer_lost && original.receiver.context.idempotency_key
+            answer_lost = true
+            raise Timekeeping::EntryApiClient::Error, "the answer was lost after the write committed"
+          end
+        end
+      end
       params = keyless_cli_create_params("Prepared keyless resend")
 
       send_request :post, api_v1_cli_timesheet_entries_path, params:, headers: cli_auth_headers(cli_token)
-      expect(response).to be_successful
-      first_answer = json_response.deep_dup
+      expect(response).to have_http_status(:service_unavailable)
+      stored = Timekeeping::LocalEntry.where(note: "Prepared keyless resend").sole
       counts_after_first = timekeeping_row_counts
 
       send_request :post, api_v1_cli_timesheet_entries_path, params:, headers: cli_auth_headers(cli_token)
 
       expect(response).to be_successful
-      expect(json_response).to eq(first_answer)
+      expect(json_response.dig("entry", "id")).to eq(stored.id)
       expect(timekeeping_row_counts).to eq(counts_after_first)
       expect(Timekeeping::LocalEntry.where(note: "Prepared keyless resend").count).to eq(1)
+      expect(held_pending_create_key_count).to eq(0)
     end
   end
 

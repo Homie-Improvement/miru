@@ -81,7 +81,7 @@ module Timekeeping
 
     # local_owner takes Timekeeping::LocalOwner.call's keywords and answers its
     # Outcome; it writes the prepared monolith's store. pending_create_keys
-    # answers Timekeeping::PendingCreateKeys' claim and release.
+    # answers Timekeeping::PendingCreateKeys' claim, keep_for_resend and release.
     # :reek:LongParameterList
     def initialize(context:, local_owner: LocalOwner, write_client: EntryWriteClient.new,
                    read_client: EntryApiClient.new, service_client: ServiceCommandClient.new,
@@ -363,22 +363,25 @@ module Timekeeping
     private
 
       # Runs a create sent without an Idempotency-Key under the key its slot
-      # holds, through a gateway whose context carries that key, so every
+      # gives it, through a gateway whose context carries that key, so every
       # owner stores and replays the receipt as for a client's own key. The
       # claim is made outside the write's transaction, so a write that rolls
       # back still leaves the key for the re-send. Only a success releases it.
-      # A refusal proves only that this try wrote nothing: another try under
-      # the same key may still commit, so the key stays held. A held key that
-      # is re-sent after a refusal is evaluated again, because only
-      # successful answers are stored as receipts.
+      # Any other outcome, a refusal included, keeps the key for the slot's
+      # next try before the answer leaves: another try under the same key may
+      # still commit, and a refused try stores no receipt, so its re-send is
+      # evaluated again under that key.
       # :reek:LongParameterList
       def create_under_pending_key(slot, project:, attributes:, user:, requested_user_id:, expected_generation:,
                                    resolve_user:)
         key = pending_create_keys.claim(company_id: context.company.id, slot:)
         keyed = self.class.new(context: context.with(idempotency_key: key, pending_create_slot: nil), local_owner:,
                                write_client:, read_client:, service_client:, ownership_reader:, pending_create_keys:)
-        keyed.create(project:, attributes:, user:, requested_user_id:, expected_generation:, &resolve_user)
-             .tap { pending_create_keys.release(slot:, key:) }
+        begin
+          entry = keyed.create(project:, attributes:, user:, requested_user_id:, expected_generation:, &resolve_user)
+        ensure
+          entry ? pending_create_keys.release(slot:, key:) : pending_create_keys.keep_for_resend(slot:, key:)
+        end
       end
 
       # One gateway transaction for the whole request, so a refusal at any
