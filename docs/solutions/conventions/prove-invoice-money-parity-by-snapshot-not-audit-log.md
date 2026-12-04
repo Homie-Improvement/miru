@@ -39,6 +39,8 @@ Take a snapshot of the stored values before and after the operation, and require
 
 Compare the PDF totals separately. `PdfGeneration::InvoiceService` recomputes the subtotal from `total_cost_of_all_line_items`, rounded to 3 places. It prints the total as `subtotal + tax - discount`, unrounded. The stored `amount` is a float subtotal rounded to 2 places, minus discount, plus tax, rounded to 2. The two can differ, so checking `amount` alone does not prove the printed figure is unchanged.
 
+A before/after snapshot of the PDF totals is still blind to a template defect: `PdfGeneration::InvoiceService.printed_totals` renders nothing, and a broken template prints the same wrong value both times. Check the rendered PDF against an independent expected value as well; see [check-the-delivered-pdf-against-an-independent-expected-value-not-a-before-after-snapshot.md](../design-patterns/check-the-delivered-pdf-against-an-independent-expected-value-not-a-before-after-snapshot.md).
+
 ## Why it matters
 
 The `audited` declaration on `Invoice` omits `discount`, `tax` and `outstanding_amount`. `InvoiceLineItem` and `InvoiceTax` are not audited at all. A check that reads the audit log would report "no change" while a rate, quantity or tax row had been rewritten. Customers see the PDF, so the PDF has to be part of the comparison.
