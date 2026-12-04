@@ -574,6 +574,13 @@ jobs:
       - name: Setup monolith test database
         run: bundle exec rails db:test:prepare
 
+      # Builds both application images with the launcher's own builder, so the
+      # dockerfile, target and tag come from TimekeepingDemo::ImageBuilder and
+      # every later launch's build of the same source is a cache hit. Prints
+      # each application's image ID; a failed build fails the job here.
+      - name: Build both application images
+        run: bin/timekeeping-demo build
+
       - name: Run the demo runtime queue, Timekeeping collector row, tenant state digest and boot database isolation specs
         run: >-
           bundle exec rspec
@@ -592,9 +599,12 @@ jobs:
           spec/e2e/timekeeping/journey_spec.rb
 
       # AC4 of docs/architecture/timekeeping-soa.md section 13: each application
-      # restarted alone, with work in flight, under its own launcher.
-      - name: Run the independent restart proof
-        run: bundle exec rspec spec/integration/timekeeping/independent_restart_spec.rb
+      # rebuilt and restarted alone from its image, with work in flight, under
+      # its own launcher, and the section 12.3 contract suite run on both sides
+      # after each restart. The proof row runs the restart spec itself, so no
+      # other step runs it.
+      - name: Run the AC4 independent restart proof
+        run: bin/timekeeping-demo proof AC4
 
       # AC2 of docs/architecture/timekeeping-soa.md section 13: invoice money,
       # including the totals printed in each invoice PDF, stays equal across
