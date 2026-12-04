@@ -26,6 +26,7 @@ class TimekeepingProviderArrange
     @users = {}
     @company_users = {}
     @company_projects = {}
+    @billable_projects = {}
     @company_agents = {}
     @invoice_owners = {}
     @service_credentials = []
@@ -76,9 +77,12 @@ class TimekeepingProviderArrange
     credential
   end
 
-  def project(company:)
+  # A project of the company. billable is the flag the reference stub lists
+  # for it, which S3 reads.
+  def project(company:, billable: true)
     project_id = next_id
     @company_projects.fetch(company) << project_id
+    @billable_projects[project_id] = billable
     project_id
   end
 
@@ -187,7 +191,7 @@ class TimekeepingProviderArrange
         company_id:,
         edit_days: EDIT_DAYS,
         users: @company_users.fetch(company_id, []).map { |id| { id:, role: @users.fetch(id)[:role] } },
-        projects: owned.map { |id| { id:, company_id:, billable: true, member_user_ids: [] } },
+        projects: owned.map { |id| { id:, company_id:, billable: @billable_projects.fetch(id), member_user_ids: [] } },
         missing_project_ids: missing,
         agents: @company_agents.fetch(company_id, []),
         owned_agent_ids: agent_ids.uniq.select { |id| company_agent_ids.include?(id) }.sort,
