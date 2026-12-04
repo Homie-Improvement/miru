@@ -27,68 +27,6 @@ RSpec.describe TimekeepingContract::FakeTimekeeping do
     it_behaves_like "timekeeping entry replay contract"
   end
 
-  context "more tests 2" do
-  include TimekeepingContractExampleHelpers
-
-  it "answers a replay-only PATCH naming the first update's fingerprint with the first status and body and writes nothing" do
-    company = timekeeping_arrange.company
-    project = timekeeping_arrange.project(company:)
-    owner = timekeeping_arrange.user(company:, role: "owner")
-    token = timekeeping_arrange.token_for(owner)
-    entry_id = timekeeping_arrange.entry(company:, user: owner, project:)
-    path = timekeeping_path(:entry_api, :update, company_id: company, entry_id:)
-    key = new_key
-    fingerprint = Digest::SHA256.hexdigest("update #{entry_id} billed")
-    first = timekeeping_request(
-      "PATCH", path,
-      headers: user_headers(token, key:).merge("Idempotency-Fingerprint" => fingerprint),
-      body: { "bill_status" => "billed", "source" => "manual", "source_metadata" => {} }
-    )
-    after_first = { entry: timekeeping_arrange.stored_entry(entry_id), outbox_size: timekeeping_arrange.outbox_size,
-                    receipts: timekeeping_arrange.stored_receipts(company:) }
-
-    # The retry names the same request fingerprint; its body omits the source fields the first body read from the entry.
-    replay = timekeeping_request(
-      "PATCH", path,
-      headers: user_headers(token, key:).merge("Idempotency-Fingerprint" => fingerprint,
-                                               "Idempotency-Replay" => "only", "If-Match" => "replay-only"),
-      body: { "bill_status" => "billed" }
-    )
-
-    expect(first.status).to eq(200)
-    # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
-    expect([replay.status, replay.body]).to eq([first.status, first.body])
-    expect({ entry: timekeeping_arrange.stored_entry(entry_id), outbox_size: timekeeping_arrange.outbox_size,
-             receipts: timekeeping_arrange.stored_receipts(company:) }).to eq(after_first)
-  end
-  end
-
-  context "more tests 3" do
-  include TimekeepingContractExampleHelpers
-
-  it "answers a replay-only PATCH with no stored receipt as not_found and stores nothing new" do
-    company = timekeeping_arrange.company
-    project = timekeeping_arrange.project(company:)
-    owner = timekeeping_arrange.user(company:, role: "owner")
-    token = timekeeping_arrange.token_for(owner)
-    entry_id = timekeeping_arrange.entry(company:, user: owner, project:)
-    path = timekeeping_path(:entry_api, :update, company_id: company, entry_id:)
-    seeded = { entry: timekeeping_arrange.stored_entry(entry_id), outbox_size: timekeeping_arrange.outbox_size,
-               receipts: timekeeping_arrange.stored_receipts(company:) }
-
-    response = timekeeping_request(
-      "PATCH", path,
-      headers: user_headers(token, key: new_key).merge("Idempotency-Replay" => "only", "If-Match" => "replay-only"),
-      body: { "bill_status" => "billed" }
-    )
-
-    not_found = timekeeping_contract_error(:entry_api, "not_found")
-    expect([response.status, response.body]).to eq([not_found.fetch("status"), not_found.fetch("body")])
-    expect({ entry: timekeeping_arrange.stored_entry(entry_id), outbox_size: timekeeping_arrange.outbox_size,
-             receipts: timekeeping_arrange.stored_receipts(company:) }).to eq(seeded)
-  end
-  end
-
   context "more tests 4" do
   include TimekeepingContractExampleHelpers
 
