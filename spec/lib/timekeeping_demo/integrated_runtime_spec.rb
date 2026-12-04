@@ -643,12 +643,12 @@ RSpec.describe IndependentRuntime, "process containers" do
       inspected = []
       allow(described_class).to receive(:docker) do |_env, *args|
         inspected << args.last
-        "id-of-#{args.last} true\n"
+        "id-of-#{args.last} true sha256:demo-image\n"
       end
 
-      ids = described_class.process_container_ids(root, :timekeeping, env: {})
+      containers = described_class.process_container_ids(root, :timekeeping, env: {})
 
-      expect(ids).to eq(timekeeping_processes.map { |name| "id-of-#{name}" })
+      expect(containers.map(&:id)).to eq(timekeeping_processes.map { |name| "id-of-#{name}" })
       expect(inspected).to eq(timekeeping_processes)
     end
   end
@@ -673,5 +673,27 @@ RSpec.describe IndependentRuntime, "process containers" do
       expect { described_class.process_container_ids(root, :timekeeping, env: {}) }
         .to raise_error(IndependentRuntime::RestartError, /timekeeping_relay is not running/)
     end
+  end
+
+  context "more tests 2", "process containers" do
+  # "compare the fixed application's container IDs and recorded image ID before and after the other application's restart"
+  it "answers each running process container's ID and the image it runs, in Procfile order" do
+    names = %w[timekeeping-demo-timekeeping_web timekeeping-demo-timekeeping_relay]
+    Dir.mktmpdir("independent-runtime-images") do |root|
+      FileUtils.cp(Rails.root.join("Procfile.timekeeping"), root)
+      path = File.join(root, IntegratedRuntime::CONTAINERS_FILE)
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, ["timekeeping-demo-timekeeping_prepare", *names].map { |name| "#{name}\n" }.join)
+      allow(described_class).to receive(:docker) do |_env, *args|
+        "id-of-#{args.last} true sha256:image-of-#{args.last}\n"
+      end
+
+      containers = described_class.process_container_ids(root, :timekeeping, env: {})
+
+      expect(containers).to eq(names.map do |name|
+        RestartVerdict::Container.new(id: "id-of-#{name}", image: "sha256:image-of-#{name}")
+      end)
+    end
+  end
   end
 end
