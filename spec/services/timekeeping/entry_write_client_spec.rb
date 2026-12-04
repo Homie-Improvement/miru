@@ -222,6 +222,26 @@ RSpec.describe Timekeeping::EntryWriteClient do
         .to_return(status: 422, body: { "reason" => "idempotency_key_reused" }.to_json)
       expect { replay.call }.to raise_error(Timekeeping::EntryWriteClient::KeyReused)
     end
+
+    it "names the answer fields in Idempotency-Answer-Fields only when it is given some" do
+      sent = []
+      stub_request(:patch, replay_entry_url).to_return do |request|
+        sent << request
+        { status: 200, body: { "id" => 41 }.to_json }
+      end
+      context = Timekeeping::WriteContext.new(company: replay_company, actor: replay_admin, actor_kind: "cli",
+                                              request_id: "req-replay-answer-fields", idempotency_key: "answer-fields-key")
+      body = { "note" => "x", "source" => "cli", "source_metadata" => {} }
+
+      replay_client.replay_update_entry(context:, generation: 3, entry_id: 41, body:,
+                                        answer_fields: %w[source source_metadata])
+      replay_client.replay_update_entry(context:, generation: 3, entry_id: 41, body:)
+
+      named, unnamed = sent
+      expect(named.headers["Idempotency-Answer-Fields"]).to eq("source,source_metadata")
+      expect(unnamed.headers).not_to have_key("Idempotency-Answer-Fields")
+      expect(named.body).to eq(unnamed.body)
+    end
   end
 end
 

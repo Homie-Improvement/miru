@@ -544,18 +544,22 @@ module Timekeeping
       # then continues as one with no stored answer. Any other failure is
       # raised, not read as a miss, so a slow Timekeeping never turns a
       # committed update into an edit-policy refusal. The body is the one
-      # forward_update sends, so a receipt stored under the body's own digest
-      # also matches while the entry's stored source fields are unchanged.
-      # Only a request with the client's own key can be a retry.
+      # forward_update sends. Its source fields read from the entry as it is
+      # now are named as answer fields, so Timekeeping matches a receipt
+      # stored under the first body's own digest by taking them from the
+      # stored answer. Timekeeping then no longer compares a source the
+      # request supplied, so an answer is kept only when that source agrees
+      # with it. Only a request with the client's own key can be a retry.
       def replay_timekeeping_update(ownership:, found:, project_id:, attributes:, identity:)
         return if context.idempotency_key.nil?
 
         entry = found.entry
-        write_client.replay_update_entry(
+        answer = write_client.replay_update_entry(
           context:, generation: ownership.generation, entry_id: entry.id,
           body: forwarded_update_body(entry, attributes, project_id: ENTRY_ID_TYPE.cast(project_id)),
-          fingerprint: request_fingerprint(identity)
+          fingerprint: request_fingerprint(identity), answer_fields: update_answer_fields(attributes)
         )
+        answer if supplied_source_matches?(attributes, answer)
       rescue *CONFIRMED_REPLAY_MISSES
         nil
       end
@@ -1367,6 +1371,34 @@ module Timekeeping
         return fields unless fields.keys.intersect?(EntryWriteClient::SOURCE_FIELDS)
 
         fields.merge(yield(fields))
+      end
+
+      # The source fields of an update whose forwarded value depends on the
+      # entry as it is, and so must come from the stored answer on a replay.
+      # The forwarded source is inferred from the metadata
+      # (TimesheetEntry.normalized_source_fields), so leaving out the
+      # metadata makes both depend on the entry; leaving out the source makes
+      # only the source depend on it. An update that sets neither or both
+      # forwards no value read from the entry.
+      def update_answer_fields(attributes)
+        given = attributes.to_h.stringify_keys.keys & EntryWriteClient::SOURCE_FIELDS
+        return [] if given.empty? || given.size == EntryWriteClient::SOURCE_FIELDS.size
+        return EntryWriteClient::SOURCE_FIELDS if given == ["source"]
+
+        ["source"]
+      end
+
+      # Whether a source the request supplied is the one the answer stored,
+      # inferred again with the answer's metadata as the first forward did. A
+      # request that supplies no source has nothing to check here; every
+      # other value it supplied was compared by Timekeeping.
+      def supplied_source_matches?(attributes, answer)
+        fields = attributes.to_h.stringify_keys
+        return true unless fields.key?("source")
+
+        inferred = TimesheetEntry.normalized_source_fields(source: fields["source"],
+                                                           source_metadata: answer["source_metadata"])
+        inferred["source"] == answer["source"]
       end
 
       def find_authorized(ownership:, entry_id:, authorize:, scope:)

@@ -3615,6 +3615,54 @@ RSpec.describe Timekeeping::Gateway do
       # The source the request leaves out is filled from the looked-up entry, as forward_update does.
       expect(probes.first[:body].keys).to include("source", "source_metadata")
     end
+
+    it "names as answer fields the source fields a CLI update's replay body reads from the entry" do
+      probes = []
+      allow(tk_receipt_write_client).to receive(:replay_update_entry) do |**arguments|
+        probes << arguments[:answer_fields]
+        raise ActiveRecord::RecordNotFound
+      end
+      allow(tk_receipt_write_client).to receive(:update_entry) { tk_receipt_row }
+
+      [
+        { source: "cli" },
+        { source_metadata: { "tool" => "miru-cli" } },
+        { note: "No source" },
+        { source: "cli", source_metadata: { "tool" => "miru-cli" } }
+      ].each_with_index do |attributes, index|
+        tk_receipt_gateway(idempotency_key: "tk-receipt-answer-fields-#{index}", actor_kind: "cli").update(
+          entry_id: tk_receipt_row["id"], project: tk_receipt_project, attributes:, authorize: ->(_entry) { }
+        )
+      end
+
+      # The forwarded source is inferred from the metadata, so leaving the metadata out makes both depend on the entry.
+      expect(probes).to eq([%w[source source_metadata], ["source"], [], []])
+    end
+
+    it "treats a replayed answer whose source disagrees with the supplied source as a miss and runs the edit policy" do
+      # The stored answer was inferred from "cli" with metadata naming no tool, so a supplied "manual" did not write it.
+      allow(tk_receipt_write_client).to receive(:replay_update_entry)
+        .and_return(tk_receipt_row.merge("source" => "cli", "source_metadata" => {}))
+
+      expect do
+        tk_receipt_gateway(idempotency_key: "tk-receipt-source-mismatch", actor_kind: "cli").update(
+          entry_id: tk_receipt_row["id"], project: tk_receipt_project, attributes: { source: "manual" },
+          authorize: tk_receipt_refusing_policy, authorize_replay: ->(_entry) { }
+        )
+      end.to raise_error(Pundit::NotAuthorizedError)
+    end
+
+    it "accepts a replayed answer whose source is the supplied source inferred with the answer's metadata" do
+      allow(tk_receipt_write_client).to receive(:replay_update_entry)
+        .and_return(tk_receipt_row.merge("source" => "automation", "source_metadata" => { "tool" => "runner" }))
+
+      replayed = tk_receipt_gateway(idempotency_key: "tk-receipt-source-inferred", actor_kind: "cli").update(
+        entry_id: tk_receipt_row["id"], project: tk_receipt_project, attributes: { source: "cli" },
+        authorize: tk_receipt_refusing_policy, authorize_replay: ->(_entry) { }
+      )
+
+      expect(replayed.id).to eq(tk_receipt_row["id"])
+    end
   end
 end
 

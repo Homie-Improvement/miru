@@ -270,6 +270,35 @@ RSpec.describe TimekeepingContract::FakeTimekeeping, "in token mode" do
     expect(token_mode_fake.requests.first[:headers]["Authorization"]).to start_with("Bearer ")
   end
 
+  # A provider released before Idempotency-Fingerprint stored every receipt
+  # under the body, so a retry naming a fingerprint matches only by its body.
+  it "stores a body-form receipt when the named fingerprint policy is off and matches a named retry only by body" do
+    body_form_fake = described_class.new(token_public_key: timekeeping_key_pair.public_key,
+                                         policies: { named_fingerprint: false })
+    body_form_fake.register_company(id: token_mode_company.id, edit_days: token_mode_company.timesheet_edit_days)
+    body_form_fake.register_project(id: token_mode_project.id, company_id: token_mode_company.id)
+    admin = token_mode_member(:admin)
+    body_form_fake.register_user(id: admin.id, company_id: token_mode_company.id, role: "admin")
+    token = token_mode_token(admin)
+    named = { TimekeepingRules::RequestFingerprint::HEADER => TimekeepingRules::RequestFingerprint.digest("first") }
+    key = SecureRandom.uuid
+    create = lambda do |body|
+      body_form_fake.call("POST", token_mode_entries_path, body:,
+                                                           headers: { "Authorization" => "Bearer #{token}",
+                                                                      "Ownership-Generation" => body_form_fake.generation.to_s,
+                                                                      "Idempotency-Key" => key }.merge(named))
+    end
+
+    first = create.call(token_mode_create_body)
+    same_body = create.call(token_mode_create_body)
+    other_body = create.call(token_mode_create_body.merge("note" => "another note"))
+
+    expect(first.status).to eq(201)
+    expect([same_body.status, same_body.body]).to eq([first.status, first.body])
+    expect(other_body.body).to eq("reason" => "idempotency_key_reused")
+    expect(body_form_fake.stored_receipts(company_id: token_mode_company.id)).to eq(1)
+  end
+
   # The shared replay contract runs the fake without tokens and as an owner, so
   # this example keeps replay-only deletes covered for a verified write token
   # and an admin. The receipt is read before the generation check, and a
