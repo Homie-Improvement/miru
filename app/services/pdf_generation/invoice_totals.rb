@@ -25,6 +25,22 @@ module PdfGeneration
       }
     end
 
+    # The totals the invoice PDF should show, in the shape
+    # PrintedInvoiceText.read returns, so a check can compare the two. It
+    # follows the template's rules: a discount row only when the discount is
+    # above zero, and one generic tax row when the invoice has a tax but no
+    # invoice_taxes rows.
+    def expected_print
+      totals = printed
+
+      {
+        sub_total: totals.fetch(:sub_total),
+        total: totals.fetch(:total),
+        discount: positive?(invoice.discount) ? totals.fetch(:invoice_discount) : nil,
+        taxes: expected_tax_rows(totals)
+      }
+    end
+
     def subtotal
       invoice.invoice_line_items.total_cost_of_all_line_items
     end
@@ -36,6 +52,18 @@ module PdfGeneration
     end
 
     private
+
+      def expected_tax_rows(totals)
+        invoice_taxes = totals.fetch(:invoice_taxes)
+        return invoice_taxes.map { |invoice_tax| [invoice_tax.fetch(:name), invoice_tax.fetch(:amount)] } if invoice_taxes.any?
+        return [[I18n.t("pdfs.invoices.tax"), totals.fetch(:invoice_tax)]] if positive?(invoice.tax)
+
+        []
+      end
+
+      def positive?(amount)
+        amount.present? && amount.positive?
+      end
 
       def printed_invoice_taxes
         invoice.invoice_taxes.map do |invoice_tax|
