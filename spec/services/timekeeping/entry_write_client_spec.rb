@@ -166,52 +166,48 @@ RSpec.describe Timekeeping::EntryWriteClient do
     end
   end
 
-  context "more tests 6", "replay-only destroy" do
-  include_context "timekeeping replay-only update client"
+  describe "#replay_update_entry" do
+    include_context "timekeeping replay-only update client"
 
-  it "sends the replay-only PATCH with the original update key and the refusing If-Match and returns the stored answer" do
-    stored = { "id" => 41, "company_id" => replay_company.id, "bill_status" => "billed", "version" => 2 }
-    sent = []
-    stub_request(:patch, replay_entry_url).to_return do |request|
-      sent << request
-      { status: 200, body: stored.to_json }
+    it "sends the replay-only PATCH with the original update key and the refusing If-Match and returns the stored answer" do
+      stored = { "id" => 41, "company_id" => replay_company.id, "bill_status" => "billed", "version" => 2 }
+      sent = []
+      stub_request(:patch, replay_entry_url).to_return do |request|
+        sent << request
+        { status: 200, body: stored.to_json }
+      end
+      context = Timekeeping::WriteContext.new(company: replay_company, actor: replay_admin, actor_kind: "user",
+                                              request_id: "req-replay-update", idempotency_key: "client-update-key")
+      body = { "bill_status" => "billed", "project_id" => 7 }
+
+      first = replay_client.update_entry(context:, generation: 3, entry_id: 41, version: 1, body:)
+      replay = replay_client.replay_update_entry(context:, generation: 3, entry_id: 41, body:)
+
+      # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
+      expect(replay).to eq(first)
+      original, probe = sent
+      expect(probe.headers["Idempotency-Key"]).to eq(original.headers["Idempotency-Key"])
+      expect(probe.headers["Idempotency-Replay"]).to eq("only")
+      expect(probe.headers["If-Match"]).to eq("replay-only")
+      expect(original.headers["Idempotency-Replay"]).to be_nil
+      expect(JSON.parse(probe.body)).to eq(JSON.parse(original.body))
     end
-    context = Timekeeping::WriteContext.new(company: replay_company, actor: replay_admin, actor_kind: "user",
-                                            request_id: "req-replay-update", idempotency_key: "client-update-key")
-    body = { "bill_status" => "billed", "project_id" => 7 }
 
-    first = replay_client.update_entry(context:, generation: 3, entry_id: 41, version: 1, body:)
-    replay = replay_client.replay_update_entry(context:, generation: 3, entry_id: 41, body:)
+    it "raises RecordNotFound, Conflict and KeyReused for a replay-only PATCH with no matching stored answer" do
+      context = Timekeeping::WriteContext.new(company: replay_company, actor: replay_admin, actor_kind: "user",
+                                              request_id: "req-replay-update-miss", idempotency_key: "client-miss-key")
+      replay = -> { replay_client.replay_update_entry(context:, generation: 3, entry_id: 41, body: { "note" => "x" }) }
 
-    # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
-    expect(replay).to eq(first)
-    original, probe = sent
-    expect(probe.headers["Idempotency-Key"]).to eq(original.headers["Idempotency-Key"])
-    expect(probe.headers["Idempotency-Replay"]).to eq("only")
-    expect(probe.headers["If-Match"]).to eq("replay-only")
-    expect(original.headers["Idempotency-Replay"]).to be_nil
-    expect(JSON.parse(probe.body)).to eq(JSON.parse(original.body))
-  end
-  end
+      stub_request(:patch, replay_entry_url).to_return(status: 404, body: { "reason" => "not_found" }.to_json)
+      expect { replay.call }.to raise_error(ActiveRecord::RecordNotFound)
 
-  context "more tests 7", "replay-only destroy" do
-  include_context "timekeeping replay-only update client"
+      stub_request(:patch, replay_entry_url).to_return(status: 409, body: { "reason" => "version_conflict" }.to_json)
+      expect { replay.call }.to raise_error(Timekeeping::EntryWriteClient::Conflict)
 
-  it "raises RecordNotFound, Conflict and KeyReused for a replay-only PATCH with no matching stored answer" do
-    context = Timekeeping::WriteContext.new(company: replay_company, actor: replay_admin, actor_kind: "user",
-                                            request_id: "req-replay-update-miss", idempotency_key: "client-miss-key")
-    replay = -> { replay_client.replay_update_entry(context:, generation: 3, entry_id: 41, body: { "note" => "x" }) }
-
-    stub_request(:patch, replay_entry_url).to_return(status: 404, body: { "reason" => "not_found" }.to_json)
-    expect { replay.call }.to raise_error(ActiveRecord::RecordNotFound)
-
-    stub_request(:patch, replay_entry_url).to_return(status: 409, body: { "reason" => "version_conflict" }.to_json)
-    expect { replay.call }.to raise_error(Timekeeping::EntryWriteClient::Conflict)
-
-    stub_request(:patch, replay_entry_url)
-      .to_return(status: 422, body: { "reason" => "idempotency_key_reused" }.to_json)
-    expect { replay.call }.to raise_error(Timekeeping::EntryWriteClient::KeyReused)
-  end
+      stub_request(:patch, replay_entry_url)
+        .to_return(status: 422, body: { "reason" => "idempotency_key_reused" }.to_json)
+      expect { replay.call }.to raise_error(Timekeeping::EntryWriteClient::KeyReused)
+    end
   end
 end
 
