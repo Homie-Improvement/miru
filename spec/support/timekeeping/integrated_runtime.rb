@@ -2,6 +2,7 @@
 
 require "fileutils"
 require "net/http"
+require "open3"
 require "socket"
 require "tempfile"
 
@@ -16,9 +17,11 @@ require_relative "timekeeping_database_reset"
 #
 # The test process makes the credentials and passes them only in the
 # launcher's spawn environment, so it can authenticate to both apps. The
-# launcher's supervisor starts each app in its own process group and records
-# every group in tmp/timekeeping-demo/process_groups; teardown reads that file,
-# because a launcher killed before it stopped its apps leaves them running.
+# launcher runs each app as a container and records every container name in
+# tmp/timekeeping-demo/containers; this harness records each launcher's
+# process group in tmp/timekeeping-demo/process_groups. Teardown reads both
+# files, because a launcher killed before it stopped its apps leaves its
+# containers running.
 #
 # No error raised here carries an environment value or a child's output: both
 # can hold the private key, and errors end up in CI logs.
@@ -31,10 +34,13 @@ class IntegratedRuntime
   # Teardown waits longer than the supervisor's own graceful stop, so the
   # supervisor finishes stopping its apps before anything is killed.
   STOP_MARGIN_SECONDS = 5
-  GROUPS_FILE = File.join(TimekeepingDemo::CLI::DEFAULT_STATE_DIR, TimekeepingDemo::CLI::PROCESS_GROUPS_FILE)
-  # Procfile.timekeeping starts the Timekeeping server with this fixed pid file.
-  # A server killed with KILL leaves it, and the next server refuses to boot.
-  TIMEKEEPING_PID_FILE = File.join("timekeeping", "tmp", "pids", "timekeeping-demo.pid")
+  # The launchers' own process groups, recorded by this harness as it starts
+  # them, so a later run can tell a launcher is still alive.
+  GROUPS_FILE = File.join(TimekeepingDemo::CLI::DEFAULT_STATE_DIR, "process_groups")
+  CONTAINERS_FILE = File.join(TimekeepingDemo::CLI::DEFAULT_STATE_DIR, TimekeepingDemo::CLI::CONTAINERS_FILE)
+  # Only the demo's own container names are read back, so teardown can never
+  # kill or remove an unrelated container on the same Docker daemon.
+  CONTAINER_LINE = /\A#{Regexp.escape(TimekeepingDemo::RuntimePlan::CONTAINER_PREFIX)}[a-z][a-z0-9_]*\z/
   TIMEKEEPING_DATABASE_URL = TimekeepingDatabaseReset::DATABASE_URL_KEY
   # A group id of 0 or 1 would make Process.kill signal the caller's own group
   # or every process the user owns, so only larger whole numbers are read.
@@ -53,7 +59,9 @@ class IntegratedRuntime
   # any job a non-dedicated worker ran. Tests that boot a fake launcher pass a ledger of
   # their own, so the suite's shared ledger stays inactive.
   def self.start(root:, env:, owner_state: TimekeepingOwnerState::SELECTED, ledger: TimekeepingQueueLedger.session)
-    refuse_if_running!(root:)
+    # The same env as clear_leftovers!, so the check asks the Docker daemon
+    # whose containers that cleanup would remove.
+    refuse_if_running!(root:, env:)
     TestDatabaseGuard.require_test_database!(monolith_database_name)
     # The launcher's monolith prefers a caller DATABASE_URL over the test
     # process's own database, so that target is checked as well.
@@ -62,8 +70,9 @@ class IntegratedRuntime
     TestDatabaseGuard.require_test_database_url!(timekeeping_database_url(env))
     credentials = TimekeepingDemo::Credentials.generate
     ports = { monolith: free_port, timekeeping: free_port }
-    clear_leftovers!(root)
-    prepare_timekeeping!(root:, env:, credentials:, ports:)
+    clear_leftovers!(root, env)
+    images = build_images!(root:, env:)
+    prepare_timekeeping!(root:, env:, credentials:, ports:, image: images.fetch(:timekeeping))
     reset_timekeeping!(owner_state, env)
     ledger.activate!(env:)
     ledger.open_window!
@@ -79,12 +88,21 @@ class IntegratedRuntime
     runtime&.stop!
   end
 
-  # Raises while the groups file lists a live group, so a second runtime never
-  # starts beside one whose workers are still running. Answers nil otherwise.
-  def self.refuse_if_running!(root:)
-    return nil unless recorded_groups(root).any? { |group| group_alive?(group) }
+  # Raises while the groups file lists a live launcher or the containers file
+  # a running container, so a second runtime never starts beside one whose
+  # workers are still running. Answers nil otherwise.
+  def self.refuse_if_running!(root:, env: ENV.to_h)
+    return nil unless runtime_live?(root, env:)
 
-    raise BootError, "a demo runtime recorded in #{GROUPS_FILE} is still running; stop it before starting another"
+    raise BootError, "a demo runtime recorded in #{GROUPS_FILE} or #{CONTAINERS_FILE} is still running; " \
+                     "stop it before starting another"
+  end
+
+  # The groups are checked first: a live launcher answers without asking
+  # Docker, and a root with no recorded container never asks it at all.
+  def self.runtime_live?(root, env: ENV.to_h)
+    recorded_groups(root).any? { |group| group_alive?(group) } ||
+      running_containers(recorded_containers(root), env:).any?
   end
 
   def self.parse_groups(text)
@@ -121,6 +139,79 @@ class IntegratedRuntime
     File.exist?(path) ? parse_groups(File.read(path)) : []
   end
 
+  # Appends and flushes at once, so the group is on disk even if the test
+  # process is killed right after starting the launcher.
+  def self.record_group(root, group)
+    path = File.join(root, GROUPS_FILE)
+    FileUtils.mkdir_p(File.dirname(path))
+    File.open(path, "a") do |file|
+      file.puts(group)
+      file.flush
+    end
+  end
+
+  # Every demo container name the launchers recorded, once each. A last line
+  # with no newline may be a partial write naming another container.
+  def self.recorded_containers(root)
+    path = File.join(root, CONTAINERS_FILE)
+    return [] unless File.exist?(path)
+
+    File.read(path).each_line.filter_map { |line| line.chomp if line.end_with?("\n") }.grep(CONTAINER_LINE).uniq
+  end
+
+  # Runs docker with only the keys the docker client needs from env, and
+  # answers its standard output, or nil when it failed or could not start.
+  # Standard error is dropped: it can echo what a container printed.
+  def self.docker(env, *args)
+    output, status = Open3.capture2(TimekeepingDemo::RuntimePlan.docker_client_env(env), "docker", *args,
+                                    unsetenv_others: true, err: File::NULL)
+    status.success? ? output : nil
+  rescue SystemCallError
+    nil
+  end
+
+  # The names among names that Docker lists: running ones, or with all: true
+  # every container that still exists, stopped or being removed included.
+  # Raises when Docker cannot be asked, because "not listed" would then
+  # wrongly read as "gone".
+  def self.listed_containers(names, env:, all: false)
+    return [] if names.empty?
+
+    filters = names.flat_map { |name| ["--filter", "name=^/#{name}$"] }
+    output = docker(env, "ps", *("--all" if all), "--format", "{{.Names}}", *filters)
+    raise BootError, "docker could not list the demo containers" unless output
+
+    output.split("\n") & names
+  end
+
+  def self.running_containers(names, env:)
+    listed_containers(names, env:)
+  end
+
+  # Errors are ignored: a name that is already gone is the outcome wanted,
+  # and the caller checks what is still listed afterwards.
+  def self.kill_containers(names, env:)
+    docker(env, "kill", *names) unless names.empty?
+    nil
+  end
+
+  def self.remove_containers(names, env:)
+    docker(env, "rm", "--force", *names) unless names.empty?
+    nil
+  end
+
+  # Builds both images once, before any boot clock starts, so the launcher's
+  # own builds of the same source are cache hits that finish inside
+  # BOOT_TIMEOUT_SECONDS. Answers each application's image ID.
+  def self.build_images!(root:, env:)
+    builder = TimekeepingDemo::ImageBuilder.new(root:, docker_env: TimekeepingDemo::RuntimePlan.docker_client_env(env))
+    TimekeepingDemo::RuntimePlan::APPLICATIONS.keys.index_with do |app|
+      builder.build(app)
+    rescue TimekeepingDemo::ImageBuilder::BuildFailed
+      raise BootError, boot_error_message(app.to_s, "image did not build"), cause: nil
+    end
+  end
+
   # A group that exists but belongs to another user is not one this harness
   # started, so it counts as gone.
   def self.group_alive?(group)
@@ -149,27 +240,39 @@ class IntegratedRuntime
 
   # Called only after refuse_if_running! passed: old ids in the groups file
   # could since have been reused by unrelated processes, which teardown must
-  # never signal.
-  def self.clear_leftovers!(root)
-    groups_path = File.join(root, GROUPS_FILE)
-    FileUtils.mkdir_p(File.dirname(groups_path))
-    File.write(groups_path, "")
-    FileUtils.rm_f(File.join(root, TIMEKEEPING_PID_FILE))
+  # never signal. A recorded container that still exists is stopped, so no
+  # launch meets a leftover container with the same name.
+  def self.clear_leftovers!(root, env)
+    remove_containers(recorded_containers(root), env:)
+    [GROUPS_FILE, CONTAINERS_FILE].each do |file|
+      path = File.join(root, file)
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, "")
+    end
   end
 
-  # Runs db:prepare for Timekeeping with exactly the environment the demo
-  # gives Timekeeping (RuntimePlan), and nothing inherited, so a private key
-  # in the caller's shell never reaches it.
-  def self.prepare_timekeeping!(root:, env:, credentials:, ports:)
+  # Runs Timekeeping's db:prepare container from image with exactly the
+  # environment the demo gives Timekeeping (RuntimePlan), and nothing
+  # inherited, so a private key in the caller's shell never reaches it.
+  def self.prepare_timekeeping!(root:, env:, credentials:, ports:, image:)
     procfile = File.read(File.join(root, TimekeepingDemo::CLI::PROCFILE))
     spec = TimekeepingDemo::RuntimePlan.build(root:, procfile:, caller_env: env.merge("RAILS_ENV" => "test"),
-                                              credentials:, ports:)
-                                       .find { |candidate| candidate.app == :timekeeping }
+                                              credentials:, ports:, images: { timekeeping: image })
+                                       .prepares.first
+    TimekeepingDemo::CLI.make_host_directories(root, [:timekeeping])
+    remove_containers([spec.container], env:)
     pid = Bundler.with_unbundled_env do
-      Process.spawn(spec.env, *TimekeepingDemo::Supervisor::PREPARE_COMMAND,
-                    chdir: spec.chdir, unsetenv_others: true, pgroup: true, out: File::NULL, err: File::NULL)
+      Process.spawn(spec.env, *spec.argv,
+                    chdir: root, unsetenv_others: true, pgroup: true, out: File::NULL, err: File::NULL)
     end
-    status = wait_for_prepare(pid)
+    status = nil
+    begin
+      status = wait_for_prepare(pid)
+    ensure
+      # Killing the docker client, on a timeout or an interrupted wait, leaves
+      # its container running.
+      remove_containers([spec.container], env:) unless status
+    end
     raise BootError, boot_error_message("timekeeping", "db:prepare did not finish") unless status
     raise BootError, boot_error_message("timekeeping", "db:prepare failed") unless status.success?
   end
@@ -211,7 +314,8 @@ class IntegratedRuntime
   rescue Errno::ESRCH, Errno::EPERM
     nil
   end
-  private_class_method :monolith_database_name, :timekeeping_database_url, :free_port, :clear_leftovers!, :prepare_timekeeping!, :wait_for_prepare, :reset_timekeeping!
+  private_class_method :monolith_database_name, :timekeeping_database_url, :free_port, :clear_leftovers!,
+                       :build_images!, :prepare_timekeeping!, :wait_for_prepare, :reset_timekeeping!
 
   def initialize(root:, env:, credentials:, ports:, ledger: TimekeepingQueueLedger.session)
     @root = root
@@ -225,9 +329,14 @@ class IntegratedRuntime
     @stopped = false
   end
 
-  # The launcher's group and every group its supervisor recorded so far.
+  # The launcher's group and every launcher group recorded so far.
   def process_groups
     ([@launcher].compact + self.class.recorded_groups(@root)).uniq
+  end
+
+  # Every container the launchers recorded so far.
+  def containers
+    self.class.recorded_containers(@root)
   end
 
   # Stops the launcher on every way out short of readiness, an Interrupt
@@ -237,31 +346,34 @@ class IntegratedRuntime
     @log = Tempfile.new(["timekeeping-demo-runtime", ".log"])
     spawn_env, argv, options = self.class.launch(root: @root, env: @env, credentials:, ports: @ports)
     @launcher = Process.spawn(spawn_env, *argv, **options, out: @log.path, err: [:child, :out])
+    self.class.record_group(@root, @launcher)
     wait_until_ready
     ready = true
   ensure
     stop! unless ready
   end
 
-  # Sends TERM to the launcher, whose supervisor then stops its apps; waits
-  # past the supervisor's own grace period; then kills every recorded group
-  # still alive and waits for them to be gone. Raises when a group outlives
-  # the KILL, so no database reset runs beside it. Safe to call again: a call
-  # after a full stop does nothing.
+  # Sends TERM to the launcher, whose supervisor then stops its containers;
+  # waits past the supervisor's own grace period; then kills every recorded
+  # group and container still alive and waits for them to be gone. Killing a
+  # launcher does not stop its containers, so they are killed by name. Raises
+  # when a group or a container outlives the KILL, so no database reset runs
+  # beside it. Safe to call again: a call after a full stop does nothing.
   #
-  # Once every group is gone no worker can run another job, so the ledger
+  # Once everything is gone no worker can run another job, so the ledger
   # collects and records the controls' status then. The control window stays
   # open until the next reset checks the controls again.
   def stop!
     return if @stopped
 
     signal_launcher("TERM")
-    wait_for_groups_gone(TimekeepingDemo::Supervisor::STOP_GRACE_SECONDS + STOP_MARGIN_SECONDS)
+    wait_for_runtime_gone(TimekeepingDemo::Supervisor::STOP_GRACE_SECONDS + STOP_MARGIN_SECONDS)
     process_groups.each { |group| self.class.kill_group(group) if self.class.group_alive?(group) }
-    gone = wait_for_groups_gone(STOP_MARGIN_SECONDS)
+    self.class.kill_containers(self.class.running_containers(containers, env: @env), env: @env)
+    gone = wait_for_runtime_gone(STOP_MARGIN_SECONDS)
     reap_launcher(0)
     @log&.close!
-    raise BootError, "process groups of the demo runtime were still alive after KILL" unless gone
+    raise BootError, "process groups or containers of the demo runtime were still alive after KILL" unless gone
 
     @stopped = true
     @ledger.after_stop!
@@ -289,14 +401,16 @@ class IntegratedRuntime
       end
     end
 
-    # Answers true once no recorded group has a live member. Reaping comes
-    # first: an exited child that was not reaped still counts as a member.
-    def wait_for_groups_gone(seconds)
+    # Answers true once no recorded group has a live member and no recorded
+    # container is running. Reaping comes first: an exited child that was not
+    # reaped still counts as a member.
+    def wait_for_runtime_gone(seconds)
       deadline = monotonic_now + seconds
       loop do
         reap_launcher(Process::WNOHANG)
         process_groups.each { |group| reap_exited_members(group) }
-        return true if process_groups.none? { |group| self.class.group_alive?(group) }
+        return true if process_groups.none? { |group| self.class.group_alive?(group) } &&
+                       self.class.running_containers(containers, env: @env).empty?
         return false if monotonic_now > deadline
 
         sleep POLL_SECONDS
@@ -385,8 +499,8 @@ RSpec.configure do |config|
 
   # A plain after hook runs before every append_after cleaner, so the runtime's
   # workers and relay are stopped before any reset. Resets stay withheld until
-  # stop! confirms every group is gone: if it raises, no cleaner runs beside a
-  # surviving process. A start that failed after stopping cleanly also leaves
+  # stop! confirms every group and container is gone: if it raises, no
+  # cleaner runs beside a surviving process. A start that failed after stopping cleanly also leaves
   # them withheld; the next runtime example cleans before it starts.
   config.after(:each, :integrated_runtime) do |example|
     next unless example.metadata[:integrated_runtime_resets_allowed]

@@ -21,12 +21,15 @@ module TimekeepingDemo
     module_function
 
     # Answers a hash of application name to "revision", "tree", "dirty" and,
-    # when dirty, "diff_digest". Raises GitError when root is not a git work
-    # tree.
-    def capture(root:)
+    # when dirty, "diff_digest". images maps an application (as a symbol) to
+    # the image ID its containers were started from; each one given is
+    # recorded as "image". Raises GitError when root is not a git work tree.
+    def capture(root:, images: {})
       revision = git(root, "rev-parse", "HEAD")
       APPLICATIONS.to_h do |name, source|
-        [name, entry(root, revision, source)]
+        record = entry(root, revision, source)
+        image = images[name.to_sym]
+        [name, image ? record.merge("image" => image) : record]
       end
     end
 
