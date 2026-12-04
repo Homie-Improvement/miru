@@ -65,12 +65,17 @@ RSpec.describe "Timekeeping relay paused", :integrated_runtime, :two_tenant_seed
     JSON.parse(response.body).fetch("entries").values.flatten.filter_map { |entry| entry["id"] }
   end
 
+  # The candidate rows candidate selection offers the user for the client.
+  def relay_paused_candidates(user:, client_id:)
+    response = relay_paused_request(:get, "/api/v1/invoices/line_items?client_id=#{client_id}", user:)
+    expect(response.code).to eq("200"), "candidate selection answered #{response.code}: #{response.body}"
+    JSON.parse(response.body).fetch("new_line_item_entries")
+  end
+
   # The entry ids candidate selection offers the user for the client, one per
   # offered direct candidate, so a duplicate offer shows as a repeated id.
   def relay_paused_candidate_entry_ids(user:, client_id:)
-    response = relay_paused_request(:get, "/api/v1/invoices/line_items?client_id=#{client_id}", user:)
-    expect(response.code).to eq("200"), "candidate selection answered #{response.code}: #{response.body}"
-    JSON.parse(response.body).fetch("new_line_item_entries").filter_map { |candidate| candidate["timesheet_entry_id"] }
+    relay_paused_candidates(user:, client_id:).filter_map { |candidate| candidate["timesheet_entry_id"] }
   end
 
   # The entry's outbox snapshots in Timekeeping, as [[outbox_position, sent?], ...].
@@ -150,37 +155,47 @@ RSpec.describe "Timekeeping relay paused", :integrated_runtime, :two_tenant_seed
           relay_paused_expect_queued_only(company:, entry_id:)
           expect(relay_paused_listed_entry_ids(user: admin)).to include(entry_id)
 
-          # The id saved below comes from candidate selection, the path a user
-          # takes, not from the create response.
+          # The line saved below is built from candidate selection, the path a
+          # user takes, not from the create response.
           offered_ids = relay_paused_candidate_entry_ids(user: admin, client_id: project.client_id)
           expect(offered_ids.count(entry_id)).to eq(1)
-          candidate_id = offered_ids.find { |id| id == entry_id }
+          # Asking again before anything is saved still offers the entry once.
+          candidates = relay_paused_candidates(user: admin, client_id: project.client_id)
+            .select { |row| row["timesheet_entry_id"] == entry_id }
+          expect(candidates.size).to eq(1)
+          candidate = candidates.first
 
           other_company = company_name == :fork_and_leaf ? copper_kettle : fork_and_leaf
+          other_admin = relay_paused_admin(other_company)
           other_offered_ids = relay_paused_candidate_entry_ids(
-            user: relay_paused_admin(other_company), client_id: relay_paused_project(other_company).client_id
+            user: other_admin, client_id: relay_paused_project(other_company).client_id
           )
           expect(other_offered_ids).not_to include(entry_id)
+          foreign = relay_paused_request(:get, "/api/v1/invoices/line_items?client_id=#{project.client_id}",
+                                         user: other_admin)
+          expect(foreign.code).to eq("404")
 
           response = relay_paused_request(
             :post, "/api/v1/invoices", user: admin,
             body: {
               invoice: {
                 client_id: project.client_id,
-                invoice_number: "LIVE-AC5-#{candidate_id}",
+                invoice_number: "LIVE-AC5-#{entry_id}",
                 issue_date: Date.current.iso8601,
                 due_date: 30.days.from_now.to_date.iso8601,
                 status: "draft",
                 currency: company.base_currency,
                 invoice_line_items_attributes: [
                   { name: "Relay paused", description: "AC5", date: Date.current.iso8601, rate: 100, quantity: 60,
-                    timesheet_entry_id: candidate_id }
+                    timesheet_entry_id: candidate.fetch("timesheet_entry_id") }
                 ]
               }
             }
           )
           expect(response.code).to eq("200"), "draft invoice save answered #{response.code}: #{response.body}"
-          # Still paused: the invoiced entry is not offered a second time.
+          # Still paused: the projection has no row yet, and the invoiced entry
+          # is not offered a second time.
+          expect(relay_paused_projection_row(company_id: company.id, entry_id:)).to be_nil
           expect(relay_paused_candidate_entry_ids(user: admin, client_id: project.client_id)).not_to include(entry_id)
 
           live_handoff_resume_relay
@@ -190,170 +205,6 @@ RSpec.describe "Timekeeping relay paused", :integrated_runtime, :two_tenant_seed
           expect(relay_paused_listed_entry_ids(user: admin)).to include(entry_id)
           expect(relay_paused_candidate_entry_ids(user: admin, client_id: project.client_id).count(entry_id)).to eq(0)
         end
-      end
-    end
-  end
-
-  context "more tests 2" do
-    let(:locked_after_resume_company) { fork_and_leaf }
-    let(:locked_after_resume_admin) { relay_paused_admin(locked_after_resume_company) }
-    let(:locked_after_resume_project) { relay_paused_project(locked_after_resume_company) }
-
-    def locked_after_resume_candidate_ids(client_id)
-      response = relay_paused_request(:get, "/api/v1/invoices/line_items?client_id=#{client_id}",
-                                      user: locked_after_resume_admin)
-      expect(response.code).to eq("200"), "candidate selection answered #{response.code}: #{response.body}"
-      JSON.parse(response.body).fetch("new_line_item_entries").filter_map { |candidate| candidate["timesheet_entry_id"] }
-    end
-
-    it "an entry invoiced from candidate selection while paused shows as locked after the relay resumes and is not offered again" do
-      with_live_handoff do
-        relay_paused_baseline!
-        client_id = locked_after_resume_project.client_id
-        created_id = relay_paused_create_entry(user: locked_after_resume_admin, project: locked_after_resume_project)
-
-        # "With the relay paused, a newly created entry is offered by `GET /api/v1/invoices/line_items` for its
-        # client, and can be invoiced at once through the same path a user takes (candidate selection, then save)."
-        candidate_id = locked_after_resume_candidate_ids(client_id).find { |id| id == created_id }
-        expect(candidate_id).to eq(created_id)
-
-        save = relay_paused_request(
-          :post, "/api/v1/invoices", user: locked_after_resume_admin,
-          body: {
-            invoice: {
-              client_id:, invoice_number: "LIVE-AC5-LOCK-#{candidate_id}", issue_date: Date.current.iso8601,
-              due_date: 30.days.from_now.to_date.iso8601, status: "draft",
-              currency: locked_after_resume_company.base_currency,
-              invoice_line_items_attributes: [
-                { name: "Relay paused", description: "AC5", date: Date.current.iso8601, rate: 100, quantity: 60,
-                  timesheet_entry_id: candidate_id }
-              ]
-            }
-          }
-        )
-        expect(save.code).to eq("200"), "draft invoice save answered #{save.code}: #{save.body}"
-
-        live_handoff_resume_relay
-        live_handoff_catch_up!
-
-        # "After the relay resumes, the entry list and the projection catch up, and the invoiced entry shows as
-        # locked; no duplicate candidates."
-        expect(relay_paused_projection_row(company_id: locked_after_resume_company.id, entry_id: candidate_id))
-          .to include("locked" => true)
-        expect(relay_paused_listed_entry_ids(user: locked_after_resume_admin)).to include(candidate_id)
-        expect(locked_after_resume_candidate_ids(client_id).count(candidate_id)).to eq(0)
-      end
-    end
-  end
-
-  context "more tests 3" do
-    it "offers the paused entry through candidate selection, invoices it from that candidate, and never offers it again after catch-up (AC5)" do
-      company = fork_and_leaf
-      other_company = copper_kettle
-      admin = relay_paused_admin(company)
-      other_admin = relay_paused_admin(other_company)
-      project = relay_paused_project(company)
-      other_project = relay_paused_project(other_company)
-
-      offered_ids = lambda do |user, client_id|
-        response = relay_paused_request(:get, "/api/v1/invoices/line_items?client_id=#{client_id}", user:)
-        expect(response.code).to eq("200"), "candidate selection answered #{response.code}: #{response.body}"
-        JSON.parse(response.body).fetch("new_line_item_entries")
-      end
-
-      with_live_handoff do
-        relay_paused_baseline!
-        entry_id = relay_paused_create_entry(user: admin, project:)
-        relay_paused_expect_queued_only(company:, entry_id:)
-
-        # "With the relay paused, a newly created entry is offered by `GET /api/v1/invoices/line_items` for its client, and can be invoiced at once through the same path a user takes (candidate selection, then save)."
-        candidates = offered_ids.call(admin, project.client_id).select { |row| row["timesheet_entry_id"] == entry_id }
-        expect(candidates.size).to eq(1)
-        candidate = candidates.first
-
-        expect(offered_ids.call(other_admin, other_project.client_id).pluck("timesheet_entry_id")).not_to include(entry_id)
-        foreign = relay_paused_request(:get, "/api/v1/invoices/line_items?client_id=#{project.client_id}", user: other_admin)
-        expect(foreign.code).to eq("404")
-
-        save = relay_paused_request(
-          :post, "/api/v1/invoices", user: admin,
-          body: {
-            invoice: {
-              client_id: project.client_id, invoice_number: "LIVE-AC5-PICK-#{entry_id}",
-              issue_date: Date.current.iso8601, due_date: 30.days.from_now.to_date.iso8601,
-              status: "draft", currency: company.base_currency,
-              invoice_line_items_attributes: [
-                { name: "Relay paused", description: candidate["description"], date: candidate["date"],
-                  rate: candidate["rate"] || 100, quantity: candidate["quantity"].to_i,
-                  timesheet_entry_id: candidate.fetch("timesheet_entry_id") }
-              ]
-            }
-          }
-        )
-        expect(save.code).to eq("200"), "draft invoice save answered #{save.code}: #{save.body}"
-        expect(offered_ids.call(admin, project.client_id).pluck("timesheet_entry_id")).not_to include(entry_id)
-
-        # "After the relay resumes, the entry list and the projection catch up, and the invoiced entry shows as locked; no duplicate candidates."
-        live_handoff_resume_relay
-        live_handoff_catch_up!
-
-        expect(relay_paused_projection_row(company_id: company.id, entry_id:)).to include("locked" => true)
-        expect(relay_paused_listed_entry_ids(user: admin)).to include(entry_id)
-        expect(offered_ids.call(admin, project.client_id).count { |row| row["timesheet_entry_id"] == entry_id }).to eq(0)
-      end
-    end
-  end
-
-  context "more tests 4" do
-    it "offers a paused entry once, then never again after it is invoiced, before and after the relay resumes (AC5)" do
-      company = fork_and_leaf
-      admin = relay_paused_admin(company)
-      project = relay_paused_project(company)
-
-      offered_ids = lambda do
-        response = relay_paused_request(:get, "/api/v1/invoices/line_items?client_id=#{project.client_id}", user: admin)
-        expect(response.code).to eq("200"), "candidate selection answered #{response.code}: #{response.body}"
-        JSON.parse(response.body).fetch("new_line_item_entries").filter_map { |entry| entry["timesheet_entry_id"] }
-      end
-
-      with_live_handoff do
-        relay_paused_baseline!
-        entry_id = relay_paused_create_entry(user: admin, project:)
-
-        # "With the relay paused, a newly created entry is offered by `GET /api/v1/invoices/line_items`
-        # for its client, and can be invoiced at once through the same path a user takes (candidate
-        # selection, then save)."
-        first_offer = offered_ids.call
-        expect(first_offer.count(entry_id)).to eq(1)
-        # Asking again before anything is saved must not offer the entry twice.
-        expect(offered_ids.call.count(entry_id)).to eq(1)
-
-        response = relay_paused_request(
-          :post, "/api/v1/invoices", user: admin,
-          body: {
-            invoice: {
-              client_id: project.client_id, invoice_number: "LIVE-AC5-DUP-#{entry_id}",
-              issue_date: Date.current.iso8601, due_date: 30.days.from_now.to_date.iso8601,
-              status: "draft", currency: company.base_currency,
-              invoice_line_items_attributes: [
-                { name: "Relay paused", description: "AC5", date: Date.current.iso8601, rate: 100, quantity: 60,
-                  timesheet_entry_id: first_offer.find { |id| id == entry_id } }
-              ]
-            }
-          }
-        )
-        expect(response.code).to eq("200"), "draft invoice save answered #{response.code}: #{response.body}"
-
-        # "After the relay resumes, the entry list and the projection catch up, and the invoiced entry
-        # shows as locked; no duplicate candidates."
-        expect(relay_paused_projection_row(company_id: company.id, entry_id:)).to be_nil
-        expect(offered_ids.call.count(entry_id)).to eq(0)
-
-        live_handoff_resume_relay
-        live_handoff_catch_up!
-
-        expect(relay_paused_projection_row(company_id: company.id, entry_id:)).to include("locked" => true)
-        expect(offered_ids.call.count(entry_id)).to eq(0)
       end
     end
   end
