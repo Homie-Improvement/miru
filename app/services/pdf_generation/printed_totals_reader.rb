@@ -25,16 +25,26 @@ module PdfGeneration
       start = sub_total_at.first
       # Every total-due line in the document counts, above the sub-total too:
       # two of them leave the client with two totals, so neither is read as the total.
-      total_at = indexes_starting_with(lines, I18n.t("pdfs.invoices.total_due"))
+      total_label = I18n.t("pdfs.invoices.total_due")
+      total_at = indexes_starting_with(lines, total_label)
       finish = total_at.find { |index| index > start } || lines.size
       middle_lines = lines[(start + 1)...finish]
-      total = lines[total_at.first] if total_at.one? && total_at.first > start
+      total = total_line(lines, total_at.first, total_label) if total_at.one? && total_at.first > start
 
       {
         sub_total: lines[start],
         **middle_rows(expected_rows.keys - EDGE_ROWS, middle_lines),
         total:
       }.freeze
+    end
+
+    # The template prints the grand total in a larger font than its label, so
+    # their baselines differ and the PDF text can put the value on the line
+    # below a bare label. That next line is read back as the label's value.
+    def total_line(lines, index, label)
+      line = lines[index]
+      value = lines[index + 1]
+      line == label && value ? "#{line} #{value}" : line
     end
 
     def middle_rows(expected_names, printed_lines)
@@ -49,6 +59,6 @@ module PdfGeneration
       lines.each_index.select { |index| lines[index] == label || lines[index].start_with?("#{label} ") }
     end
 
-    private_class_method :middle_rows, :indexes_starting_with
+    private_class_method :total_line, :middle_rows, :indexes_starting_with
   end
 end
