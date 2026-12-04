@@ -330,19 +330,11 @@ module Timekeeping
     private
 
       def request_key(context, operation, entry_id = nil)
-        self.class.idempotency_key(request_id: key_seed(context), operation:, entry_id:)
-      end
-
-      # The request's own Idempotency-Key when it sent one, so a client's retry
-      # under a new request id forwards the same key and is replayed; otherwise
-      # the request id. The key is still derived per operation and entry, so
-      # one client key never names two different forwarded writes.
-      def key_seed(context)
-        context.idempotency_key || context.request_id
+        self.class.idempotency_key(request_id: context.key_seed, operation:, entry_id:)
       end
 
       def bulk_key(context, operation, entry_ids)
-        self.class.bulk_idempotency_key(request_id: key_seed(context), operation:, entry_ids:)
+        self.class.bulk_idempotency_key(request_id: context.key_seed, operation:, entry_ids:)
       end
 
       # Returns the answered Hash of a successful call.

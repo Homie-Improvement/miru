@@ -600,6 +600,40 @@ RSpec.describe "Api::V1::TimesheetEntry gateway forwarded token", type: :request
       expect(real_patches.call).to eq(1)
     end
   end
+
+  context "more tests 38", type: :request do
+require "json"
+require "securerandom"
+  it "stores one entry when a keyless web create that committed but timed out is re-sent" do
+    note = "keyless-web-resend-#{SecureRandom.hex(4)}"
+    params = { project_id: project.id, user_id: admin.id,
+               timesheet_entry: { duration: 30, work_date: Date.current, note:, bill_status: :unbilled } }
+    lost_answers = 0
+    # Timekeeping commits the create, then the monolith never reads the answer.
+    stub_request(:post, ->(uri) { uri.host == "timekeeping.test" && uri.path.end_with?("/entries") })
+      .to_return do |request|
+        answer = fake.call("POST", request.uri.request_uri, headers: request.headers, body: JSON.parse(request.body))
+        if lost_answers.zero?
+          lost_answers += 1
+          raise Net::ReadTimeout
+        end
+        { status: answer.status, body: JSON.generate(answer.body),
+          headers: { "Content-Type" => "application/json" }.merge(answer.headers.to_h) }
+      end
+
+    send_request :post, api_v1_timesheet_entry_index_path, params:, headers: auth_headers(admin)
+    expect(response.status).to be >= 500
+
+    send_request :post, api_v1_timesheet_entry_index_path, params:, headers: auth_headers(admin)
+    expect(response).to be_successful
+
+    stored = Timekeeping::EntryApiClient.new(base_url:).list_entries(
+      company_id: company.id, user_id: admin.id, from: Date.current - 1, to: Date.current + 1
+    ).select { |entry| entry["note"] == note }
+    # "a save that is re-sent after a failed answer stores ONE entry, whichever client sends it: the web form (Save clicked again), the CLI/MCP path, and an API call with no `Idempotency-Key`."
+    expect(stored.size).to eq(1)
+  end
+  end
 end
 
 RSpec.describe "Api::V1::TimesheetEntry gateway employee target", type: :request do
@@ -3291,16 +3325,26 @@ RSpec.describe "Api::V1::TimesheetEntry gateway forwarded client Idempotency-Key
       expect(answers.second.fetch("entry").fetch("id")).not_to eq(answers.first.fetch("entry").fetch("id"))
     end
 
-    # A request that sends no Idempotency-Key keeps the key derived from its request id, operation and entry id.
-    it "forwards a create with no Idempotency-Key under the key derived from its own request id" do
+    # A create that sends no Idempotency-Key runs under the key Timekeeping::PendingCreateKeys holds for it.
+    # A key derived from the request id would differ on every re-send and store a second entry.
+    it "forwards a create with no Idempotency-Key under its held pending key, not one derived from its request id" do
+      held_keys = []
+      allow(Timekeeping::PendingCreateKeys).to receive(:claim).and_wrap_original do |claim, **arguments|
+        claim.call(**arguments).tap { |key| held_keys << key }
+      end
+
       send_request :post, api_v1_timesheet_entry_index_path, params: {
         project_id: project.id,
         timesheet_entry: { duration: 15, work_date: Date.current, note: "No client key", bill_status: :unbilled }
       }, headers: auth_headers(admin).merge("X-Request-Id" => "no-client-key-request")
 
       expect(response).to be_successful
+      expect(held_keys.size).to eq(1)
       expect(client_key_forwarded_keys("POST")).to eq(
-        [Timekeeping::EntryWriteClient.idempotency_key(request_id: "no-client-key-request", operation: "create")]
+        [Timekeeping::EntryWriteClient.idempotency_key(request_id: held_keys.first, operation: "create")]
+      )
+      expect(client_key_forwarded_keys("POST")).not_to include(
+        Timekeeping::EntryWriteClient.idempotency_key(request_id: "no-client-key-request", operation: "create")
       )
     end
   end
