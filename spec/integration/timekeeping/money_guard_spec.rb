@@ -7,7 +7,8 @@ require "rails_helper"
 # All three handoffs share one example, because the runtime hooks empty the
 # monolith after every example. The :integrated_runtime tag skips it unless
 # the live flag is set (spec/support/timekeeping/integrated_runtime.rb), so the
-# default suite skips it, the CI live job does not run it, and a skip is not a pass.
+# default suite skips it. .github/workflows/money_guard.yml sets the flag and
+# runs it on every pull request that changes Timekeeping or invoice rendering.
 RSpec.describe "Timekeeping money guard", :integrated_runtime, :two_tenant_seed, committed_data: true,
                                           owner_state: "legacy" do
   # "A test takes the financial snapshot of section 10.4 before and after the first cutover, a rollback and a re-cutover, with no user billing edit between them, and fails on any difference."
