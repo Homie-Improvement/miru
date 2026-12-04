@@ -857,4 +857,25 @@ RSpec.describe "CI spec coverage in validations.yml" do
       expect(live_job.fetch("timeout-minutes")).to eq(30)
     end
   end
+
+  # "The check runs in CI on every pull request that touches timekeeping or invoice rendering."
+  context "money guard in CI" do
+    it "runs the money guard in timekeeping-runtime-live, which is live and runs on every pull request" do
+      runtime_job = jobs.fetch("timekeeping-runtime-live")
+      money_guard = "spec/integration/timekeeping/money_guard_spec.rb"
+
+      money_guard_runs = runtime_job.fetch("steps").filter_map { |step| step["run"] }
+        .select { |run| run.split.include?(money_guard) }
+      expect(money_guard_runs.size).to eq(1)
+      expect(money_guard_runs.first).to start_with("bundle exec rspec")
+
+      # Without the live flag the :integrated_runtime tag skips the example, and a skip reads as a pass.
+      expect(runtime_job.dig("env", "TIMEKEEPING_LIVE")).to eq("1")
+
+      # The shared condition only skips pushes to feature branches, so every pull_request event runs the job.
+      condition = runtime_job.fetch("if")
+      expect(condition).to eq(tests_job.fetch("if"))
+      expect(condition).to start_with("github.event_name != 'push' || ")
+    end
+  end
 end
