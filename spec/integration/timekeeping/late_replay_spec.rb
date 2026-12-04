@@ -144,6 +144,37 @@ RSpec.describe "Timekeeping late replay" do
         end
       end
 
+      # Creates an unbilled Fork & Leaf entry through the web, then bills it
+      # with one PUT under its own Idempotency-Key. The edit policy refuses a
+      # billed entry for every role, owner included, so a same-key retry of
+      # that PUT can only succeed when it is answered from its receipt.
+      bill_new_entry = lambda do |label, work_date|
+        create_key = "billed-create-#{SecureRandom.hex(8)}"
+        create = { method: "POST", path: "/api/v1/timesheet_entry", headers: web_headers.call(create_key),
+                   body: { "project_id" => project.id,
+                           "timesheet_entry" => { "duration" => 30.0, "note" => "unbilled #{create_key}", "work_date" => work_date } } }
+        created = LiveHandoff.send_request(monolith_url, create)
+        expect(created.status).to eq(200), "#{label}: create answered #{created.status}"
+        entry_id = JSON.parse(created.body).fetch("entry").fetch("id")
+        update_key = "billed-update-#{SecureRandom.hex(8)}"
+        note = "#{label} #{update_key}"
+        update = { method: "PUT", path: "/api/v1/timesheet_entry/#{entry_id}", headers: web_headers.call(update_key),
+                   body: { "project_id" => project.id,
+                           "timesheet_entry" => { "duration" => 30.0, "note" => note, "bill_status" => "billed" } } }
+        billed = LiveHandoff.send_request(monolith_url, update)
+        expect(billed.status).to eq(200), "#{label} answered #{billed.status}"
+        expect(JSON.parse(billed.body).fetch("entry").fetch("bill_status")).to eq("billed"), "#{label} left the entry unbilled"
+        { entry_id:, note:, key: update_key, request: update }
+      end
+
+      legacy_verdict = lambda do |receipt_for, action|
+        lambda do |reply|
+          expected = LiveHandoff.expected_web_reply(receipt_for.call.entry_attributes, action:)
+          LiveHandoff.replay_verdict(status: reply.status, body: reply.body, expected_body: expected,
+                                     refusals: LiveHandoff::MONOLITH_REFUSALS)
+        end
+      end
+
       captures = []
 
       # Before cutover: legacy web creates and updates for both companies.
@@ -170,19 +201,24 @@ RSpec.describe "Timekeeping late replay" do
         end
         create_receipt.call
         update_receipt.call
-        legacy_verdict = lambda do |receipt_for, action|
-          lambda do |reply|
-            expected = LiveHandoff.expected_web_reply(receipt_for.call.entry_attributes, action:)
-            LiveHandoff.replay_verdict(status: reply.status, body: reply.body, expected_body: expected,
-                                       refusals: LiveHandoff::MONOLITH_REFUSALS)
-          end
-        end
         captures << { kind: "legacy create, company #{company.id}", base_url: monolith_url, request: -> { create },
                       verdict: legacy_verdict.call(create_receipt, :create) }
         # "A replayed pre-handoff legacy-store update after cutover writes nothing again (no new version, no audit row): it is refused or answered without a second write, not left out"
         captures << { kind: "legacy update, company #{company.id}", base_url: monolith_url, request: -> { update },
                       verdict: legacy_verdict.call(update_receipt, :update) }
       end
+
+      # Taken before cutover, so it is replayed after cutover, rollback and re-cutover.
+      legacy_billed = bill_new_entry.call("legacy billed update", "2026-01-10")
+      legacy_billed_receipt = lambda do
+        ActiveRecord::Base.uncached do
+          Timekeeping::LegacyEntryWriteReceipt.find_by!(company_id: fork_and_leaf.id, actor_kind: "user", actor_id: owner.id,
+                                                        key: legacy_billed.fetch(:key), operation: "update")
+        end
+      end
+      legacy_billed_receipt.call
+      captures << { kind: "legacy billed update", base_url: monolith_url, request: -> { legacy_billed.fetch(:request) },
+                    answered_only: true, verdict: legacy_verdict.call(legacy_billed_receipt, :update) }
 
       # Company B (Fork & Leaf) writes a legacy web create before cutover.
       cross_key = "cross-#{SecureRandom.hex(8)}"
@@ -261,6 +297,11 @@ RSpec.describe "Timekeeping late replay" do
         captures << { kind: "web update while Timekeeping owns", base_url: monolith_url, request: -> { tk_web_update },
                       answered_only: true,
                       verdict: owner_row_verdict.call(-> { timekeeping_receipt.call(tk_web_entry_id, tk_web_update_note) }, :update) }
+        tk_billed = bill_new_entry.call("billed update while Timekeeping owns", "2026-01-11")
+        tk_billed_receipt = -> { timekeeping_receipt.call(tk_billed.fetch(:entry_id), tk_billed.fetch(:note)) }
+        tk_billed_receipt.call
+        captures << { kind: "billed update while Timekeeping owns", base_url: monolith_url, request: -> { tk_billed.fetch(:request) },
+                      answered_only: true, verdict: owner_row_verdict.call(tk_billed_receipt, :update) }
 
         generation = ownership_generation.call
         # A user token lives 60 seconds, so each send carries a fresh token for
@@ -359,6 +400,7 @@ RSpec.describe "Timekeeping late replay" do
         prepared_update_note = "prepared #{prepared_update_key}"
         prepared_entry_id = nil
         prepared_update = nil
+        prepared_billed = nil
         prepared_deliveries, prepared_recorder = recorded_deliveries.call
         connection.select_value("SELECT pg_advisory_lock(#{monolith_relay_lock})")
         begin
@@ -372,6 +414,8 @@ RSpec.describe "Timekeeping late replay" do
           expect(LiveHandoff.send_request(monolith_url, prepared_update).status).to eq(200)
           prepared_receipt.call(prepared_entry_id, prepared_create_note)
           prepared_receipt.call(prepared_entry_id, prepared_update_note)
+          prepared_billed = bill_new_entry.call("prepared-store billed update", "2026-01-12")
+          prepared_receipt.call(prepared_billed.fetch(:entry_id), prepared_billed.fetch(:note))
 
           configured = Timekeeping::LocalSnapshotEndpoint.method(:configured)
           with_timekeeping_env(Timekeeping::LocalSnapshotEndpoint::PROJECTION_URL_ENV => monolith_url) do
@@ -390,6 +434,9 @@ RSpec.describe "Timekeeping late replay" do
                       verdict: owner_row_verdict.call(-> { prepared_receipt.call(prepared_entry_id, prepared_create_note) }, :create) }
         captures << { kind: "prepared-store web update", base_url: monolith_url, request: -> { prepared_update },
                       verdict: owner_row_verdict.call(-> { prepared_receipt.call(prepared_entry_id, prepared_update_note) }, :update) }
+        prepared_billed_receipt = -> { prepared_receipt.call(prepared_billed.fetch(:entry_id), prepared_billed.fetch(:note)) }
+        captures << { kind: "prepared-store billed update", base_url: monolith_url, request: -> { prepared_billed.fetch(:request) },
+                      answered_only: true, verdict: owner_row_verdict.call(prepared_billed_receipt, :update) }
         prepared_deliveries.each_with_index do |delivery, index|
           captures << relay_capture.call("prepared-store relay delivery #{index}", delivery)
         end
