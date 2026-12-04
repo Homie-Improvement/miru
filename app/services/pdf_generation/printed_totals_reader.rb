@@ -23,15 +23,17 @@ module PdfGeneration
       return {}.freeze unless sub_total_at.one?
 
       start = sub_total_at.first
-      total_at = indexes_starting_with(lines, I18n.t("pdfs.invoices.total_due")).select { |index| index > start }
-      finish = total_at.first || lines.size
+      # Every total-due line in the document counts, above the sub-total too:
+      # two of them leave the client with two totals, so neither is read as the total.
+      total_at = indexes_starting_with(lines, I18n.t("pdfs.invoices.total_due"))
+      finish = total_at.find { |index| index > start } || lines.size
       middle_lines = lines[(start + 1)...finish]
+      total = lines[total_at.first] if total_at.one? && total_at.first > start
 
       {
         sub_total: lines[start],
         **middle_rows(expected_rows.keys - EDGE_ROWS, middle_lines),
-        # Two total-due lines leave the client with two totals, so neither is read as the total.
-        total: total_at.one? ? lines[total_at.first] : nil
+        total:
       }.freeze
     end
 

@@ -869,13 +869,56 @@ RSpec.describe "CI spec coverage in validations.yml" do
       expect(money_guard_runs.size).to eq(1)
       expect(money_guard_runs.first).to start_with("bundle exec rspec")
 
-      # Without the live flag the :integrated_runtime tag skips the example, and a skip reads as a pass.
-      expect(runtime_job.dig("env", "TIMEKEEPING_LIVE")).to eq("1")
+      expect(money_guard_step_problems(workflow)).to be_empty
 
       # The shared condition only skips pushes to feature branches, so every pull_request event runs the job.
       condition = runtime_job.fetch("if")
       expect(condition).to eq(tests_job.fetch("if"))
       expect(condition).to start_with("github.event_name != 'push' || ")
+    end
+
+    # Each way a workflow edit could leave the money guard step green with nothing checked.
+    # Without the live flag the :integrated_runtime tag skips the example, and a skip reads as a pass.
+    def money_guard_step_problems(workflow)
+      job = workflow.dig("jobs", "timekeeping-runtime-live")
+      step = money_guard_step_in(workflow)
+      return ["no step runs the money guard"] unless step
+
+      # A step's env overrides the job's, and the rspec process sees the merged values.
+      env = (job["env"] || {}).merge(step["env"] || {})
+      {
+        "does not set TIMEKEEPING_LIVE to \"1\"" => env["TIMEKEEPING_LIVE"] != "1",
+        "ignores failures" => job["continue-on-error"] || step["continue-on-error"],
+        # The job's shared condition is checked above; a step condition could skip the guard alone.
+        "runs only under a step condition" => step.key?("if")
+      }.select { |_problem, present| present }.keys
+    end
+
+    def money_guard_step_in(workflow)
+      workflow.dig("jobs", "timekeeping-runtime-live", "steps").find do |step|
+        step["run"].to_s.include?("money_guard_spec.rb")
+      end
+    end
+
+    it "fails the money guard pin when the step sets TIMEKEEPING_LIVE to anything but \"1\"" do
+      money_guard_step_in(workflow)["env"] = { "TIMEKEEPING_LIVE" => "0" }
+
+      expect(money_guard_step_problems(workflow)).to eq(["does not set TIMEKEEPING_LIVE to \"1\""])
+    end
+
+    it "fails the money guard pin when the step or its job ignores failures" do
+      money_guard_step_in(workflow)["continue-on-error"] = true
+      expect(money_guard_step_problems(workflow)).to eq(["ignores failures"])
+
+      money_guard_step_in(workflow).delete("continue-on-error")
+      workflow.dig("jobs", "timekeeping-runtime-live")["continue-on-error"] = true
+      expect(money_guard_step_problems(workflow)).to eq(["ignores failures"])
+    end
+
+    it "fails the money guard pin when the step runs only under a condition" do
+      money_guard_step_in(workflow)["if"] = "github.event_name == 'push'"
+
+      expect(money_guard_step_problems(workflow)).to eq(["runs only under a step condition"])
     end
   end
 end

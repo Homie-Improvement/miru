@@ -22,12 +22,10 @@ RSpec.configure do |config|
       ))
 
       # The fake PDF above has no text to read, so a money snapshot taken
-      # without its own render would fail to print. It prints each invoice as
+      # without its own render would fail to print. Each invoice prints as
       # exactly the totals lines it should print instead.
-      stub_const(
-        "#{Timekeeping::FinancialSnapshot}::PRINT_INVOICE",
-        ->(invoice) { PdfGeneration::InvoiceTotals.new(invoice).printed_rows.values.join("\n") }
-      )
+      print_expected_rows = ->(invoice) { PdfGeneration::InvoiceTotals.new(invoice).printed_rows.values.join("\n") }
+      allow(PdfGeneration::InvoiceTextPrinter).to receive(:open) { |&block| block.call(print_expected_rows) }
     end
   end
 end

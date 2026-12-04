@@ -82,6 +82,17 @@ RSpec.describe PdfGeneration::PrintedTotalsReader do
       expect(described_class.read("Invoice 42\n#{total_label} $100.00", expected_rows)).to eq({})
     end
 
+    it "gives a nil total when a second total-due line prints above the sub-total line" do
+      expected_rows = { sub_total: "#{sub_total_label} $100.00", total: "#{total_label} $108.75" }
+      text = [
+        "#{total_label} $100.00",
+        "#{sub_total_label} $100.00",
+        "#{total_label} $108.75"
+      ].join("\n")
+
+      expect(described_class.read(text, expected_rows)).to eq(sub_total: "#{sub_total_label} $100.00", total: nil)
+    end
+
     it "keeps a printed line the invoice should not print under an unexpected row name" do
       expected_rows = { sub_total: "#{sub_total_label} $100.00", total: "#{total_label} $100.00" }
       text = ["#{sub_total_label} $100.00", "#{discount_label} -$0.00", "#{total_label} $100.00"].join("\n")

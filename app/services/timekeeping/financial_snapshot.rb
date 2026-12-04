@@ -41,8 +41,10 @@ module Timekeeping
     class PrintFailed < StandardError; end
 
     # Prints the invoice the way a client receives it and returns the PDF's text.
+    # A caller taking many snapshots passes one PdfGeneration::InvoiceTextPrinter
+    # as render instead, so every invoice shares one browser.
     PRINT_INVOICE = lambda do |invoice|
-      PdfGeneration::PdfText.extract(PdfGeneration::InvoiceService.new(invoice).process)
+      PdfGeneration::InvoiceTextPrinter.open { |printer| printer.call(invoice) }
     end
 
     # The grand total row is checked for every invoice, so a snapshot holding

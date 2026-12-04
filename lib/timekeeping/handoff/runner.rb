@@ -492,9 +492,13 @@ module Timekeeping
         end
 
         # One snapshot per company, keyed by company id, so no company's
-        # money is ever compared with or summed into another's.
+        # money is ever compared with or summed into another's. Billing writes
+        # are refused while this runs, so every invoice prints in one browser
+        # rather than starting a browser per invoice.
         def take_money
-          Company.order(:id).pluck(:id).index_with { |company_id| FinancialSnapshot.take(company_id:) }
+          PdfGeneration::InvoiceTextPrinter.open do |render|
+            Company.order(:id).pluck(:id).index_with { |company_id| FinancialSnapshot.take(company_id:, render:) }
+          end
         end
 
         def read_projection
