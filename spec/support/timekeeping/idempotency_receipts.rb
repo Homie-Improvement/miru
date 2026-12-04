@@ -54,13 +54,21 @@ module TimekeepingContract
     # receipt stores the named fingerprint in place of the body, and a stored
     # receipt matches either the named fingerprint or the body, so a retry
     # whose body was built from changed state still replays.
-    def answer(company_scope:, actor:, operation:, key:, body:, fingerprint: nil)
+    #
+    # answer_fields are the source fields a replay-only update names in
+    # TimekeepingRules::AnswerFields::HEADER. As
+    # Timekeeping::EntryCommand#matches_answer? does, a stored receipt also
+    # matches the body rebuilt with only those fields taken from the stored
+    # answer, so an older receipt stored under the body still replays after
+    # the entry's source fields changed.
+    # :reek:LongParameterList
+    def answer(company_scope:, actor:, operation:, key:, body:, fingerprint: nil, answer_fields: [])
       return response_of(yield) if key.nil?
 
       receipt_key = @receipt_key.call(company_scope:, actor:, operation:, key:)
       stored = @receipts[receipt_key]
       if stored
-        if [fingerprint, JSON.generate(body)].include?(stored.fetch(:fingerprint))
+        if stored_for?(stored, body:, fingerprint:, answer_fields:)
           return Response.new(status: stored.fetch(:status), body: Wire.copy(stored.fetch(:body)))
         end
         return Wire.error(@contract, "key_reused") if @reject_reused_key
@@ -89,6 +97,15 @@ module TimekeepingContract
     end
 
     private
+
+      # Whether the stored receipt was stored for this request: under the
+      # named fingerprint, the body, or the body rebuilt from the stored answer.
+      def stored_for?(stored, body:, fingerprint:, answer_fields:)
+        rebuilt = TimekeepingRules::AnswerFields.rebuilt_body(body, answer: stored.fetch(:body), fields: answer_fields)
+        candidates = [fingerprint, JSON.generate(body)]
+        candidates << JSON.generate(rebuilt) unless rebuilt.nil?
+        candidates.include?(stored.fetch(:fingerprint))
+      end
 
       def response_of(evaluated)
         evaluated.is_a?(Unchanged) ? evaluated.response : evaluated

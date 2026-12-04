@@ -544,6 +544,191 @@ RSpec.describe "Entry write routes" do
       expect(IdempotencyReceipt.where(company_id: company, key:).count).to eq(1)
     end
   end
+
+  context "more tests 15" do
+    it "replays an older body-digest update receipt from its stored source fields only when every supplied value matches" do
+      key = SecureRandom.uuid
+      path = "#{entries_path}/#{entry_id}"
+      first_body = { "note" => "First", "source" => "cli", "source_metadata" => {}, "project_id" => project }
+      stored = { "id" => entry_id, "note" => "First", "bill_status" => "billed", "source" => "cli",
+                 "source_metadata" => {}, "version" => 7 }
+      # A receipt stored before the fingerprint header existed holds the digest of the first forwarded body.
+      IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: employee, operation: "update #{entry_id}",
+                                 key:, fingerprint: TimekeepingRules::RequestFingerprint.digest(first_body), status: 200,
+                                 body: JSON.generate(stored), created_at: Time.current)
+      before = entry_write_counts
+      replay_headers = write_headers(employee_token, key:).merge(
+        "Idempotency-Replay" => "only", "If-Match" => "replay-only", "Idempotency-Answer-Fields" => "source,source_metadata"
+      )
+      later_state = { "source" => "automation", "source_metadata" => { "tool" => "runner" } }
+
+      # "Follow-up work should rebuild omitted source values from the receipt's stored answer while still checking every value the retry supplies."
+      process(:patch, path, params: JSON.generate(first_body.merge(later_state).merge("note" => "Other")),
+                            headers: replay_headers)
+      expect([response.status, response.parsed_body.fetch("reason")]).to eq([422, "idempotency_key_reused"])
+      expect(entry_write_counts).to eq(before)
+
+      process(:patch, path, params: JSON.generate(first_body.merge(later_state)), headers: replay_headers)
+      expect([response.status, response.parsed_body]).to eq([200, stored])
+      expect(response.headers["Idempotency-Replayed"]).to eq("true")
+      expect(entry_write_counts).to eq(before)
+      expect(IdempotencyReceipt.where(company_id: company, key:).count).to eq(1)
+    end
+  end
+
+  context "more tests 20" do
+    it "matches the answer-fields rebuild only within the acting user's own receipt for that entry and key" do
+      key = SecureRandom.uuid
+      path = "#{entries_path}/#{entry_id}"
+      first_body = { "note" => "First", "source" => "cli", "source_metadata" => {}, "project_id" => project }
+      stored = { "id" => entry_id, "note" => "First", "source" => "cli", "source_metadata" => {}, "version" => 7 }
+      IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: employee, operation: "update #{entry_id}",
+                                 key:, fingerprint: TimekeepingRules::RequestFingerprint.digest(first_body), status: 200,
+                                 body: JSON.generate(stored), created_at: Time.current)
+      before = entry_write_counts
+      retry_body = first_body.merge("source" => "automation", "source_metadata" => { "tool" => "runner" })
+
+      # Another user of the same company sends the same key and body: the receipt belongs to the employee, so it never answers.
+      process(:patch, path, params: JSON.generate(retry_body),
+                            headers: write_headers(owner_token, key:).merge(
+                              "Idempotency-Replay" => "only", "If-Match" => "replay-only",
+                              "Idempotency-Answer-Fields" => "source,source_metadata"
+                            ))
+
+      expect(response.status).to eq(404)
+      expect(response.parsed_body.fetch("reason")).to eq("not_found")
+      expect(response.parsed_body).not_to include("note")
+      expect(entry_write_counts).to eq(before)
+    end
+  end
+
+  context "more tests 21" do
+    it "replays an older body-digest update receipt from its stored source values on a replay-only PATCH naming the answer fields and writes nothing" do
+      key = SecureRandom.uuid
+      path = "#{entries_path}/#{entry_id}"
+      # The body the gateway forwarded first: source_metadata was left out by the CLI and filled from the entry ({}).
+      first_body = { "project_id" => project, "note" => "Edited", "source" => "cli", "source_metadata" => {} }
+      stored = { "id" => entry_id, "note" => "Edited", "source" => "cli", "source_metadata" => {}, "version" => 3 }
+      # A receipt stored before Idempotency-Fingerprint existed: it holds the digest of the forwarded body.
+      IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: employee, operation: "update #{entry_id}",
+                                 key:, fingerprint: TimekeepingRules::RequestFingerprint.digest(first_body), status: 200,
+                                 body: JSON.generate(stored), created_at: Time.current)
+      receipts_before = IdempotencyReceipt.count
+      before = entry_write_counts
+
+      # The entry's metadata has since changed, so the retry's forwarded body carries the new metadata and the
+      # source inferred from it.
+      retry_body = { "project_id" => project, "note" => "Edited", "source" => "automation",
+                     "source_metadata" => { "tool" => "runner" } }
+      headers = write_headers(employee_token, key:).merge(
+        "Idempotency-Replay" => "only", "If-Match" => "replay-only",
+        "Idempotency-Answer-Fields" => "source,source_metadata",
+        "Idempotency-Fingerprint" => TimekeepingRules::RequestFingerprint.digest({ "request" => "values" })
+      )
+      process(:patch, path, params: JSON.generate(retry_body), headers:)
+
+      # "Follow-up work should rebuild omitted source values from the receipt's stored answer while still checking every value the retry supplies."
+      expect([response.status, response.parsed_body]).to eq([200, stored])
+      expect(response.headers["Idempotency-Replayed"]).to eq("true")
+      expect(entry_write_counts).to eq(before)
+      expect(IdempotencyReceipt.count).to eq(receipts_before)
+    end
+  end
+
+  context "more tests 23" do
+    it "refuses a replay-only PATCH naming only source_metadata while its supplied source differs from the first body" do
+      key = SecureRandom.uuid
+      path = "#{entries_path}/#{entry_id}"
+      first_body = { "note" => "Edited", "source" => "cli", "source_metadata" => {}, "project_id" => project }
+      stored = { "id" => entry_id, "note" => "Edited", "source" => "cli", "source_metadata" => {}, "version" => 3 }
+      IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: employee, operation: "update #{entry_id}",
+                                 key:, fingerprint: TimekeepingRules::RequestFingerprint.digest(first_body), status: 200,
+                                 body: JSON.generate(stored), created_at: Time.current)
+      before = entry_write_counts
+      retry_body = { "note" => "Edited", "source" => "manual", "source_metadata" => { "tool" => "runner" },
+                     "project_id" => project }
+
+      process(:patch, path, params: JSON.generate(retry_body),
+                            headers: write_headers(employee_token, key:).merge(
+                              "Idempotency-Replay" => "only", "If-Match" => "replay-only",
+                              "Idempotency-Answer-Fields" => "source_metadata"
+                            ))
+
+      # "Follow-up work should rebuild omitted source values from the receipt's stored answer while still checking every value the retry supplies."
+      expect([response.status, response.parsed_body.fetch("reason")]).to eq([422, "idempotency_key_reused"])
+      expect(response.headers["Idempotency-Replayed"]).to be_nil
+      expect(entry_write_counts).to eq(before)
+    end
+  end
+
+  context "more tests 24" do
+    it "ignores Idempotency-Answer-Fields on an ordinary PATCH so a changed body under a used key is still refused" do
+      key = SecureRandom.uuid
+      path = "#{entries_path}/#{entry_id}"
+      first_body = { "note" => "Edited", "source" => "cli", "source_metadata" => {}, "project_id" => project }
+      stored = { "id" => entry_id, "note" => "Edited", "source" => "cli", "source_metadata" => {}, "version" => 3 }
+      IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: employee, operation: "update #{entry_id}",
+                                 key:, fingerprint: TimekeepingRules::RequestFingerprint.digest(first_body), status: 200,
+                                 body: JSON.generate(stored), created_at: Time.current)
+      before = entry_write_counts
+      changed = first_body.merge("source" => "automation", "source_metadata" => { "tool" => "runner" })
+
+      process(:patch, path, params: JSON.generate(changed),
+                            headers: write_headers(employee_token, key:).merge("Idempotency-Answer-Fields" => "source,source_metadata"))
+
+      # Only a replay-only PATCH may take source fields from the stored answer; an ordinary write keeps today's matching.
+      expect([response.status, response.parsed_body.fetch("reason")]).to eq([422, "idempotency_key_reused"])
+      expect(entry_write_counts).to eq(before)
+    end
+  end
+
+  context "more tests 25" do
+    # Naming "note" would let a retry that changed its note be answered from the stored receipt before the edit policy runs.
+    ["note", "source,note"].each do |answer_fields|
+      it "answers 400 to a replay-only PATCH whose Idempotency-Answer-Fields is #{answer_fields.inspect} and writes nothing" do
+        key = SecureRandom.uuid
+        path = "#{entries_path}/#{entry_id}"
+        first_body = { "note" => "First", "source" => "cli", "source_metadata" => {}, "project_id" => project }
+        stored = { "id" => entry_id, "note" => "First", "source" => "cli", "source_metadata" => {}, "version" => 7 }
+        IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: employee,
+                                   operation: "update #{entry_id}", key:,
+                                   fingerprint: TimekeepingRules::RequestFingerprint.digest(first_body), status: 200,
+                                   body: JSON.generate(stored), created_at: Time.current)
+        before = entry_write_counts
+
+        process(:patch, path, params: JSON.generate(first_body.merge("note" => "Other")),
+                              headers: write_headers(employee_token, key:).merge(
+                                "Idempotency-Replay" => "only", "If-Match" => "replay-only",
+                                "Idempotency-Answer-Fields" => answer_fields
+                              ))
+
+        expect(response.status).to eq(400)
+        expect(entry_write_counts).to eq(before)
+      end
+    end
+  end
+
+  context "more tests 26" do
+    it "answers key reused, not a server error, when the stored answer is not a JSON object" do
+      key = SecureRandom.uuid
+      path = "#{entries_path}/#{entry_id}"
+      first_body = { "note" => "Edited", "source" => "cli", "source_metadata" => {}, "project_id" => project }
+      IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: employee, operation: "update #{entry_id}",
+                                 key:, fingerprint: TimekeepingRules::RequestFingerprint.digest(first_body), status: 200,
+                                 body: JSON.generate(["not", "an", "entry"]), created_at: Time.current)
+      before = entry_write_counts
+      retry_body = first_body.merge("source" => "automation", "source_metadata" => { "tool" => "runner" })
+
+      process(:patch, path, params: JSON.generate(retry_body),
+                            headers: write_headers(employee_token, key:).merge(
+                              "Idempotency-Replay" => "only", "If-Match" => "replay-only",
+                              "Idempotency-Answer-Fields" => "source,source_metadata"
+                            ))
+
+      expect([response.status, response.parsed_body.fetch("reason")]).to eq([422, "idempotency_key_reused"])
+      expect(entry_write_counts).to eq(before)
+    end
+  end
 end
 
 # Generated by Descant: acceptance tests below.
