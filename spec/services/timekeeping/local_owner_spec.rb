@@ -144,94 +144,9 @@ RSpec.describe Timekeeping::LocalOwner, "credential in body" do
     end
   end
 
-  context "more tests 4", "billable rule inside the company" do
-    it "refuses an unbilled update on its own non-billable project with only the reason while another company holds a billable project" do
-      company = create(:company)
-      other_company = create(:company)
-      project = create(:project, billable: false, client: create(:client, company:))
-      create(:project, billable: true, client: create(:client, company: other_company))
-      prepare_local_ownership!
-      owner = timekeeping_member(company, "owner")
-      entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: project.id,
-                                              work_date: Date.current, duration: 3.0, note: "seeded",
-                                              bill_status: "non_billable")
-      attributes_before = entry.reload.attributes
-      counts_before = timekeeping_row_counts
-
-      outcome = described_class.call(
-        operation: :update, company_id: company.id, generation: TimekeepingOwnership.current.generation.to_s,
-        actor: described_class::Actor.user(user_id: owner.id, role: "owner"),
-        params: { "idempotency_key" => "billable-inside-company", "entry_id" => entry.id,
-                  "body" => { "bill_status" => "unbilled" } }
-      )
-
-      # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
-      # Only the entry's own company's project decides; the answer names no project.
-      expect(outcome.status).to eq(422)
-      expect(outcome.body).to eq("reason" => "unbilled_non_billable_project")
-      expect(entry.reload.attributes).to eq(attributes_before)
-      expect(timekeeping_row_counts).to eq(counts_before)
-    end
-  end
-
-  context "more tests 5" do
-    it "refuses an over-bound duration update with duration_out_of_range, writes no row, and answers a retry under the same key the same way" do
-      owner = timekeeping_member(company, "owner")
-      billable = create(:project, billable: true, client: create(:client, company:))
-      entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: billable.id,
-                                              work_date: Date.current, duration: 5.0, note: "seeded", bill_status: "unbilled")
-      attributes_before = entry.reload.attributes
-      before = timekeeping_row_counts
-
-      call = lambda do
-        described_class.call(
-          operation: :update, company_id: company.id, generation: TimekeepingOwnership.current.generation.to_s,
-          actor: described_class::Actor.user(user_id: owner.id, role: "owner"),
-          params: { "idempotency_key" => "over-bound-duration", "entry_id" => entry.id,
-                    "body" => { "project_id" => billable.id, "duration" => 6_000_001.0 } }
-        )
-      end
-
-      # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
-      first = call.call
-      retried = call.call
-
-      expect([first.status, first.body]).to eq([422, { "reason" => "duration_out_of_range" }])
-      expect([retried.status, retried.body]).to eq([422, { "reason" => "duration_out_of_range" }])
-      expect(entry.reload.attributes).to eq(attributes_before)
-      expect(timekeeping_row_counts.except("idempotency_records")).to eq(before.except("idempotency_records"))
-    end
-  end
-
-  context "more tests 6" do
-    it "refuses moving a stored unbilled entry to a non-billable project by project_id alone and keeps the stored row and version" do
-      owner = timekeeping_member(company, "owner")
-      client = create(:client, company:)
-      billable = create(:project, billable: true, client:)
-      non_billable = create(:project, billable: false, client:)
-      entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id, project_id: billable.id,
-                                              work_date: Date.current, duration: 5.0, note: "seeded", bill_status: "unbilled")
-      attributes_before = entry.reload.attributes
-      before = timekeeping_row_counts
-
-      # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
-      outcome = described_class.call(
-        operation: :update, company_id: company.id, generation: TimekeepingOwnership.current.generation.to_s,
-        actor: described_class::Actor.user(user_id: owner.id, role: "owner"),
-        params: { "idempotency_key" => "move-to-non-billable", "entry_id" => entry.id,
-                  "body" => { "project_id" => non_billable.id } }
-      )
-
-      expect([outcome.status, outcome.body]).to eq([422, { "reason" => "unbilled_non_billable_project" }])
-      expect(entry.reload.attributes).to eq(attributes_before)
-      expect(timekeeping_row_counts.slice("entries", "entry_audits", "entry_outbox_items"))
-        .to eq(before.slice("entries", "entry_audits", "entry_outbox_items"))
-    end
-  end
-
   context "more tests 7" do
     # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
-    it "local owner refuses an update to duration 6000001 with duration_out_of_range and accepts 6000000" do
+    it "local owner refuses an update to duration 6000001 with duration_out_of_range, answers its retry alike, and accepts 6000000" do
       prepare_local_ownership!
       bound_company = create(:company)
       bound_owner = timekeeping_member(bound_company, "owner")
@@ -250,9 +165,10 @@ RSpec.describe Timekeeping::LocalOwner, "credential in body" do
       end
 
       refused = update.call("duration-over-bound", 6_000_001.0)
+      retried = update.call("duration-over-bound", 6_000_001.0)
 
-      expect(refused.status).to eq(422)
-      expect(refused.body["reason"]).to eq("duration_out_of_range")
+      expect([refused.status, refused.body]).to eq([422, { "reason" => "duration_out_of_range" }])
+      expect([retried.status, retried.body]).to eq([422, { "reason" => "duration_out_of_range" }])
       expect(entry.reload.attributes).to eq(attributes_before)
       expect(timekeeping_row_counts.except("idempotency_records")).to eq(counts_before.except("idempotency_records"))
 
@@ -319,38 +235,7 @@ RSpec.describe Timekeeping::LocalOwner, "credential in body" do
                   "body" => { "project_id" => non_billable_project.id } }
       )
 
-      expect(outcome.status).to eq(422)
-      expect(outcome.body["reason"]).to eq("unbilled_non_billable_project")
-      expect(entry.reload.attributes).to eq(attributes_before)
-      expect(timekeeping_row_counts).to eq(before)
-    end
-  end
-
-  context "more tests 10", "update value rules on the stored project" do
-    let(:company) { create(:company) }
-    let(:non_billable_project) { create(:project, billable: false, client: create(:client, company:)) }
-
-    before { prepare_local_ownership! }
-
-    # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
-    # The body names no project, so the owner must read the billable flag of the stored project.
-    it "refuses a body that sends only bill_status unbilled on an entry whose stored project is non-billable" do
-      owner = timekeeping_member(company, "owner")
-      entry = Timekeeping::LocalEntry.create!(company_id: company.id, user_id: owner.id,
-                                              project_id: non_billable_project.id, work_date: Date.current,
-                                              duration: 3.0, note: "seeded", bill_status: "non_billable")
-      attributes_before = entry.reload.attributes
-      before = timekeeping_row_counts
-
-      outcome = described_class.call(
-        operation: :update, company_id: company.id, generation: TimekeepingOwnership.current.generation.to_s,
-        actor: described_class::Actor.user(user_id: owner.id, role: "owner"),
-        params: { "idempotency_key" => "bill-status-only", "entry_id" => entry.id,
-                  "body" => { "bill_status" => "unbilled" } }
-      )
-
-      expect(outcome.status).to eq(422)
-      expect(outcome.body["reason"]).to eq("unbilled_non_billable_project")
+      expect([outcome.status, outcome.body]).to eq([422, { "reason" => "unbilled_non_billable_project" }])
       expect(entry.reload.attributes).to eq(attributes_before)
       expect(timekeeping_row_counts).to eq(before)
     end

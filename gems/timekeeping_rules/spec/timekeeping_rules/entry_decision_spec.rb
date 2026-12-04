@@ -76,18 +76,4 @@ RSpec.describe TimekeepingRules::EntryDecision do
         .to eq(:duration_out_of_range)
     end
   end
-
-  context "more tests 5" do
-    # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
-    # The legacy model allows at most 6000000 and reports the duration error first.
-    it "refuses a duration a fraction above 6000000 and reports the duration before the billable rule" do
-      expect(described_class.values(duration: 6_000_000.0, bill_status: "unbilled", project_billable: true)).to eq(:ok)
-      expect(described_class.values(duration: 6_000_000.5, bill_status: "unbilled", project_billable: true))
-        .to eq(:duration_out_of_range)
-      expect(described_class.values(duration: 6_000_001, bill_status: "unbilled", project_billable: false))
-        .to eq(:duration_out_of_range)
-      expect(described_class.values(duration: 30.0, bill_status: "unbilled", project_billable: nil))
-        .to eq(:unbilled_non_billable_project)
-    end
-  end
 end

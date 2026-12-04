@@ -2,257 +2,6 @@
 
 require "rails_helper"
 
-RSpec.describe "Api::V1::TimesheetEntry#update parity across owner states", type: :request do
-  it "update parity: a stale If-Match after a second writer answers 409 version_conflict and keeps the second writer's note in the legacy and rollback owners", committed_data: true do
-    %w[legacy rollback].each do |state|
-      TimekeepingOwnerState.apply!(state)
-      company = create(:company)
-      user = create(:user, current_workspace_id: company.id)
-      create(:employment, company:, user:)
-      user.add_role(:admin, company)
-      project = create(:project, billable: true, client: create(:client, company:))
-      entry_id = arrange_owned_entries([{ company:, user:, project:, duration: 30, note: "first" }], state:).first
-      expect_owner_state!(state)
-
-      patch_entry = lambda do |note, headers = {}|
-        send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
-          project_id: project.id,
-          timesheet_entry: { duration: 30, work_date: Date.current.iso8601, note:, bill_status: :unbilled }
-        }, headers: auth_headers(user).merge(headers)
-      end
-
-      patch_entry.call("second writer")
-      expect(response).to have_http_status(:ok)
-
-      # "After cutover, an update carrying a stale `If-Match` answers 409 with reason `version_conflict` and stores nothing; the request's `If-Match` (not a freshly read version) reaches the owner."
-      # "One parity check runs the same update cases before cutover, after cutover and after rollback, and expects the same answers in all three; it runs in CI."
-      patch_entry.call("stale writer", "If-Match" => "1")
-
-      expect(response).to have_http_status(:conflict), "owner state #{state}"
-      expect(response.parsed_body["reason"]).to eq("version_conflict")
-      expect(owned_entry(entry_id, state:).fetch("note")).to eq("second writer")
-    end
-  end
-end
-
-RSpec.describe "Api::V1::TimesheetEntry#update parity across owner states", type: :request do
-  it "update parity: an over-bound duration and an unbilled move to a non-billable project answer the legacy 422 and store nothing in the legacy and rollback owners", committed_data: true do
-    %w[legacy rollback].each do |state|
-      TimekeepingOwnerState.apply!(state)
-      company = create(:company)
-      user = create(:user, current_workspace_id: company.id)
-      create(:employment, company:, user:)
-      user.add_role(:admin, company)
-      client = create(:client, company:)
-      billable = create(:project, billable: true, client:)
-      non_billable = create(:project, billable: false, client:)
-      entry_id = arrange_owned_entries(
-        [{ company:, user:, project: billable, duration: 30, note: "kept", bill_status: "unbilled" }], state:
-      ).first
-      expect_owner_state!(state)
-      before = owned_entry(entry_id, state:)
-
-      # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
-      send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
-        project_id: billable.id,
-        timesheet_entry: { duration: 6_000_001, work_date: Date.current.iso8601, note: "too long", bill_status: :unbilled }
-      }, headers: auth_headers(user)
-
-      expect(response).to have_http_status(:unprocessable_entity), "owner state #{state}"
-      expect(response.parsed_body["errors"]).to eq("Duration must be less than or equal to 6000000")
-
-      send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
-        project_id: non_billable.id,
-        timesheet_entry: { duration: 30, work_date: Date.current.iso8601, note: "moved", bill_status: :unbilled }
-      }, headers: auth_headers(user)
-
-      expect(response).to have_http_status(:unprocessable_entity), "owner state #{state}"
-      expect(response.parsed_body["errors"]).to eq(I18n.t("errors.validate_billable_project"))
-
-      after = owned_entry(entry_id, state:)
-      expect(after.slice("duration", "note", "project_id", "bill_status"))
-        .to eq(before.slice("duration", "note", "project_id", "bill_status"))
-    end
-  end
-end
-
-RSpec.describe "Api::V1::TimesheetEntry#update parity in the rollback owner state", type: :request, committed_data: true, owner_state: "rollback" do
-  # "One parity check runs the same update cases before cutover, after cutover and after rollback, and expects the same answers in all three; it runs in CI."
-  it "parity rollback: a duration of 6000001 answers the legacy 422 message and keeps the stored entry" do
-    company = create(:company)
-    user = create(:user, current_workspace_id: company.id)
-    create(:employment, company:, user:)
-    user.add_role(:admin, company)
-    project = create(:project, billable: true, client: create(:client, company:))
-    entry_id = arrange_owned_entries(
-      [{ company:, user:, project:, work_date: Date.current, duration: 30, note: "before", bill_status: "unbilled" }],
-      state: "rollback"
-    ).first
-    expect_owner_state!("rollback")
-    sign_in user
-
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
-      project_id: project.id,
-      timesheet_entry: { duration: 6_000_001, work_date: Date.current, note: "too long", bill_status: :unbilled }
-    }, headers: auth_headers(user)
-
-    expect(response).to have_http_status(:unprocessable_entity)
-    expect(json_response["errors"]).to eq("Duration must be less than or equal to 6000000")
-    expect(owned_entry(entry_id, state: "rollback")).to include("duration" => 30.0, "note" => "before")
-  end
-end
-
-RSpec.describe "Api::V1::TimesheetEntry#update parity in the timekeeping owner state", type: :request, owner_state: "timekeeping" do
-  # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
-  it "parity timekeeping: a duration of 6000001 answers the legacy 422 message and keeps the stored entry" do
-    company = create(:company)
-    user = create(:user, current_workspace_id: company.id)
-    create(:employment, company:, user:)
-    user.add_role(:admin, company)
-    project = create(:project, billable: true, client: create(:client, company:))
-    fake = forwarded_timekeeping_fake
-    arrange_forwarded_timekeeping(fake, company:, users: { user => "admin" }, project:)
-    entry_id = fake.add_entry(company_id: company.id, user_id: user.id, project_id: project.id,
-                              work_date: Date.current.iso8601, duration: 30.0, note: "before",
-                              bill_status: "unbilled").fetch("id")
-    sign_in user
-
-    with_forwarded_timekeeping_env do
-      send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
-        project_id: project.id,
-        timesheet_entry: { duration: 6_000_001, work_date: Date.current, note: "too long", bill_status: :unbilled }
-      }, headers: auth_headers(user)
-    end
-
-    expect(response).to have_http_status(:unprocessable_entity)
-    expect(json_response["errors"]).to eq("Duration must be less than or equal to 6000000")
-    expect(fake.stored_entry(entry_id)).to include("duration" => 30.0, "note" => "before")
-  end
-end
-
-RSpec.describe "Api::V1::TimesheetEntry#update billable-project parity in the timekeeping owner state", type: :request, owner_state: "timekeeping" do
-  # "`bill_status` "unbilled" on an entry of a non-billable project: before cutover 422 "You can't create an unbilled entry for non-billable projects"; after cutover 200, stored."
-  it "parity timekeeping: unbilled on a non-billable project answers the legacy billable-project 422" do
-    company = create(:company)
-    user = create(:user, current_workspace_id: company.id)
-    create(:employment, company:, user:)
-    user.add_role(:admin, company)
-    project = create(:project, billable: false, client: create(:client, company:))
-    fake = forwarded_timekeeping_fake
-    arrange_forwarded_timekeeping(fake, company:, users: { user => "admin" }, project:)
-    entry_id = fake.add_entry(company_id: company.id, user_id: user.id, project_id: project.id,
-                              work_date: Date.current.iso8601, duration: 30.0, note: "before",
-                              bill_status: "non_billable").fetch("id")
-    sign_in user
-
-    with_forwarded_timekeeping_env do
-      send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
-        project_id: project.id,
-        timesheet_entry: { duration: 30, work_date: Date.current, note: "now unbilled", bill_status: :unbilled }
-      }, headers: auth_headers(user)
-    end
-
-    expect(response).to have_http_status(:unprocessable_entity)
-    expect(json_response["errors"]).to eq(I18n.t("errors.validate_billable_project"))
-    expect(fake.stored_entry(entry_id)).to include("bill_status" => "non_billable", "note" => "before")
-  end
-end
-
-RSpec.describe "Api::V1::TimesheetEntry#update billable-project parity in the rollback owner state", type: :request, committed_data: true, owner_state: "rollback" do
-  # "One parity check runs the same update cases before cutover, after cutover and after rollback, and expects the same answers in all three; it runs in CI."
-  it "parity rollback: unbilled on a non-billable project answers the legacy billable-project 422" do
-    company = create(:company)
-    user = create(:user, current_workspace_id: company.id)
-    create(:employment, company:, user:)
-    user.add_role(:admin, company)
-    project = create(:project, billable: false, client: create(:client, company:))
-    entry_id = arrange_owned_entries(
-      [{ company:, user:, project:, work_date: Date.current, duration: 30, note: "before", bill_status: "non_billable" }],
-      state: "rollback"
-    ).first
-    sign_in user
-
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
-      project_id: project.id,
-      timesheet_entry: { duration: 30, work_date: Date.current, note: "now unbilled", bill_status: :unbilled }
-    }, headers: auth_headers(user)
-
-    expect(response).to have_http_status(:unprocessable_entity)
-    expect(json_response["errors"]).to eq(I18n.t("errors.validate_billable_project"))
-    expect(owned_entry(entry_id, state: "rollback")).to include("bill_status" => "non_billable", "note" => "before")
-  end
-end
-
-RSpec.describe "Api::V1::TimesheetEntry#update If-Match parity in the timekeeping owner state", type: :request, owner_state: "timekeeping" do
-  # "After cutover, an update carrying a stale `If-Match` answers 409 with reason `version_conflict` and stores nothing; the request's `If-Match` (not a freshly read version) reaches the owner."
-  it "parity timekeeping: a stale If-Match answers 409 version_conflict and keeps the second writer's note" do
-    company = create(:company)
-    user = create(:user, current_workspace_id: company.id)
-    create(:employment, company:, user:)
-    user.add_role(:admin, company)
-    project = create(:project, billable: true, client: create(:client, company:))
-    fake = forwarded_timekeeping_fake
-    arrange_forwarded_timekeeping(fake, company:, users: { user => "admin" }, project:)
-    entry_id = fake.add_entry(company_id: company.id, user_id: user.id, project_id: project.id,
-                              work_date: Date.current.iso8601, duration: 30.0, note: "first",
-                              bill_status: "unbilled").fetch("id")
-    expect(fake.stored_entry(entry_id)["version"]).to eq(1)
-    sign_in user
-    patch_note = lambda do |note, headers|
-      send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
-        project_id: project.id,
-        timesheet_entry: { duration: 30, work_date: Date.current, note:, bill_status: :unbilled }
-      }, headers:
-    end
-
-    with_forwarded_timekeeping_env do
-      patch_note.call("second writer", auth_headers(user))
-      expect(response).to have_http_status(:ok)
-      expect(fake.stored_entry(entry_id)["version"]).to eq(2)
-
-      patch_note.call("stale writer", auth_headers(user).merge("If-Match" => "1"))
-    end
-
-    expect(response).to have_http_status(:conflict)
-    expect(json_response["reason"]).to eq("version_conflict")
-    expect(json_response["errors"]).to eq(I18n.t("errors.entry_version_conflict"))
-    expect(fake.stored_entry(entry_id)).to include("note" => "second writer", "version" => 2)
-    sent = fake.requests.select { |request| request[:method] == "PATCH" }.last
-    expect(sent[:headers].find { |key, _value| key.to_s.casecmp?("If-Match") }&.last).to eq("1")
-  end
-end
-
-RSpec.describe "Api::V1::TimesheetEntry#update If-Match parity in the legacy owner state", type: :request, committed_data: true, owner_state: "legacy" do
-  # "One parity check runs the same update cases before cutover, after cutover and after rollback, and expects the same answers in all three; it runs in CI."
-  it "parity legacy: a stale If-Match answers 409 version_conflict and keeps the second writer's note" do
-    company = create(:company)
-    user = create(:user, current_workspace_id: company.id)
-    create(:employment, company:, user:)
-    user.add_role(:admin, company)
-    project = create(:project, billable: true, client: create(:client, company:))
-    entry_id = arrange_owned_entries(
-      [{ company:, user:, project:, work_date: Date.current, duration: 30, note: "first", bill_status: "unbilled" }],
-      state: "legacy"
-    ).first
-    sign_in user
-    patch_note = lambda do |note, headers|
-      send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
-        project_id: project.id,
-        timesheet_entry: { duration: 30, work_date: Date.current, note:, bill_status: :unbilled }
-      }, headers:
-    end
-
-    patch_note.call("second writer", auth_headers(user))
-    expect(response).to have_http_status(:ok)
-
-    patch_note.call("stale writer", auth_headers(user).merge("If-Match" => "1"))
-
-    expect(response).to have_http_status(:conflict)
-    expect(json_response["reason"]).to eq("version_conflict")
-    expect(owned_entry(entry_id, state: "legacy")).to include("note" => "second writer")
-  end
-end
-
 # One table of update cases, run through PATCH /api/v1/timesheet_entry/:id in
 # every owner state. Each case expects one answer and one stored row, whatever
 # store owns the entry, so a rule missing from any owner fails its own state.
@@ -261,7 +10,9 @@ RSpec.describe "Api::V1::TimesheetEntry#update rule parity table", type: :reques
 
   # stored: the arranged entry; request: the PATCH; earlier_note: a write by a
   # second writer, sent first with no If-Match; answer: the status and the
-  # rendered message or reason; kept: the stored fields after the PATCH.
+  # rendered message or reason; kept: the stored fields after the PATCH;
+  # forwarded: in the timekeeping state, the If-Match the owner received and
+  # the version it still holds.
   rule_parity_cases = [
     {
       name: "a stale If-Match after a second writer answers 409 version_conflict and keeps that writer's note",
@@ -269,7 +20,8 @@ RSpec.describe "Api::V1::TimesheetEntry#update rule parity table", type: :reques
       earlier_note: "second writer",
       request: { project: :billable, duration: 30, bill_status: :unbilled, note: "stale writer", headers: stale_if_match },
       answer: { status: 409, reason: "version_conflict", errors: -> { I18n.t("errors.entry_version_conflict") } },
-      kept: { "note" => "second writer", "duration" => 30.0 }
+      kept: { "note" => "second writer", "duration" => 30.0 },
+      forwarded: { if_match: "1", version: 2 }
     },
     {
       name: "a duration of 6000001 answers the legacy 422 and keeps the stored duration",
@@ -370,6 +122,12 @@ RSpec.describe "Api::V1::TimesheetEntry#update rule parity table", type: :reques
         parity_fake ? with_forwarded_timekeeping_env(&send_parity) : send_parity.call
       end
 
+      # The If-Match header of the last PATCH the forwarding fake received.
+      def forwarded_parity_if_match
+        sent = parity_fake.requests.select { |request| request[:method] == "PATCH" }.last
+        sent[:headers].find { |key, _value| key.to_s.casecmp?("If-Match") }&.last
+      end
+
       rule_parity_cases.each do |parity_case|
         it "rule parity #{state}: #{parity_case.fetch(:name)}" do
           stored = parity_case.fetch(:stored)
@@ -395,8 +153,50 @@ RSpec.describe "Api::V1::TimesheetEntry#update rule parity table", type: :reques
             value.is_a?(Symbol) ? parity_projects.fetch(value).id : value
           end
           expect(stored_parity_entry(state, entry_id)).to include(kept)
+
+          forwarded = parity_case[:forwarded]
+          if parity_fake && forwarded
+            expect(forwarded_parity_if_match).to eq(forwarded.fetch(:if_match))
+            expect(parity_fake.stored_entry(entry_id)["version"]).to eq(forwarded.fetch(:version))
+          end
         end
       end
     end
+  end
+end
+
+# Before cutover the legacy version column never rises: the first cutover
+# loads legacy rows expecting version 0. So the legacy owner refuses an
+# If-Match that names a version the entry does not hold, as in the table
+# above, but cannot tell a stale client that sends the version it read from
+# a current one. This example pins that known limit.
+RSpec.describe "Api::V1::TimesheetEntry#update legacy If-Match limit", type: :request, committed_data: true,
+                                                                       owner_state: "legacy" do
+  it "legacy update parity limit: an If-Match of the stored version 0 after a second writer is saved" do
+    company = create(:company)
+    user = create(:user, current_workspace_id: company.id)
+    create(:employment, company:, user:)
+    user.add_role(:admin, company)
+    project = create(:project, billable: true, client: create(:client, company:))
+    entry_id = arrange_owned_entries(
+      [{ company:, user:, project:, work_date: Date.current, duration: 30, note: "first", bill_status: "unbilled" }],
+      state: "legacy"
+    ).first
+    expect_owner_state!("legacy")
+    sign_in user
+    patch_note = lambda do |note, headers|
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
+        project_id: project.id,
+        timesheet_entry: { duration: 30, work_date: Date.current, note:, bill_status: :unbilled }
+      }, headers: auth_headers(user).merge(headers)
+    end
+
+    patch_note.call("second writer", {})
+    expect(response).to have_http_status(:ok)
+
+    patch_note.call("client that read version 0", "If-Match" => "0")
+
+    expect(response).to have_http_status(:ok)
+    expect(owned_entry(entry_id, state: "legacy")).to include("note" => "client that read version 0", "version" => 0)
   end
 end
