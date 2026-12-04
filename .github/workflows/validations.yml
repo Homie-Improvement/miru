@@ -596,6 +596,14 @@ jobs:
       - name: Run the independent restart proof
         run: bundle exec rspec spec/integration/timekeeping/independent_restart_spec.rb
 
+      # AC2 of docs/architecture/timekeeping-soa.md section 13: invoice money,
+      # including the totals printed in each invoice PDF, stays equal across
+      # cutover, rollback and re-cutover. It prints real PDFs with the runner's
+      # preinstalled Chrome. This job reads the shared condition, so it runs on
+      # every pull request, including those that change invoice rendering.
+      - name: Run the money guard
+        run: bundle exec rspec spec/integration/timekeeping/money_guard_spec.rb
+
   # No condition, so this job runs on every branch push, feature branches and
   # skip-CI messages included: it is short, and bundler-audit checks against
   # newly published advisories, which a skipped run would miss.

@@ -146,6 +146,8 @@ gem "rails_event_viewer", "~> 0.2.1"
 
 # PDF generator - using Ferrum PDF for modern Chrome-based PDF generation
 gem "ferrum_pdf", ">= 3.0.0"
+# Reads the text of a generated invoice PDF so the money check can compare its printed totals
+gem "pdf-reader", "~> 2.14"
 
 gem "activerecord-import"
 

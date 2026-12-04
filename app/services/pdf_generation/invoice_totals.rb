@@ -25,6 +25,21 @@ module PdfGeneration
       }
     end
 
+    # The totals lines the invoice PDF should print, in print order, each as
+    # "label value". It follows the conditions of the totals block in
+    # app/views/pdfs/invoices.html.erb, so rows the template leaves out (a zero
+    # discount, no tax) are left out here too. The money check compares these
+    # with the lines read from the printed PDF.
+    def printed_rows
+      totals = printed
+      {
+        sub_total: row(I18n.t("pdfs.invoices.sub_total"), totals.fetch(:sub_total)),
+        **discount_row(totals),
+        **tax_rows(totals),
+        total: row(I18n.t("pdfs.invoices.total_due"), totals.fetch(:total))
+      }.freeze
+    end
+
     def subtotal
       invoice.invoice_line_items.total_cost_of_all_line_items
     end
@@ -36,6 +51,34 @@ module PdfGeneration
     end
 
     private
+
+      def discount_row(totals)
+        return {} unless positive?(invoice.discount)
+
+        { discount: row(I18n.t("pdfs.invoices.discount"), "-#{totals.fetch(:invoice_discount)}") }
+      end
+
+      def tax_rows(totals)
+        invoice_taxes = totals.fetch(:invoice_taxes)
+        if invoice_taxes.any?
+          invoice_taxes.each_with_index.to_h do |invoice_tax, index|
+            [:"tax_#{index}", row(invoice_tax.fetch(:name), invoice_tax.fetch(:amount))]
+          end
+        elsif positive?(invoice.tax)
+          { tax_0: row(I18n.t("pdfs.invoices.tax"), totals.fetch(:invoice_tax)) }
+        else
+          {}
+        end
+      end
+
+      def positive?(amount)
+        amount.present? && amount.positive?
+      end
+
+      # The PDF text collapses runs of whitespace, so the expected line does too.
+      def row(label, value)
+        "#{label} #{value}".squish
+      end
 
       def printed_invoice_taxes
         invoice.invoice_taxes.map do |invoice_tax|

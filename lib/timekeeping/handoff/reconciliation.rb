@@ -506,11 +506,27 @@ module Timekeeping
             end
             return missing if missing.any?
 
-            FinancialSnapshot.compare(snapshots.fetch(:before), snapshots.fetch(:after)).map do |change|
+            changes = FinancialSnapshot.compare(snapshots.fetch(:before), snapshots.fetch(:after)).map do |change|
               Difference.new(
                 company_id:, check: :money, table: MONEY_TABLE, row_key: [change.kind, change.record_id],
                 field: change.field, reason: :changed
               )
+            end
+            changes + misprinted_rows(company_id, snapshots)
+          end
+
+          # A template defect prints the same wrong total before and after the
+          # handoff, so the compare above cannot see it; each side's printed
+          # totals are checked against its expected totals instead. Only the
+          # invoice, side and row are kept: the report carries no money values.
+          def misprinted_rows(company_id, snapshots)
+            snapshots.flat_map do |side, snapshot|
+              FinancialSnapshot.misprints(snapshot).map do |misprint|
+                Difference.new(
+                  company_id:, check: :money, table: MONEY_TABLE, row_key: [:printed_row, misprint.invoice_id, side],
+                  field: misprint.row, reason: :misprinted
+                )
+              end
             end
           end
 

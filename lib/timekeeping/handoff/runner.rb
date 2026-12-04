@@ -177,6 +177,7 @@ module Timekeeping
         # generation, so no aborted handoff leaves one open and a late begin
         # cannot reopen it.
         def abort_handoff(owed)
+          @aborting = true
           carry_out(owed, wait_until_complete: true)
           update_row do |row|
             row.handoff_step = nil
@@ -232,9 +233,13 @@ module Timekeeping
         # Step 2. The money snapshot is taken once every operation admitted
         # before step 1 has settled; billing writes stay refused from here to
         # the flip, so the snapshot after reconcile must equal it. A settle
-        # repeated after its file was stored keeps that baseline.
+        # repeated after its file was stored keeps that baseline. An abort
+        # never reconciles, so it takes no baseline: the snapshot prints every
+        # invoice, and a printing failure must not stop an abort from
+        # reopening billing writes.
         def settle
           settle_integration.settle!(generation: @generation)
+          return if @aborting
           return unless settle_integration.settled? && !report.money_before?
 
           report.write_money_before(take_money)
@@ -492,9 +497,13 @@ module Timekeeping
         end
 
         # One snapshot per company, keyed by company id, so no company's
-        # money is ever compared with or summed into another's.
+        # money is ever compared with or summed into another's. Billing writes
+        # are refused while this runs, so every invoice prints in one browser
+        # rather than starting a browser per invoice.
         def take_money
-          Company.order(:id).pluck(:id).index_with { |company_id| FinancialSnapshot.take(company_id:) }
+          PdfGeneration::InvoiceTextPrinter.open do |render|
+            Company.order(:id).pluck(:id).index_with { |company_id| FinancialSnapshot.take(company_id:, render:) }
+          end
         end
 
         def read_projection
