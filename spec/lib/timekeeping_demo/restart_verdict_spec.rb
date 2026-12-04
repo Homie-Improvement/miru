@@ -260,4 +260,59 @@ RSpec.describe RestartVerdict do
       expect(failures).to all(start_with("monolith:"))
     end
   end
+
+  # Each example below breaks exactly one rule of an otherwise valid restart,
+  # so its failure cannot be produced by a different rule.
+  context "one broken rule at a time" do
+    let(:single_rule_mono_image) { "sha256:#{'m' * 64}" }
+    let(:single_rule_tk_image) { "sha256:#{'t' * 64}" }
+
+    def single_rule_deployment(launcher, ids, recorded_image, running_image = recorded_image)
+      RestartVerdict::Deployment.new(
+        launcher:,
+        containers: ids.map { |id| RestartVerdict::Container.new(id:, image: running_image) },
+        version: { "revision" => "r", "image" => recorded_image }
+      )
+    end
+
+    def single_rule_restart(fixed_before: nil, fixed_after: nil, restarted_after: nil)
+      fixed = single_rule_deployment("100", %w[mono-web], single_rule_mono_image)
+      RestartVerdict::Restart.new(
+        app: :timekeeping, fixed_app: :monolith,
+        fixed_before: fixed_before || fixed, fixed_after: fixed_after || fixed,
+        restarted_before: single_rule_deployment("200", %w[tk-web-old], single_rule_tk_image),
+        restarted_after: restarted_after || single_rule_deployment("300", %w[tk-web-new], single_rule_tk_image),
+        restarted_version_rewritten: true
+      )
+    end
+
+    it "accepts the valid baseline restart" do
+      expect(described_class.failures(single_rule_restart)).to eq([])
+    end
+
+    it "fails only on the empty container list when the fixed side has no containers" do
+      empty = single_rule_deployment("100", [], single_rule_mono_image)
+
+      expect(described_class.failures(single_rule_restart(fixed_before: empty, fixed_after: empty)))
+        .to eq(["monolith: no running container was found before timekeeping restarted"])
+    end
+
+    it "fails only on the image mismatch when a fixed container runs an image other than the recorded one" do
+      other = "sha256:#{'x' * 64}"
+      mismatched = single_rule_deployment("100", %w[mono-web], single_rule_mono_image, other)
+
+      expect(described_class.failures(single_rule_restart(fixed_before: mismatched, fixed_after: mismatched)))
+        .to eq(Array.new(2, "monolith: container mono-web runs #{other.inspect}, " \
+                            "not the recorded image #{single_rule_mono_image.inspect}"))
+    end
+
+    it "fails only on the image mismatch when a restarted container runs an image other than the recorded one" do
+      other = "sha256:#{'x' * 64}"
+      mismatched = single_rule_deployment("300", %w[tk-web-new], single_rule_tk_image, other)
+
+      expect(described_class.failures(single_rule_restart(restarted_after: mismatched)))
+        .to eq(["timekeeping: container tk-web-new runs #{other.inspect}, " \
+                "not the recorded image #{single_rule_tk_image.inspect}"])
+    end
+  end
 end
