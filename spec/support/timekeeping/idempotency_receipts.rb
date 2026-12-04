@@ -44,33 +44,43 @@ module TimekeepingContract
     end
 
     # Returns the stored answer for a replay of the same request, the
-    # key_reused error for the same key with a new body, and otherwise the
+    # key_reused error for the same key with a new request, and otherwise the
     # answer the block evaluates. The block returns a response, or an
     # Unchanged holding one when the answer changed nothing. A request without
     # a key is always evaluated.
-    def answer(company_scope:, actor:, operation:, key:, body:)
+    #
+    # fingerprint is the value the request names in Idempotency-Fingerprint,
+    # or nil. As Timekeeping::EntryCommand#matches_fingerprint? does, a
+    # receipt stores the named fingerprint in place of the body, and a stored
+    # receipt matches either the named fingerprint or the body, so a retry
+    # whose body was built from changed state still replays.
+    def answer(company_scope:, actor:, operation:, key:, body:, fingerprint: nil)
       return response_of(yield) if key.nil?
 
       receipt_key = @receipt_key.call(company_scope:, actor:, operation:, key:)
-      fingerprint = JSON.generate(body)
       stored = @receipts[receipt_key]
       if stored
-        return Response.new(status: stored.fetch(:status), body: Wire.copy(stored.fetch(:body))) if stored.fetch(:fingerprint) == fingerprint
+        if [fingerprint, JSON.generate(body)].include?(stored.fetch(:fingerprint))
+          return Response.new(status: stored.fetch(:status), body: Wire.copy(stored.fetch(:body)))
+        end
         return Wire.error(@contract, "key_reused") if @reject_reused_key
       end
 
       evaluated = yield
       response = response_of(evaluated)
-      store(company_scope:, actor:, operation:, key:, body:, response:) if stored?(operation, response, evaluated)
+      if stored?(operation, response, evaluated)
+        store(company_scope:, actor:, operation:, key:, body:, response:, fingerprint:)
+      end
       response
     end
 
-    # Stores response as the receipt for the request, whatever its status.
-    def store(company_scope:, actor:, operation:, key:, body:, response:)
+    # Stores response as the receipt for the request, whatever its status,
+    # under the named fingerprint when there is one and the body otherwise.
+    def store(company_scope:, actor:, operation:, key:, body:, response:, fingerprint: nil)
       receipt_key = @receipt_key.call(company_scope:, actor:, operation:, key:)
       # A private copy, so a caller editing its answer cannot change what a replay returns.
-      @receipts[receipt_key] = { company_scope:, fingerprint: JSON.generate(body), status: response.status,
-                                 body: Wire.copy(response.body) }
+      @receipts[receipt_key] = { company_scope:, fingerprint: fingerprint || JSON.generate(body),
+                                 status: response.status, body: Wire.copy(response.body) }
     end
 
     # How many receipts are stored for the company, whatever the receipt key holds.

@@ -41,15 +41,16 @@ module Timekeeping
     ENTRY_ROUTES = %i[update destroy].freeze
     BULK_ROUTES = %i[bulk_move bulk_delete].freeze
 
-    # A DELETE or bulk delete carrying this header and value is answered only
-    # from its stored receipt (contracts/timekeeping/entry_api.yml
-    # rules.replay_only). It lets a caller whose own lookup no longer finds the
-    # entries reach the answer of a delete that already committed, without
-    # ever running a new delete. Every other route, and any other value, is an
-    # ordinary write.
+    # A PATCH, DELETE or bulk delete carrying this header and value is
+    # answered only from its stored receipt (contracts/timekeeping/entry_api.yml
+    # rules.replay_only). It lets a caller reach the answer of a write that
+    # already committed without ever running a new one: a delete whose entries
+    # its own lookup no longer finds, or an update whose first attempt made the
+    # entry one the caller's edit policy refuses. Every other route, and any
+    # other value, is an ordinary write.
     REPLAY_HEADER = "Idempotency-Replay"
     REPLAY_ONLY_VALUE = "only"
-    REPLAY_ROUTES = %i[destroy bulk_delete].freeze
+    REPLAY_ROUTES = %i[update destroy bulk_delete].freeze
 
     # The rule both entry owners fingerprint a receipt by. The monolith
     # gateway names the fingerprint of the request values a body was built
