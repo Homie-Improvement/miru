@@ -29,6 +29,9 @@ RSpec.describe IntegratedRuntime, "against the live demo runtime" do
     (Array(groups) | recorded).each do |pgid|
       expect { Process.kill(0, -pgid) }.to raise_error(Errno::ESRCH)
     end
+    containers = described_class.recorded_containers(Rails.root.to_s)
+    expect(containers).not_to be_empty
+    expect(described_class.running_containers(containers, env: ENV.to_h)).to eq([])
   end
 end
 
@@ -40,14 +43,18 @@ RSpec.describe "IntegratedRuntime against the real bin/timekeeping-demo up" do
 
     runtime = IntegratedRuntime.start(root: Rails.root.to_s, env: ENV.to_h)
     groups = []
+    containers = []
     begin
       expect(runtime.monolith_url).to match(%r{\Ahttp://127\.0\.0\.1:\d+\z})
       expect(runtime.timekeeping_url).to match(%r{\Ahttp://127\.0\.0\.1:\d+\z})
       expect(runtime.monolith_url == runtime.timekeeping_url).to be(false)
       expect(runtime.credentials).to be_a(TimekeepingDemo::Credentials)
       groups = runtime.process_groups.to_a
-      expect(groups.size).to be > 1
+      expect(groups).not_to be_empty
       expect(groups.all? { |group| group.is_a?(Integer) && group > 1 }).to be(true)
+      # The applications run as containers, so the launcher's group alone is not the runtime.
+      containers = runtime.containers
+      expect(containers.size).to be > 1
     ensure
       runtime.stop!
     end
@@ -60,6 +67,7 @@ RSpec.describe "IntegratedRuntime against the real bin/timekeeping-demo up" do
       false
     end
     expect(alive).to be_empty
+    expect(IntegratedRuntime.running_containers(containers, env: ENV.to_h)).to eq([])
   end
 end
 
@@ -130,15 +138,18 @@ RSpec.describe "IntegratedRuntime against the real demo runtime" do
 
     groups_file = Rails.root.join("tmp", "timekeeping-demo", "process_groups").to_s
     recorded = []
+    containers = []
     expect do
       IntegratedRuntime.run(root: Rails.root.to_s, env: ENV.to_h) do |runtime|
         recorded = (runtime.process_groups + IntegratedRuntime.parse_groups(File.read(groups_file))).uniq
+        containers = runtime.containers
         raise "inner example failed"
       end
     end.to raise_error(RuntimeError, "inner example failed")
 
-    # The launcher group alone would not prove the app groups were killed.
-    expect(recorded.size).to be > 1
+    # The launcher group alone would not prove the app containers were stopped.
+    expect(containers.size).to be > 1
+    expect(IntegratedRuntime.running_containers(containers, env: ENV.to_h)).to eq([])
     recorded.each do |pgid|
       expect { Process.kill(0, -pgid) }.to raise_error(Errno::ESRCH)
     end
@@ -155,21 +166,20 @@ RSpec.describe "IntegratedRuntime live teardown and secrecy" do
     WebMock.disable_net_connect!(allow_localhost: true)
   end
 
-  # The supervisor's prepare step records one db:prepare group per
-  # application before run starts any app, so more lines than that means at
-  # least one app group is recorded.
-  def live_runtime_app_group_recorded?
-    IntegratedRuntime.parse_groups(File.read(live_runtime_groups_file)).size >
-      TimekeepingDemo::RuntimePlan::APPLICATIONS.size
-  rescue Errno::ENOENT
-    false
+  # The supervisor records each db:prepare container before any app
+  # container, so a recorded name without the prepare suffix means at least
+  # one app container was started.
+  def live_runtime_app_container_recorded?
+    live_runtime_app_containers.any?
   end
 
-  # Every app is spawned directly by the launcher, so a recorded group
-  # leader's parent is the launcher. Field 4 of /proc/<pid>/stat, counted
-  # after the parenthesised command name, is the parent pid.
-  def live_runtime_parent_of(pid)
-    Integer(File.read("/proc/#{pid}/stat").rpartition(")").last.split.fetch(1), 10)
+  def live_runtime_app_containers
+    IntegratedRuntime.recorded_containers(live_runtime_root)
+                     .reject { |name| name.end_with?(TimekeepingDemo::RuntimePlan::PREPARE_SUFFIX) }
+  end
+
+  def live_runtime_containers_running(names)
+    IntegratedRuntime.running_containers(names, env: ENV.to_h)
   end
 
   def live_runtime_group_gone?(pgid)
@@ -187,16 +197,15 @@ RSpec.describe "IntegratedRuntime live teardown and secrecy" do
   end
 
   # "Kill the launcher with KILL before readiness. After `stop!`, no recorded group is alive: `Process.kill(0, -pgid)` raises `Errno::ESRCH`."
-  it "start stops every recorded app group when the launcher is killed with KILL before the runtime is ready" do
-    # An earlier live example leaves its stopped groups in the file; without it
-    # the killer can only see groups recorded by this start.
-    FileUtils.rm_f(live_runtime_groups_file)
+  it "start stops every recorded app container when the launcher is killed with KILL before the runtime is ready" do
+    # start empties the containers file before it launches, so the killer
+    # waits only for containers recorded by this start.
     runtime = nil
     killer = Thread.new do
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + IntegratedRuntime::BOOT_TIMEOUT_SECONDS
-      sleep 0.05 until live_runtime_app_group_recorded? || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
-      app_group = IntegratedRuntime.parse_groups(File.read(live_runtime_groups_file)).last
-      launcher = live_runtime_parent_of(app_group)
+      sleep 0.05 until live_runtime_app_container_recorded? || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      # The harness records the launcher's group as soon as it starts it.
+      launcher = IntegratedRuntime.parse_groups(File.read(live_runtime_groups_file)).last
       Process.kill("KILL", -launcher)
       launcher
     end
@@ -205,22 +214,25 @@ RSpec.describe "IntegratedRuntime live teardown and secrecy" do
       .to raise_error(IntegratedRuntime::BootError, /launcher exited before the runtime was ready/)
     launcher = killer.value
 
-    recorded = IntegratedRuntime.parse_groups(File.read(live_runtime_groups_file))
-    # Proves an app group, not only the launcher, existed when the launcher died.
-    expect(recorded.size).to be > TimekeepingDemo::RuntimePlan::APPLICATIONS.size
-    expect(([launcher] + recorded).all? { |pgid| live_runtime_group_gone?(pgid) }).to be(true)
+    # Proves an app container, not only the launcher, existed when the launcher died.
+    app_containers = live_runtime_app_containers
+    expect(app_containers).not_to be_empty
+    expect(live_runtime_group_gone?(launcher)).to be(true)
+    expect(live_runtime_containers_running(IntegratedRuntime.recorded_containers(live_runtime_root))).to eq([])
   ensure
     killer&.kill
     runtime&.stop!
   end
 
   # "A failing inner example leaves no launcher or app group alive."
-  it "a failing example tagged integrated_runtime leaves no launcher or recorded app group alive" do
+  it "a failing example tagged integrated_runtime leaves no launcher or recorded app container alive" do
     recorded = []
+    containers = []
     inner = RSpec::Core::ExampleGroup.describe("failing tagged inner group", :integrated_runtime) do
       it "fails while the runtime runs" do
         recorded = (@integrated_runtime.process_groups +
                     IntegratedRuntime.recorded_groups(Rails.root.to_s)).uniq
+        containers = @integrated_runtime.containers
         raise "inner example failed"
       end
     end
@@ -228,13 +240,14 @@ RSpec.describe "IntegratedRuntime live teardown and secrecy" do
     RSpec.world.example_groups.delete(inner)
 
     expect(passed).to be(false)
-    # The launcher group alone would not prove the app groups were killed by the hooks.
-    expect(recorded.size).to be > 1
+    # The launcher group alone would not prove the app containers were stopped by the hooks.
+    expect(containers.size).to be > 1
+    expect(live_runtime_containers_running(containers)).to eq([])
     expect(recorded.all? { |pgid| live_runtime_group_gone?(pgid) }).to be(true)
   end
 
   # "versions.json, the captured stdout and stderr, and the runtime output hold none of the values."
-  it "versions.json, the runtime output and the groups file hold none of the harness credential values" do
+  it "versions.json, the runtime output, the groups file and the containers file hold none of the harness credential values" do
     values = []
     outputs = {}
     log = nil
@@ -251,16 +264,18 @@ RSpec.describe "IntegratedRuntime live teardown and secrecy" do
     log.unlink
     outputs[:versions] = File.read(Rails.root.join("tmp", "timekeeping-demo", "versions.json"))
     outputs[:process_groups] = File.read(live_runtime_groups_file)
+    outputs[:containers] = File.read(File.join(live_runtime_root, IntegratedRuntime::CONTAINERS_FILE))
 
     expect(values.all? { |value| value.is_a?(String) && !value.empty? }).to be(true)
     leaks = outputs.transform_values { |text| values.any? { |value| text.include?(value) } }
-    expect(leaks).to eq(runtime_output: false, versions: false, process_groups: false)
+    expect(leaks).to eq(runtime_output: false, versions: false, process_groups: false, containers: false)
   end
 
-  it "a second start is ready after a runtime whose groups were all killed with KILL" do
+  it "a second start is ready after a runtime whose launcher and containers were all killed with KILL" do
     first = IntegratedRuntime.start(root: live_runtime_root, env: ENV.to_h)
     begin
       first.process_groups.each { |pgid| IntegratedRuntime.kill_group(pgid) }
+      IntegratedRuntime.kill_containers(first.containers, env: ENV.to_h)
     ensure
       first.stop!
     end

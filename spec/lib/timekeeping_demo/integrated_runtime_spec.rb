@@ -11,6 +11,20 @@ RSpec.shared_context "integrated runtime on an accepted monolith test database" 
   before { allow(IntegratedRuntime).to receive(:monolith_database_name).and_return("miru_web_test") }
 end
 
+# A docker program for examples that must not reach a real Docker daemon:
+# builds succeed, inspect answers a fixed image ID, and `run` does what the
+# example asks. Answers a PATH that finds this program first.
+module IntegratedRuntimeSpecFakeDocker
+  IMAGE_ID = "sha256:integrated-runtime-spec-image"
+
+  def self.install(dir, run: "exit 0")
+    path = File.join(dir, "docker")
+    File.write(path, "#!/bin/sh\ncase \"$1\" in\n  image) echo #{IMAGE_ID} ;;\n  run) #{run} ;;\nesac\nexit 0\n")
+    File.chmod(0o755, path)
+    "#{dir}:#{ENV.fetch('PATH', '')}"
+  end
+end
+
 RSpec.describe IntegratedRuntime do
   it "launch passes harness credentials only in the spawn env, overriding stale ones, and never in argv or ENV" do
     harness = TimekeepingDemo::Credentials.generate
@@ -76,6 +90,26 @@ RSpec.describe IntegratedRuntime do
       expect(described_class.refuse_if_running!(root:)).to be_nil
     end
   end
+
+  context "more tests 2" do
+  it "recorded_containers reads names from the containers file and answers none when a launcher died before recording any" do
+    Dir.mktmpdir("integrated-runtime-containers") do |root|
+      # A launcher killed before its first container was recorded leaves no file; teardown must not fail on that.
+      expect(described_class.recorded_containers(root)).to eq([])
+
+      containers_path = File.join(root, TimekeepingDemo::CLI::DEFAULT_STATE_DIR, TimekeepingDemo::CLI::CONTAINERS_FILE)
+      FileUtils.mkdir_p(File.dirname(containers_path))
+      File.write(containers_path, "timekeeping-demo-timekeeping_prepare\ntimekeeping-demo-timekeeping_web\n" \
+                                  "timekeeping-demo-timekeeping_relay\n")
+
+      # "The existing independent restart proof still passes in the timekeeping-runtime-live job, with the independent-runtime harness finding and killing containers instead of host process groups."
+      expect(described_class.recorded_containers(root)).to include("timekeeping-demo-timekeeping_web",
+                                                                   "timekeeping-demo-timekeeping_relay")
+      expect(described_class.recorded_containers(root).grep_v(/\Atimekeeping-demo-/)).to eq([])
+      expect(File.exist?(File.join(root, TimekeepingDemo::CLI::DEFAULT_STATE_DIR, "process_groups"))).to be(false)
+    end
+  end
+  end
 end
 
 RSpec.describe IntegratedRuntime do
@@ -86,13 +120,13 @@ RSpec.describe IntegratedRuntime do
     Dir.mktmpdir("integrated-runtime-root") do |root|
       FileUtils.cp(Rails.root.join("Procfile.timekeeping"), root)
       FileUtils.mkdir_p(File.join(root, "bin"))
-      FileUtils.mkdir_p(File.join(root, "timekeeping", "bin"))
-      File.write(File.join(root, "timekeeping", "Gemfile"), "")
-      File.write(File.join(root, "timekeeping", "bin", "rails"), "#!/bin/sh\nexit 0\n")
+      fake_docker_dir = File.join(root, "fake-docker")
+      FileUtils.mkdir_p(fake_docker_dir)
       # The fake launcher prints its whole environment, credentials included, then dies.
       File.write(File.join(root, "bin", "timekeeping-demo"), "#!/bin/sh\necho #{sentinel}\nenv\nenv 1>&2\nexit 1\n")
-      FileUtils.chmod(0o755, [File.join(root, "bin", "timekeeping-demo"), File.join(root, "timekeeping", "bin", "rails")])
+      FileUtils.chmod(0o755, [File.join(root, "bin", "timekeeping-demo")])
       env = ENV.to_h.merge(
+        "PATH" => IntegratedRuntimeSpecFakeDocker.install(fake_docker_dir),
         "SENTINEL_SETTING" => sentinel,
         "DATABASE_URL" => "postgres://monolith_harness_user@127.0.0.1:5432/miru_harness_test",
         "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_harness_user@127.0.0.1:5432/timekeeping_harness_missing_test"
@@ -217,17 +251,19 @@ RSpec.describe "IntegratedRuntime" do
       steps << [:reset, state_name, env.key?("TIMEKEEPING_DATABASE_URL")]
       raise stop_after_reset
     end
-    env = {
-      "PATH" => ENV.fetch("PATH", ""),
-      "HOME" => ENV.fetch("HOME", ""),
-      "DB_USER" => "harness_order_monolith_user",
-      "TIMEKEEPING_DATABASE_URL" => "postgres://harness_order_timekeeping_user@127.0.0.1:5432/timekeeping_harness_order_test"
-    }
+    Dir.mktmpdir("integrated-runtime-order-docker") do |fake_docker_dir|
+      env = {
+        "PATH" => IntegratedRuntimeSpecFakeDocker.install(fake_docker_dir),
+        "HOME" => ENV.fetch("HOME", ""),
+        "DB_USER" => "harness_order_monolith_user",
+        "TIMEKEEPING_DATABASE_URL" => "postgres://harness_order_timekeeping_user@127.0.0.1:5432/timekeeping_harness_order_test"
+      }
 
-    # "Before starting, prepare the Timekeeping database as spec/support/timekeeping/live_instance.rb does.
-    #  Then call `TimekeepingDatabaseReset.reset!` from the owner state slice."
-    expect { IntegratedRuntime.start(root: Rails.root.to_s, env:, owner_state: "timekeeping") }
-      .to raise_error(stop_after_reset)
+      # "Before starting, prepare the Timekeeping database as spec/support/timekeeping/live_instance.rb does.
+      #  Then call `TimekeepingDatabaseReset.reset!` from the owner state slice."
+      expect { IntegratedRuntime.start(root: Rails.root.to_s, env:, owner_state: "timekeeping") }
+        .to raise_error(stop_after_reset)
+    end
     expect(steps.first).to eq(:prepare_timekeeping)
     expect(steps.last).to eq([:reset, "timekeeping", true])
     expect(steps).not_to include(:other_spawn)
@@ -307,14 +343,17 @@ RSpec.describe IntegratedRuntime do
     end
     stop_after_prepare = Class.new(StandardError)
     allow(TimekeepingDatabaseReset).to receive(:reset!).and_raise(stop_after_prepare)
-    # The caller's environment holds a private key, as a developer's shell might.
-    env = ENV.to_h.merge(
-      private_key_key => inherited.private_key_pem,
-      "DB_USER" => "harness_isolation_monolith_user",
-      "TIMEKEEPING_DATABASE_URL" => "postgres://harness_isolation_timekeeping_user@127.0.0.1:5432/timekeeping_isolation_test"
-    )
+    Dir.mktmpdir("integrated-runtime-isolation-docker") do |fake_docker_dir|
+      # The caller's environment holds a private key, as a developer's shell might.
+      env = ENV.to_h.merge(
+        "PATH" => IntegratedRuntimeSpecFakeDocker.install(fake_docker_dir),
+        private_key_key => inherited.private_key_pem,
+        "DB_USER" => "harness_isolation_monolith_user",
+        "TIMEKEEPING_DATABASE_URL" => "postgres://harness_isolation_timekeeping_user@127.0.0.1:5432/timekeeping_isolation_test"
+      )
 
-    expect { described_class.start(root: Rails.root.to_s, env:) }.to raise_error(stop_after_prepare)
+      expect { described_class.start(root: Rails.root.to_s, env:) }.to raise_error(stop_after_prepare)
+    end
 
     prepare = spawned.find { |call| call[:argv].include?("db:prepare") }
     expect(prepare.nil?).to be(false)
@@ -440,11 +479,10 @@ RSpec.describe IntegratedRuntime do
   it "start bounds a stalled Timekeeping db:prepare by the boot timeout and kills it" do
     Dir.mktmpdir("integrated-runtime-prepare-timeout") do |root|
       FileUtils.cp(Rails.root.join("Procfile.timekeeping"), root)
-      FileUtils.mkdir_p(File.join(root, "timekeeping", "bin"))
-      File.write(File.join(root, "timekeeping", "Gemfile"), "")
-      rails = File.join(root, "timekeeping", "bin", "rails")
-      File.write(rails, "#!/bin/sh\nexec sleep 60\n")
-      File.chmod(0o755, rails)
+      fake_docker_dir = File.join(root, "fake-docker")
+      FileUtils.mkdir_p(fake_docker_dir)
+      # The db:prepare container never finishes.
+      fake_path = IntegratedRuntimeSpecFakeDocker.install(fake_docker_dir, run: "exec sleep 60")
       stub_const("IntegratedRuntime::BOOT_TIMEOUT_SECONDS", 1)
       allow(TimekeepingDatabaseReset).to receive(:reset!)
       spawned = []
@@ -452,6 +490,7 @@ RSpec.describe IntegratedRuntime do
         original.call(*args, **options).tap { |pid| spawned << pid }
       end
       env = ENV.to_h.except("DATABASE_URL").merge(
+        "PATH" => fake_path,
         "DB_USER" => "harness_timeout_monolith_user",
         "TIMEKEEPING_DATABASE_URL" => "postgres://harness_timeout_timekeeping_user@127.0.0.1:5432/timekeeping_timeout_test"
       )
@@ -504,5 +543,103 @@ RSpec.describe IntegratedRuntime do
     expect(TestDatabaseGuard).to have_received(:require_test_database_url!).with(timekeeping_url).once
     expect(Process).not_to have_received(:spawn)
     expect(TimekeepingDatabaseReset).not_to have_received(:reset!)
+  end
+end
+
+RSpec.describe IntegratedRuntime, "containers" do
+  def write_containers_file(root, names)
+    path = File.join(root, IntegratedRuntime::CONTAINERS_FILE)
+    FileUtils.mkdir_p(File.dirname(path))
+    File.write(path, names.map { |name| "#{name}\n" }.join)
+  end
+
+  it "refuse_if_running! refuses while a recorded container is running and asks Docker only for recorded names" do
+    Dir.mktmpdir("integrated-runtime-container-refusal") do |root|
+      write_containers_file(root, %w[timekeeping-demo-timekeeping_web])
+      asked = []
+      allow(described_class).to receive(:docker) do |_env, *args|
+        asked << args
+        "timekeeping-demo-timekeeping_web\n"
+      end
+
+      expect { described_class.refuse_if_running!(root:) }.to raise_error(IntegratedRuntime::BootError, /containers/)
+      expect(asked).to eq([["ps", "--format", "{{.Names}}", "--filter", "name=^/timekeeping-demo-timekeeping_web$"]])
+    end
+  end
+
+  it "refuse_if_running! passes when no recorded container is running" do
+    Dir.mktmpdir("integrated-runtime-container-stopped") do |root|
+      write_containers_file(root, %w[timekeeping-demo-timekeeping_web])
+      allow(described_class).to receive(:docker).and_return("")
+
+      expect(described_class.refuse_if_running!(root:)).to be_nil
+    end
+  end
+
+  it "stop! kills a recorded container that outlives the grace period and raises while it still runs" do
+    Dir.mktmpdir("integrated-runtime-container-teardown") do |root|
+      write_containers_file(root, %w[timekeeping-demo-monolith_web])
+      runtime = described_class.new(root:, env: {}, credentials: TimekeepingDemo::Credentials.generate,
+                                    ports: { monolith: 40_031, timekeeping: 40_032 })
+      calls = []
+      allow(described_class).to receive(:docker) do |_env, *args|
+        calls << args.first
+        args.first == "ps" ? "timekeeping-demo-monolith_web\n" : ""
+      end
+      stub_const("TimekeepingDemo::Supervisor::STOP_GRACE_SECONDS", 0)
+      stub_const("IntegratedRuntime::STOP_MARGIN_SECONDS", 0)
+
+      expect { runtime.stop! }.to raise_error(IntegratedRuntime::BootError, /containers .* still alive after KILL/)
+      expect(calls).to include("kill")
+    end
+  end
+end
+
+RSpec.describe IndependentRuntime, "process containers" do
+  def write_independent_containers_file(root, names)
+    FileUtils.cp(Rails.root.join("Procfile.timekeeping"), root)
+    path = File.join(root, IntegratedRuntime::CONTAINERS_FILE)
+    FileUtils.mkdir_p(File.dirname(path))
+    File.write(path, names.map { |name| "#{name}\n" }.join)
+  end
+
+  let(:timekeeping_processes) { %w[timekeeping-demo-timekeeping_web timekeeping-demo-timekeeping_relay] }
+
+  it "snapshots only the long-running process containers, never a finished prepare container" do
+    Dir.mktmpdir("independent-runtime-snapshot") do |root|
+      write_independent_containers_file(root, ["timekeeping-demo-timekeeping_prepare", *timekeeping_processes])
+      inspected = []
+      allow(described_class).to receive(:docker) do |_env, *args|
+        inspected << args.last
+        "id-of-#{args.last} true\n"
+      end
+
+      ids = described_class.process_container_ids(root, :timekeeping, env: {})
+
+      expect(ids).to eq(timekeeping_processes.map { |name| "id-of-#{name}" })
+      expect(inspected).to eq(timekeeping_processes)
+    end
+  end
+
+  it "raises when an expected process container was never recorded" do
+    Dir.mktmpdir("independent-runtime-unrecorded") do |root|
+      write_independent_containers_file(root, %w[timekeeping-demo-timekeeping_prepare timekeeping-demo-timekeeping_web])
+      allow(described_class).to receive(:docker).and_return("some-id true\n")
+
+      expect { described_class.process_container_ids(root, :timekeeping, env: {}) }
+        .to raise_error(IndependentRuntime::RestartError, /timekeeping-demo-timekeeping_relay/)
+    end
+  end
+
+  it "raises when a recorded process container is gone or stopped" do
+    Dir.mktmpdir("independent-runtime-stopped") do |root|
+      write_independent_containers_file(root, timekeeping_processes)
+      allow(described_class).to receive(:docker) do |_env, *args|
+        args.last == "timekeeping-demo-timekeeping_relay" ? nil : "some-id true\n"
+      end
+
+      expect { described_class.process_container_ids(root, :timekeeping, env: {}) }
+        .to raise_error(IndependentRuntime::RestartError, /timekeeping_relay is not running/)
+    end
   end
 end
