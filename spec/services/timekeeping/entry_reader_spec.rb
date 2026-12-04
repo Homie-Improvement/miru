@@ -23,85 +23,85 @@ RSpec.describe Timekeeping::EntryReader do
   end
 
   context "more tests 2" do
-  it "list_for_projects keeps only this company's kept rows in the requested projects when Timekeeping answers rows of other companies and projects" do
-    company_a = create(:company)
-    company_b = create(:company)
-    admin = create(:user)
-    colleague = create(:user)
-    create(:employment, company: company_a, user: admin)
-    create(:employment, company: company_a, user: colleague)
-    admin.add_role(:admin, company_a)
-    client_a = create(:client, company: company_a)
-    project_a = create(:project, client: client_a)
-    other_project_a = create(:project, client: create(:client, company: company_a))
-    project_b = create(:project, client: create(:client, company: company_b))
-    ownership = TimekeepingOwnership.current
-    ownership.update!(owner: "timekeeping", generation: 2)
+    it "list_for_projects keeps only this company's kept rows in the requested projects when Timekeeping answers rows of other companies and projects" do
+      company_a = create(:company)
+      company_b = create(:company)
+      admin = create(:user)
+      colleague = create(:user)
+      create(:employment, company: company_a, user: admin)
+      create(:employment, company: company_a, user: colleague)
+      admin.add_role(:admin, company_a)
+      client_a = create(:client, company: company_a)
+      project_a = create(:project, client: client_a)
+      other_project_a = create(:project, client: create(:client, company: company_a))
+      project_b = create(:project, client: create(:client, company: company_b))
+      ownership = TimekeepingOwnership.current
+      ownership.update!(owner: "timekeeping", generation: 2)
 
-    row = lambda do |id, company_id, project_id, user_id, discarded_at: nil|
-      { "id" => id, "company_id" => company_id, "version" => 1, "project_id" => project_id, "user_id" => user_id,
-        "work_date" => "2026-03-02", "duration" => 60.0, "note" => "entry #{id}", "bill_status" => "unbilled",
-        "review_status" => "not_required", "source" => "manual", "source_metadata" => {}, "agent_id" => nil,
-        "proof_url" => nil, "proof_metadata" => {}, "locked" => false, "discarded_at" => discarded_at }
+      row = lambda do |id, company_id, project_id, user_id, discarded_at: nil|
+        { "id" => id, "company_id" => company_id, "version" => 1, "project_id" => project_id, "user_id" => user_id,
+          "work_date" => "2026-03-02", "duration" => 60.0, "note" => "entry #{id}", "bill_status" => "unbilled",
+          "review_status" => "not_required", "source" => "manual", "source_metadata" => {}, "agent_id" => nil,
+          "proof_url" => nil, "proof_metadata" => {}, "locked" => false, "discarded_at" => discarded_at }
+      end
+      answer = [row.call(92_001, company_a.id, project_a.id, colleague.id),
+                row.call(92_002, company_b.id, project_b.id, colleague.id),
+                row.call(92_003, company_a.id, project_b.id, colleague.id),
+                row.call(92_004, company_b.id, project_a.id, colleague.id),
+                row.call(92_005, company_a.id, other_project_a.id, colleague.id),
+                row.call(92_006, company_a.id, project_a.id, colleague.id, discarded_at: "2026-03-03T00:00:00Z")]
+      timekeeping_client = Class.new do
+        define_method(:list_company_entries) { |company_id:, acting_user_id:| answer }
+      end.new
+
+      entries = described_class.list_for_projects(company_id: company_a.id, project_ids: [project_a.id],
+                                                  acting_user_id: admin.id, ownership:, timekeeping_client:)
+
+      expect(entries.map(&:id)).to eq([92_001])
+      expect(entries.map(&:note)).not_to include("entry 92002", "entry 92003", "entry 92004")
     end
-    answer = [row.call(92_001, company_a.id, project_a.id, colleague.id),
-              row.call(92_002, company_b.id, project_b.id, colleague.id),
-              row.call(92_003, company_a.id, project_b.id, colleague.id),
-              row.call(92_004, company_b.id, project_a.id, colleague.id),
-              row.call(92_005, company_a.id, other_project_a.id, colleague.id),
-              row.call(92_006, company_a.id, project_a.id, colleague.id, discarded_at: "2026-03-03T00:00:00Z")]
-    timekeeping_client = Class.new do
-      define_method(:list_company_entries) { |company_id:, acting_user_id:| answer }
-    end.new
-
-    entries = described_class.list_for_projects(company_id: company_a.id, project_ids: [project_a.id],
-                                                acting_user_id: admin.id, ownership:, timekeeping_client:)
-
-    expect(entries.map(&:id)).to eq([92_001])
-    expect(entries.map(&:note)).not_to include("entry 92002", "entry 92003", "entry 92004")
-  end
   end
 
   context "more tests 3" do
-  it "list_for_projects drops another company's rows and rows naming another company's project or user when Timekeeping owns the data" do
-    company_a = create(:company)
-    company_b = create(:company)
-    admin = create(:user)
-    create(:employment, company: company_a, user: admin)
-    admin.add_role(:admin, company_a)
-    colleague = create(:user)
-    create(:employment, company: company_a, user: colleague)
-    outsider = create(:user)
-    create(:employment, company: company_b, user: outsider)
-    project_a = create(:project, client: create(:client, company: company_a))
-    project_b = create(:project, client: create(:client, company: company_b))
-    ownership = TimekeepingOwnership.current
-    ownership.update!(owner: "timekeeping", generation: 2)
+    it "list_for_projects drops another company's rows and rows naming another company's project or user when Timekeeping owns the data" do
+      company_a = create(:company)
+      company_b = create(:company)
+      admin = create(:user)
+      create(:employment, company: company_a, user: admin)
+      admin.add_role(:admin, company_a)
+      colleague = create(:user)
+      create(:employment, company: company_a, user: colleague)
+      outsider = create(:user)
+      create(:employment, company: company_b, user: outsider)
+      project_a = create(:project, client: create(:client, company: company_a))
+      project_b = create(:project, client: create(:client, company: company_b))
+      ownership = TimekeepingOwnership.current
+      ownership.update!(owner: "timekeeping", generation: 2)
 
-    listed = lambda do |id, company_id, project_id, user_id|
-      { "id" => id, "company_id" => company_id, "version" => 1, "project_id" => project_id, "user_id" => user_id,
-        "work_date" => "2026-03-02", "duration" => 60.0, "note" => "entry #{id}", "bill_status" => "unbilled",
-        "review_status" => "not_required", "source" => "manual", "source_metadata" => {}, "agent_id" => nil,
-        "proof_url" => nil, "proof_metadata" => {}, "locked" => false }
+      listed = lambda do |id, company_id, project_id, user_id|
+        { "id" => id, "company_id" => company_id, "version" => 1, "project_id" => project_id, "user_id" => user_id,
+          "work_date" => "2026-03-02", "duration" => 60.0, "note" => "entry #{id}", "bill_status" => "unbilled",
+          "review_status" => "not_required", "source" => "manual", "source_metadata" => {}, "agent_id" => nil,
+          "proof_url" => nil, "proof_metadata" => {}, "locked" => false }
+      end
+      # The owner's answer is not trusted to stay inside the company.
+      answer = [listed.call(92_001, company_a.id, project_a.id, admin.id),
+                listed.call(92_002, company_a.id, project_a.id, colleague.id),
+                listed.call(92_003, company_b.id, project_b.id, outsider.id),
+                listed.call(92_004, company_b.id, project_a.id, outsider.id),
+                listed.call(92_005, company_a.id, project_b.id, admin.id),
+                listed.call(92_006, company_a.id, project_a.id, outsider.id)]
+      timekeeping_client = Class.new do
+        define_method(:list_company_entries) { |company_id:, acting_user_id:| answer }
+      end.new
+
+      entries = described_class.list_for_projects(company_id: company_a.id, project_ids: [project_a.id],
+                                                  acting_user_id: admin.id, ownership:, timekeeping_client:)
+
+      expect(entries.map(&:id)).to contain_exactly(92_001, 92_002)
+      expect(entries.map(&:company_id).uniq).to eq([company_a.id])
+      expect(entries.map(&:user_id)).not_to include(outsider.id)
     end
-    # The owner's answer is not trusted to stay inside the company.
-    answer = [listed.call(92_001, company_a.id, project_a.id, admin.id),
-              listed.call(92_002, company_a.id, project_a.id, colleague.id),
-              listed.call(92_003, company_b.id, project_b.id, outsider.id),
-              listed.call(92_004, company_b.id, project_a.id, outsider.id),
-              listed.call(92_005, company_a.id, project_b.id, admin.id),
-              listed.call(92_006, company_a.id, project_a.id, outsider.id)]
-    timekeeping_client = Class.new do
-      define_method(:list_company_entries) { |company_id:, acting_user_id:| answer }
-    end.new
-
-    entries = described_class.list_for_projects(company_id: company_a.id, project_ids: [project_a.id],
-                                                acting_user_id: admin.id, ownership:, timekeeping_client:)
-
-    expect(entries.map(&:id)).to contain_exactly(92_001, 92_002)
-    expect(entries.map(&:company_id).uniq).to eq([company_a.id])
-    expect(entries.map(&:user_id)).not_to include(outsider.id)
-  end
   end
 end
 
