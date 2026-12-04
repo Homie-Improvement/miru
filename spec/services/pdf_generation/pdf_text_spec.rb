@@ -10,7 +10,7 @@ RSpec.describe PdfGeneration::PdfText do
     it "raises instead of returning text when the bytes are not a PDF" do
       not_a_pdf = "<html><body><span class=\"totals-grand-value\">$100.00</span></body></html>".b
 
-      expect { described_class.extract(not_a_pdf) }.to raise_error(StandardError)
+      expect { described_class.extract(not_a_pdf) }.to raise_error(described_class::UnreadablePdf, /cannot read the PDF text/)
     end
   end
 

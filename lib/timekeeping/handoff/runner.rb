@@ -292,8 +292,11 @@ module Timekeeping
           @next_entry_id > report.read_checkpoint.fetch(:highest_entry_id)
         end
 
-        # Step 6. Every check of section 10.4, company by company. The report
-        # is written and its signals sent whatever the verdict; any unlisted
+        # Step 6. Every check of section 10.4, company by company. The printed
+        # totals are checked first: a mismatch raises
+        # PrintedTotalsCheck::Mismatched, naming each wrong total, before any
+        # reconciliation report is written or signalled. Past that check the
+        # report is written and its signals sent whatever the verdict; any unlisted
         # difference stops the handoff before reconcile is recorded. The intents
         # frozen at the checkpoint are compared with a fresh read, so an intent
         # deleted or edited since the checkpoint is a difference; the pending
@@ -501,9 +504,12 @@ module Timekeeping
         # Fails the handoff before the flip when any invoice PDF prints a total
         # it should not. It runs here and not in take_money, because an abort
         # repeats an unfinished settle, and a settle that raised on a broken
-        # template would leave billing fenced with no way to abort.
+        # template would leave billing fenced with no way to abort. Billing
+        # stays fenced while it prints, so one browser serves every company.
         def verify_printed_totals
-          Company.order(:id).pluck(:id).each { |company_id| PrintedTotalsCheck.verify!(company_id:) }
+          PdfGeneration::BaseService.with_browser do |browser|
+            Company.order(:id).pluck(:id).each { |company_id| PrintedTotalsCheck.verify!(company_id:, browser:) }
+          end
         end
 
         def read_projection

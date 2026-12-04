@@ -42,15 +42,24 @@ module Timekeeping
     module_function
 
     # Prints every invoice of the company to PDF, discarded ones included as
-    # in FinancialSnapshot, and raises Mismatched naming each wrong total. One
-    # browser serves the whole company, so a handoff pays one Chrome start.
-    # Printing errors are not rescued: an invoice that cannot be printed is a
-    # failed check, never a skipped one.
-    def verify!(company_id:)
+    # in FinancialSnapshot, and raises Mismatched naming each wrong total. A
+    # caller that checks many companies passes one browser for all of them,
+    # so a handoff pays one Chrome start; without one, a browser is opened for
+    # this company alone, and none for a company with no invoices. Printing
+    # errors are not rescued: an invoice that cannot be printed is a failed
+    # check, never a skipped one.
+    def verify!(company_id:, browser: nil)
       invoices = Company.find(company_id).invoices.order(:id).to_a
-      found = PdfGeneration::BaseService.with_browser do |browser|
-        invoices.flat_map { |invoice| invoice_mismatches(invoice, browser) }
-      end
+      return if invoices.empty?
+
+      found =
+        if browser
+          invoices.flat_map { |invoice| invoice_mismatches(invoice, browser) }
+        else
+          PdfGeneration::BaseService.with_browser do |own_browser|
+            invoices.flat_map { |invoice| invoice_mismatches(invoice, own_browser) }
+          end
+        end
       raise Mismatched, found if found.any?
 
       nil

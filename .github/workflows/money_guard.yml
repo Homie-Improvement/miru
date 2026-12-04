@@ -11,6 +11,7 @@ on:
       - "lib/timekeeping/**"
       - "timekeeping/**"
       - "app/services/timekeeping/**"
+      - "app/models/timekeeping*.rb"
       - "spec/support/timekeeping/**"
       - "spec/integration/timekeeping/money_guard_spec.rb"
       - "db/**"
@@ -19,6 +20,9 @@ on:
       - "app/views/layouts/pdf*"
       - "app/services/pdf_generation/**"
       - "app/models/invoice*.rb"
+      - "app/presenters/invoice_line_item_presenter.rb"
+      - "app/services/format_amount_service.rb"
+      - "app/services/invoice_payment/pdf_generation.rb"
       - "config/locales/**"
       # The guard's own dependencies and this workflow
       - "Gemfile"

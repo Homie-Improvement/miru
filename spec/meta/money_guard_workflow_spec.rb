@@ -5,26 +5,6 @@ require "yaml"
 
 RSpec.describe "Money guard workflow" do
   # "The check runs in CI on every pull request that touches timekeeping or invoice rendering."
-  it "runs the money guard on every pull request that touches timekeeping or invoice rendering, whatever branch it targets" do
-    workflow = YAML.safe_load_file(Rails.root.join(".github/workflows/money_guard.yml"), aliases: true)
-    triggers = workflow.fetch(true) { workflow["on"] }
-    pull_request = triggers.fetch("pull_request")
-
-    expect(pull_request).not_to have_key("branches")
-    expect(pull_request.fetch("paths")).to include(
-      "app/views/pdfs/**", "app/services/pdf_generation/**", "lib/timekeeping/**",
-      "app/services/timekeeping/**", "timekeeping/**"
-    )
-
-    jobs = workflow.fetch("jobs").values
-    guard_job = jobs.find do |job|
-      job.fetch("steps").any? { |step| step["run"].to_s.include?("spec/integration/timekeeping/money_guard_spec.rb") }
-    end
-    expect(guard_job).not_to be_nil
-    expect(guard_job.dig("env", "TIMEKEEPING_LIVE")).to eq("1")
-    expect(guard_job).not_to have_key("if")
-  end
-
   describe "guard for the money guard workflow's trigger and step" do
     let(:money_guard_workflow) do
       YAML.safe_load_file(Rails.root.join(".github/workflows/money_guard.yml"), aliases: true)
@@ -32,7 +12,9 @@ RSpec.describe "Money guard workflow" do
     let(:money_guard_required_paths) do
       %w[
         app/views/pdfs/** app/views/layouts/pdf* app/services/pdf_generation/** app/models/invoice*.rb
-        lib/timekeeping/** app/services/timekeeping/** timekeeping/**
+        app/presenters/invoice_line_item_presenter.rb app/services/format_amount_service.rb
+        app/services/invoice_payment/pdf_generation.rb
+        lib/timekeeping/** app/services/timekeeping/** app/models/timekeeping*.rb timekeeping/**
       ]
     end
     let(:money_guard_spec_path) { "spec/integration/timekeeping/money_guard_spec.rb" }

@@ -23,12 +23,14 @@ namespace :timekeeping do
     abort error.message
   end
 
-  # Runs the handoff runner and reports a refusal as a failed task, so a
+  # Runs the handoff runner and reports a refusal, or invoice PDFs that print
+  # a wrong total, as a failed task with its message, so a
   # stopped handoff never looks finished to the operator's shell.
   def run_timekeeping_handoff(**arguments)
     Timekeeping::Handoff::Runner.run(**arguments)
     puts "Timekeeping handoff #{arguments.fetch(:direction)}#{' abort' if arguments[:abort]} finished"
-  rescue Timekeeping::Handoff::Runner::Refused, Timekeeping::Handoff::Store::Error => error
+  rescue Timekeeping::Handoff::Runner::Refused, Timekeeping::Handoff::Store::Error,
+         Timekeeping::PrintedTotalsCheck::Mismatched => error
     abort error.message
   end
 

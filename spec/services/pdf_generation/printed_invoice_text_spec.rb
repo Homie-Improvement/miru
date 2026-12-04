@@ -74,4 +74,22 @@ RSpec.describe PdfGeneration::PrintedInvoiceText do
       expect(described_class.read(text, labels:)[:taxes]).to eq([["VAT", "$5.00"], ["VAT", "$2.00"]])
     end
   end
+
+  context "with a tax label whose name is the start of another tax label" do
+    it "reads each line under the longest label it starts with" do
+      labels = { sub_total: "Sub total", total: "Total due", discount: "Discount", taxes: ["VAT", "VAT reduced"] }
+      text = "Sub total $100.00\nVAT $5.00\nVAT reduced $2.00\nTotal due $107.00\n"
+
+      expect(described_class.read(text, labels:)[:taxes]).to eq([["VAT", "$5.00"], ["VAT reduced", "$2.00"]])
+    end
+  end
+
+  context "with a tax label that holds a run of spaces" do
+    it "matches the single space the PDF prints and returns the squished label" do
+      labels = { sub_total: "Sub total", total: "Total due", discount: "Discount", taxes: ["City  Tax"] }
+      text = "Sub total $100.00\nCity Tax $5.00\nTotal due $105.00\n"
+
+      expect(described_class.read(text, labels:)[:taxes]).to eq([["City Tax", "$5.00"]])
+    end
+  end
 end
