@@ -31,20 +31,28 @@ module TimekeepingDemo
 
     # Runs each prepare spec (one per application, such as db:prepare in a
     # container) to the end, one after another. Raises ProcessFailed when one
-    # fails.
-    def prepare(specs)
+    # fails, or when one of stop_signals arrives first. The signals are
+    # trapped as in run, so a stop request is read between steps rather than
+    # raised as an exception in the middle of starting a container.
+    def prepare(specs, stop_signals: [])
+      stop_pipe, previous_handlers = trap_stop_signals(stop_signals)
       specs.each do |spec|
         pid = start(spec)
-        status = nil
+        running = { pid => spec.name }
+        exited = nil
         begin
-          _, status = Process.wait2(pid)
+          exited = wait_for_stop_or_exit(running, stop_pipe.first)
         ensure
-          # Reached without a status when the wait was interrupted, such as by
-          # Ctrl-C or a TERM to the launcher: stop the prepare container with it.
-          stop([pid], { pid => spec.name }, [spec.container]) unless status
+          # Reached without an exit when a stop was requested or the wait was
+          # interrupted: stop the prepare container with the launcher.
+          stop([pid], running, [spec.container]) unless exited
         end
-        raise ProcessFailed, "#{spec.name} failed (#{status})" unless status.success?
+        raise ProcessFailed, "stopped before #{spec.name} finished" unless exited
+        raise ProcessFailed, "#{spec.name} failed (#{exited.fetch(:status)})" unless exited.fetch(:status).success?
       end
+    ensure
+      previous_handlers&.each { |signal, handler| Signal.trap(signal, handler) }
+      stop_pipe&.each(&:close)
     end
 
     # Starts every container and blocks until one of stop_signals arrives,

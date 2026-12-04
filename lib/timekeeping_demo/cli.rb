@@ -6,9 +6,10 @@ require "uri"
 
 module TimekeepingDemo
   # The `bin/timekeeping-demo` command. `up` takes the caller's complete
-  # credential set or makes a fresh one, plans the processes from
-  # Procfile.timekeeping, prepares both databases, records the running
-  # versions and hands the processes to the supervisor. `regression` runs the
+  # credential set or makes a fresh one, builds each application's image,
+  # plans its containers from Procfile.timekeeping, prepares both databases,
+  # records the running versions and image IDs and hands the containers to
+  # the supervisor. `regression` runs the
   # regression specs in every ownership state through TimekeepingDemo::Regression.
   # `up monolith` or `up timekeeping` starts one application alone, so each
   # can be stopped and started again while the other keeps running (AC4).
@@ -25,7 +26,22 @@ module TimekeepingDemo
     # The names `up` accepts for starting one application alone. bin/timekeeping-demo
     # loads this file without Rails, so ActiveSupport's index_by is not available.
     APPLICATIONS = RuntimePlan::APPLICATIONS.keys.to_h { |app| [app.to_s, app] }.freeze # rubocop:disable Rails/IndexBy
-    PROCESS_GROUPS_FILE = "process_groups"
+    CONTAINERS_FILE = "containers"
+    # One lock file per application in the state directory. Container names
+    # are fixed, so a second live launcher of the same application would
+    # remove the first one's containers; the kernel drops the lock when a
+    # launcher dies, so a killed launcher never blocks the next one.
+    LOCK_SUFFIX = ".lock"
+    # A dotenv file to mount, read-only, into every monolith container, for a
+    # caller (such as the database isolation live spec) that must show a
+    # conflicting local .env changes nothing. Unset, nothing is mounted.
+    DOTENV_FILE_KEY = "TIMEKEEPING_DEMO_DOTENV_FILE"
+    MONOLITH_DOTENV_TARGET = "/rails/.env.test.local"
+    # Directories under a bind-mounted host directory that a container would
+    # otherwise create as root (Rails writes its pid file to tmp/pids). Made
+    # first, they stay owned by the host user, who can then delete what the
+    # container leaves there, such as the pid file of a killed server.
+    HOST_DIRECTORIES = { timekeeping: ["timekeeping/tmp/pids"] }.freeze
     DEFAULT_PORTS = { monolith: 3000, timekeeping: 3100 }.freeze
     PORT_KEYS = { monolith: "MONOLITH_PORT", timekeeping: "TIMEKEEPING_PORT" }.freeze
     USAGE = "usage: bin/timekeeping-demo up [monolith|timekeeping]|regression|proof"
@@ -38,12 +54,13 @@ module TimekeepingDemo
     module_function
 
     # Answers the process exit status. A relative state_dir is read from root.
-    # Without a supervisor, the default one records every process group it
-    # starts in state_dir's PROCESS_GROUPS_FILE, so a caller can still find and
-    # stop the applications after this launcher itself was killed.
+    # Without a supervisor, the default one records every container it starts
+    # in state_dir's CONTAINERS_FILE, so a caller can still find and stop the
+    # applications after this launcher itself was killed. Without an
+    # image_builder, `up` builds the images with docker from root.
     # `regression` is dispatched before any supervisor is built, so it never
     # creates state_dir; without a regression_runner it spawns rspec from root.
-    def run(argv, root:, supervisor: nil, state_dir: DEFAULT_STATE_DIR, caller_env: ENV.to_h,
+    def run(argv, root:, supervisor: nil, image_builder: nil, state_dir: DEFAULT_STATE_DIR, caller_env: ENV.to_h,
             regression_runner: nil, proof_runner: nil)
       case argv
       in ["regression"]
@@ -51,19 +68,23 @@ module TimekeepingDemo
       in ["proof"]
         proof(root:, caller_env:, runner: proof_runner)
       in ["up"]
-        start(root:, supervisor:, state_dir:, caller_env:, app: nil)
+        start(root:, supervisor:, image_builder:, state_dir:, caller_env:, app: nil)
       in ["up", String => name] if APPLICATIONS.key?(name)
-        start(root:, supervisor:, state_dir:, caller_env:, app: APPLICATIONS.fetch(name))
+        start(root:, supervisor:, image_builder:, state_dir:, caller_env:, app: APPLICATIONS.fetch(name))
       else
         usage_error
       end
     end
 
-    def start(root:, supervisor:, state_dir:, caller_env:, app:)
+    def start(root:, supervisor:, image_builder:, state_dir:, caller_env:, app:)
       state_dir = File.expand_path(state_dir, root)
-      supervisor ||= default_supervisor(state_dir)
-      up(root:, supervisor:, state_dir:, caller_env:, app:)
-    rescue ConfigurationError, Supervisor::ProcessFailed, VersionRecord::GitError => e
+      apps = app ? [app] : APPLICATIONS.values
+      with_application_locks(state_dir, apps) do
+        supervisor ||= default_supervisor(state_dir)
+        image_builder ||= ImageBuilder.new(root:)
+        up(root:, supervisor:, image_builder:, state_dir:, caller_env:, app:)
+      end
+    rescue ConfigurationError, Supervisor::ProcessFailed, VersionRecord::GitError, ImageBuilder::BuildFailed => e
       warn "timekeeping-demo: #{e.message}"
       e.is_a?(ConfigurationError) ? EX_CONFIG : EX_FAILURE
     end
@@ -72,20 +93,60 @@ module TimekeepingDemo
     # authenticate to the started apps, gets it used; any other set is
     # replaced whole, so supplied and generated values are never mixed.
     #
-    # With an app, only that application's processes start and only its own
-    # version is recorded, in a file of its own, so two launchers, one per
-    # application, never overwrite each other's record. Both launchers must
-    # be given the same credentials and ports.
-    def up(root:, supervisor:, state_dir:, caller_env:, app: nil)
+    # The database users are checked before any image is built, so a refused
+    # launch builds, prepares and starts nothing. Each image is built and
+    # resolved to its ID once; every container of that application, prepare
+    # included, starts by that ID, and the same ID is recorded.
+    #
+    # With an app, only that application's image is built, only its
+    # containers start and only its own version is recorded, in a file of its
+    # own, so two launchers, one per application, never overwrite each other's
+    # record. Both launchers must be given the same credentials and ports.
+    def up(root:, supervisor:, image_builder:, state_dir:, caller_env:, app: nil)
+      RuntimePlan.ensure_separate_database_users!(caller_env)
       credentials = Credentials.from_env(caller_env) || Credentials.generate
-      specs = RuntimePlan.build(root:, procfile: File.read(File.join(root, PROCFILE)), caller_env:,
-                                credentials:, ports: ports(caller_env))
-                         .select { |spec| app.nil? || spec.app == app }
-      supervisor.prepare(specs)
-      record = VersionRecord.capture(root:)
+      apps = app ? [app] : APPLICATIONS.values
+      images = apps.to_h { |name| [name, image_builder.build(name)] } # rubocop:disable Rails/IndexWith
+      plan = RuntimePlan.build(root:, procfile: File.read(File.join(root, PROCFILE)), caller_env:,
+                               credentials:, ports: ports(caller_env), images:, mounts: dotenv_mounts(root, caller_env))
+      make_host_directories(root, apps)
+      supervisor.prepare(plan.prepares, stop_signals: STOP_SIGNALS)
+      record = VersionRecord.capture(root:, images:)
       write_versions(state_dir, app ? record.slice(app.to_s) : record, file: versions_file(app))
-      supervisor.run(specs, stop_signals: STOP_SIGNALS)
+      supervisor.run(plan.processes, stop_signals: STOP_SIGNALS)
       EX_OK
+    end
+
+    # Holds an exclusive lock on each application's lock file while the block
+    # runs, or raises ConfigurationError when another live launcher holds one.
+    def with_application_locks(state_dir, apps)
+      FileUtils.mkdir_p(state_dir)
+      locks = []
+      apps.each { |app| locks << lock_application(state_dir, app) }
+      yield
+    ensure
+      locks&.each(&:close)
+    end
+
+    def lock_application(state_dir, app)
+      lock = File.open(File.join(state_dir, "#{app}#{LOCK_SUFFIX}"), File::RDWR | File::CREAT, 0o644)
+      return lock if lock.flock(File::LOCK_EX | File::LOCK_NB)
+
+      lock.close
+      raise ConfigurationError, "another launcher is running #{app}; stop it before starting #{app} again"
+    end
+
+    def dotenv_mounts(root, caller_env)
+      path = caller_env.fetch(DOTENV_FILE_KEY, "")
+      return [] if path.strip.empty?
+
+      [RuntimePlan::Mount.new(app: :monolith, type: "bind", source: File.expand_path(path, root),
+                              target: MONOLITH_DOTENV_TARGET, read_only: true)]
+    end
+
+    def make_host_directories(root, apps)
+      apps.flat_map { |app| HOST_DIRECTORIES.fetch(app, []) }
+          .each { |directory| FileUtils.mkdir_p(File.join(root, directory)) }
     end
 
     # versions.json for the whole runtime; versions-<app>.json for one
@@ -183,7 +244,7 @@ module TimekeepingDemo
 
     def default_supervisor(state_dir)
       FileUtils.mkdir_p(state_dir)
-      Supervisor.new(groups_path: File.join(state_dir, PROCESS_GROUPS_FILE))
+      Supervisor.new(containers_path: File.join(state_dir, CONTAINERS_FILE))
     end
 
     def ports(caller_env)
@@ -196,7 +257,8 @@ module TimekeepingDemo
       end
     end
 
-    # The record names only commits, trees and digests, never a key or URL.
+    # The record names only commits, trees, digests and image IDs, never a key
+    # or URL.
     def write_versions(state_dir, record, file: VERSIONS_FILE)
       FileUtils.mkdir_p(state_dir)
       File.write(File.join(state_dir, file), "#{JSON.pretty_generate(record)}\n")

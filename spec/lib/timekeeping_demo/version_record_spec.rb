@@ -58,4 +58,22 @@ RSpec.describe TimekeepingDemo::VersionRecord do
       expect(JSON.generate(first)).not_to match(/KEY|TOKEN|postgres:/)
     end
   end
+
+  context "more tests 2" do
+  it "records each application's resolved image ID in an image field beside its git facts" do
+  with_version_record_repo do |root|
+    monolith_id = "sha256:#{'a' * 64}"
+    timekeeping_id = "sha256:#{'b' * 64}"
+
+    # "`VersionRecord.capture` records the same ID in an `image` field beside the git facts."
+    record = described_class.capture(root:, images: { monolith: monolith_id, timekeeping: timekeeping_id })
+
+    head = version_record_git(root, "rev-parse", "HEAD")
+    expect(record.fetch("monolith")).to include("image" => monolith_id, "revision" => head, "dirty" => false)
+    expect(record.fetch("timekeeping")).to include("image" => timekeeping_id, "revision" => head, "dirty" => false)
+    # The record survives a JSON round trip unchanged, as the versions file stores it.
+    expect(JSON.parse(JSON.generate(record)).dig("timekeeping", "image")).to eq(timekeeping_id)
+  end
+  end
+  end
 end

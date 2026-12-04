@@ -7,7 +7,19 @@ require "openssl"
 require "stringio"
 require "tmpdir"
 
+# `up` builds each application's image through ImageBuilder unless it is given
+# one. Examples that do not exercise the image build answer one fixed image ID
+# instead of running docker.
+RSpec.shared_context "with a fixed image ID for every cli_spec up launch" do
+  before do
+    fixed_builder = instance_double(TimekeepingDemo::ImageBuilder, build: "sha256:#{'d' * 64}")
+    allow(TimekeepingDemo::ImageBuilder).to receive(:new).and_return(fixed_builder)
+  end
+end
+
 RSpec.describe TimekeepingDemo::CLI do
+  include_context "with a fixed image ID for every cli_spec up launch"
+
   it "writes a versions file that holds no generated credential" do
     started = []
     supervisor = instance_double(TimekeepingDemo::Supervisor)
@@ -106,6 +118,8 @@ RSpec.describe TimekeepingDemo::CLI do
 end
 
 RSpec.describe TimekeepingDemo::CLI, "up with a recording supervisor" do
+  include_context "with a fixed image ID for every cli_spec up launch"
+
   # Records every call the CLI makes, so no process is started.
   let(:recording_supervisor_class) do
     Class.new do
@@ -139,7 +153,10 @@ RSpec.describe TimekeepingDemo::CLI, "up with a recording supervisor" do
       expect(status).to eq(0)
       # "The runtime therefore starts the monolith web app, the Timekeeping web app, the Timekeeping relay worker,
       # the monolith relay worker and the invoice-operation worker, and nothing else."
-      names = supervisor.specs.map(&:name).uniq
+      # Each application's database is prepared in a container of its own before these start.
+      prepare_names = %w[monolith_prepare timekeeping_prepare]
+      expect(supervisor.specs.map(&:name)).to include(*prepare_names)
+      names = supervisor.specs.map(&:name).uniq - prepare_names
       expect(names).to contain_exactly("monolith_web", "monolith_relay", "monolith_invoice_operations",
                                        "timekeeping_web", "timekeeping_relay")
       expect(supervisor.specs.flat_map(&:argv)).not_to include("config/solid_queue.yml")
@@ -157,14 +174,23 @@ RSpec.describe TimekeepingDemo::CLI, "up with a recording supervisor" do
 end
 
 RSpec.describe TimekeepingDemo::CLI, "up with caller-supplied credentials" do
+  include_context "with a fixed image ID for every cli_spec up launch"
+
   # Starts nothing: collects the process specs the CLI hands the supervisor.
   # prepare spawns real children with each spec's env, so its specs are a
   # credential boundary too and are recorded beside the run specs.
   def caller_credentials_recording_supervisor(started, prepared)
     supervisor = instance_double(TimekeepingDemo::Supervisor)
-    allow(supervisor).to receive(:prepare) { |specs| prepared.concat(specs) }
+    allow(supervisor).to receive(:prepare) { |specs, **| prepared.concat(specs) }
     allow(supervisor).to receive(:run) { |specs, **| started.concat(specs) }
     supervisor
+  end
+
+  # True when every prepare container gets exactly the environment its
+  # application's process containers get: one per application, never mixed.
+  def caller_credentials_prepare_env_matches?(prepared, started)
+    prepared.map(&:app).sort == started.map(&:app).uniq.sort &&
+      prepared.all? { |prepare| started.select { |spec| spec.app == prepare.app }.all? { |spec| spec.env == prepare.env } }
   end
 
   it "up with all three caller credentials gives each app exactly its permitted values and writes none of them out" do
@@ -195,11 +221,12 @@ RSpec.describe TimekeepingDemo::CLI, "up with caller-supplied credentials" do
         $stderr = original_err
       end
       expect(status).to eq(0)
-      # Preparation gets exactly the checked run specs; a boolean, so a failure prints no credential.
-      expect(prepared == started).to be(true)
+      # Preparation gets exactly the checked environment of its application's run specs; a boolean, so a failure
+      # prints no credential.
+      expect(caller_credentials_prepare_env_matches?(prepared, started)).to be(true)
 
-      monolith = started.select { |spec| spec.app == :monolith }
-      timekeeping = started.select { |spec| spec.app == :timekeeping }
+      monolith = (prepared + started).select { |spec| spec.app == :monolith }
+      timekeeping = (prepared + started).select { |spec| spec.app == :timekeeping }
       expect(monolith).not_to be_empty
       expect(timekeeping).not_to be_empty
 
@@ -256,7 +283,8 @@ RSpec.describe TimekeepingDemo::CLI, "up with caller-supplied credentials" do
       end
 
       expect(status).to eq(0), "expected status 0 with #{label}"
-      expect(prepared == started).to be(true), "expected preparation to get the run specs with #{label}"
+      expect(caller_credentials_prepare_env_matches?(prepared, started)).to be(true),
+                                                                          "expected preparation to get the run env with #{label}"
       monolith = started.select { |spec| spec.app == :monolith }
       timekeeping = started.select { |spec| spec.app == :timekeeping }
       expect(monolith.empty? || timekeeping.empty?).to be(false), "expected both apps to start with #{label}"
@@ -284,10 +312,13 @@ RSpec.describe TimekeepingDemo::CLI, "up with caller-supplied credentials" do
 end
 
 RSpec.describe TimekeepingDemo::CLI do
+  include_context "with a fixed image ID for every cli_spec up launch"
+
   it "up never copies a partial caller credential into any app through the toolchain, copied or always_set lists" do
     credential_keys = TimekeepingDemo::Credentials::ENV_KEYS.values
     # "Never add these keys to `TOOLCHAIN_KEYS` or to any `copied` or `always_set` list."
-    generic_lists = [TimekeepingDemo::RuntimePlan::TOOLCHAIN_KEYS] +
+    # The docker client keys took the place of the toolchain keys on the container path.
+    generic_lists = [TimekeepingDemo::RuntimePlan::DOCKER_CLIENT_KEYS] +
                     TimekeepingDemo::RuntimePlan::APPLICATIONS.values.flat_map { |settings| settings.values_at(:copied, :always_set) }
     expect(generic_lists.flatten.intersect?(credential_keys)).to be(false)
 
@@ -297,7 +328,7 @@ RSpec.describe TimekeepingDemo::CLI do
     supervisor = instance_double(TimekeepingDemo::Supervisor)
     allow(supervisor).to receive(:prepare)
     allow(supervisor).to receive(:run) { |specs, **_kwargs| started.concat(specs) }
-    caller_env = ENV.to_h.slice(*TimekeepingDemo::RuntimePlan::TOOLCHAIN_KEYS).merge(
+    caller_env = ENV.to_h.slice(*TimekeepingDemo::RuntimePlan::DOCKER_CLIENT_KEYS).merge(
       "DB_USER" => "monolith_user",
       "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_user@127.0.0.1:5432/timekeeping_test",
       private_key_name => supplied.private_key_pem
@@ -316,7 +347,9 @@ RSpec.describe TimekeepingDemo::CLI do
 end
 
 RSpec.describe TimekeepingDemo::CLI do
-  it "run without a supervisor builds one that records groups in tmp/timekeeping-demo/process_groups" do
+  include_context "with a fixed image ID for every cli_spec up launch"
+
+  it "run without a supervisor builds one that records containers in tmp/timekeeping-demo/containers" do
     root = Rails.root.to_s
     built_with = []
     supervisor = instance_double(TimekeepingDemo::Supervisor)
@@ -335,14 +368,16 @@ RSpec.describe TimekeepingDemo::CLI do
     status = nil
     expect { status = described_class.run(["up"], root:, caller_env:) }.to output.to_stderr
 
-    # "`CLI.run` points the default supervisor at tmp/timekeeping-demo/process_groups."
+    # "a containers file that replaces the process groups file"
     expect(built_with.size).to eq(1)
-    expect(built_with.first[:groups_path]).to eq(File.join(root, "tmp", "timekeeping-demo", "process_groups"))
+    expect(built_with.first[:containers_path]).to eq(File.join(root, "tmp", "timekeeping-demo", "containers"))
     expect(status).to eq(described_class::EX_FAILURE)
   end
 end
 
 RSpec.describe TimekeepingDemo::CLI do
+  include_context "with a fixed image ID for every cli_spec up launch"
+
   # "Hold them as `TimekeepingDemo::Credentials::ENV_KEYS` and make lib/timekeeping_demo/runtime_plan.rb refer to that constant."
   # Renaming the keys in that one constant must rename them in every app's environment.
   it "up hands each app its credential entries under the key names Credentials::ENV_KEYS holds" do
@@ -622,11 +657,13 @@ RSpec.describe TimekeepingDemo::CLI, "regression database guard" do
 end
 
 RSpec.describe TimekeepingDemo::CLI, "up with one application" do
+  include_context "with a fixed image ID for every cli_spec up launch"
+
   let(:recording_supervisor) do
     Class.new do
       attr_reader :prepared, :started
 
-      def prepare(specs) = (@prepared = specs)
+      def prepare(specs, stop_signals:) = (@prepared = specs) && stop_signals
       def run(specs, stop_signals:) = (@started = specs) && stop_signals && 0
     end.new
   end
@@ -653,7 +690,7 @@ RSpec.describe TimekeepingDemo::CLI, "up with one application" do
         status = with_demo_env { described_class.run(["up", app], root: Rails.root.to_s, supervisor:, state_dir:) }
 
         expect(status).to eq(0)
-        expect(supervisor.prepared.map(&:name)).to match_array(names)
+        expect(supervisor.prepared.map(&:name)).to eq(["#{app}_prepare"])
         expect(supervisor.started.map(&:name)).to match_array(names)
         versions = JSON.parse(File.read(File.join(state_dir, "versions-#{app}.json")))
         expect(versions.keys).to eq([app])
@@ -740,5 +777,578 @@ RSpec.describe TimekeepingDemo::CLI, "proof" do
   it "USAGE names the proof command and the single-application up" do
     expect(described_class::USAGE).to match(/\bproof\b/)
     expect(described_class::USAGE).to include("up [monolith|timekeeping]")
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "up timekeeping writes a versions file holding the image ID and no credential, password or database URL" do
+    root = Rails.root.to_s
+    _head, git_status = Open3.capture2("git", "-C", root, "rev-parse", "HEAD")
+    skip "the checkout is not a git work tree" unless git_status.success?
+
+    handed_specs = []
+    supervisor = Class.new do
+      define_method(:prepare) { |specs, *_rest, **_kwargs| handed_specs.concat(Array(specs)) }
+      define_method(:run) { |specs, *_rest, **_kwargs| handed_specs.concat(Array(specs)) }
+    end.new
+    image_id = "sha256:#{'c' * 64}"
+    image_builder = Class.new do
+      define_method(:build) { |_app| image_id }
+    end.new
+    caller_env = {
+      "PATH" => ENV.fetch("PATH"),
+      "DB_USER" => "monolith_versions_user",
+      "DB_PASS" => "monolith-versions-db-password",
+      "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_versions_user:tk-versions-db-password@127.0.0.1:5432/timekeeping_test"
+    }
+
+    Dir.mktmpdir("timekeeping-demo-state") do |state_dir|
+      status = described_class.run(["up", "timekeeping"], root:, supervisor:, image_builder:, state_dir:, caller_env:)
+      expect(status).to eq(0)
+
+      # "No secret value appears on a docker run command line, in versions files or in the containers file, and no port is exposed beyond 127.0.0.1."
+      text = File.read(File.join(state_dir, "versions-timekeeping.json"))
+      expect(JSON.parse(text).dig("timekeeping", "image")).to eq(image_id)
+      secrets = handed_specs.flat_map { |spec| spec.env.values }.select { |value| value.is_a?(String) && value.length >= 12 }
+      secrets += ["tk-versions-db-password", "monolith-versions-db-password", caller_env.fetch("TIMEKEEPING_DATABASE_URL")]
+      leaked = secrets.reject { |secret| secret == ENV.fetch("PATH") }.any? { |secret| text.include?(secret) }
+      expect(leaked).to be(false)
+      expect(text).not_to include("PRIVATE KEY")
+      expect(text).not_to match(%r{postgres(ql)?://})
+    end
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "up resolves each image once and starts and records only the first resolved ID even when the tag later resolves elsewhere" do
+    _, git_status = Open3.capture2("git", "-C", Rails.root.to_s, "rev-parse", "HEAD")
+    skip "the checkout is not a git work tree" unless git_status.success?
+
+    # Answers a fresh ID on every call, as a tag rebuilt between lookups would.
+    builder = Class.new do
+      attr_reader :calls
+
+      def initialize
+        @calls = Hash.new(0)
+      end
+
+      def build(app)
+        @calls[app.to_sym] += 1
+        "sha256:#{app}-resolution-#{@calls[app.to_sym]}"
+      end
+    end.new
+    started = []
+    supervisor = instance_double(TimekeepingDemo::Supervisor)
+    allow(supervisor).to receive(:prepare) { |specs, *_rest, **_kwargs| started.concat(Array(specs)) }
+    allow(supervisor).to receive(:run) { |specs, *_rest, **_kwargs| started.concat(Array(specs)) }
+    caller_env = {
+      "DB_USER" => "monolith_demo_role",
+      "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_demo_role@127.0.0.1/timekeeping_demo",
+      "RAILS_ENV" => "test"
+    }
+
+    Dir.mktmpdir("timekeeping-demo-state") do |state_dir|
+      status = described_class.run(["up"], root: Rails.root.to_s, supervisor:, image_builder: builder,
+                                           state_dir:, caller_env:)
+
+      expect(status).to eq(0)
+      # "Right after the build, it resolves the tag once to its image ID with `docker image inspect`."
+      expect(builder.calls).to eq(monolith: 1, timekeeping: 1)
+      # "It starts every container of that application, prepare included, by that ID."
+      expect(started).not_to be_empty
+      started.each do |spec|
+        expected_id = "sha256:#{spec.app}-resolution-1"
+        expect(spec.argv.first(2)).to eq(%w[docker run])
+        expect(spec.argv).to include(expected_id)
+        expect(spec.argv.grep(/resolution-2|:demo\z/)).to eq([])
+      end
+      # "`VersionRecord.capture` records the same ID in an `image` field beside the git facts."
+      versions = JSON.parse(File.read(File.join(state_dir, "versions.json")))
+      expect(versions.dig("monolith", "image")).to eq("sha256:monolith-resolution-1")
+      expect(versions.dig("timekeeping", "image")).to eq("sha256:timekeeping-resolution-1")
+    end
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "restarting one application rewrites only its own recorded image ID and leaves the other application's versions file byte-identical" do
+    _, git_status = Open3.capture2("git", "-C", Rails.root.to_s, "rev-parse", "HEAD")
+    skip "the checkout is not a git work tree" unless git_status.success?
+
+    builder_for = lambda do |ids|
+      Class.new do
+        define_method(:build) { |app| ids.fetch(app.to_sym) }
+      end.new
+    end
+    supervisor = instance_double(TimekeepingDemo::Supervisor)
+    allow(supervisor).to receive(:prepare)
+    allow(supervisor).to receive(:run)
+    caller_env = {
+      "DB_USER" => "monolith_demo_role",
+      "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_demo_role@127.0.0.1/timekeeping_demo",
+      "RAILS_ENV" => "test"
+    }
+
+    Dir.mktmpdir("timekeeping-demo-state") do |state_dir|
+      run_up = lambda do |app, ids|
+        described_class.run(["up", app], root: Rails.root.to_s, supervisor:, image_builder: builder_for.call(ids),
+                                         state_dir:, caller_env:)
+      end
+      monolith_path = File.join(state_dir, "versions-monolith.json")
+      timekeeping_path = File.join(state_dir, "versions-timekeeping.json")
+
+      expect(run_up.call("monolith", { monolith: "sha256:monolith-first" })).to eq(0)
+      expect(run_up.call("timekeeping", { timekeeping: "sha256:timekeeping-first" })).to eq(0)
+      monolith_before = File.binread(monolith_path)
+      expect(JSON.parse(monolith_before).dig("monolith", "image")).to eq("sha256:monolith-first")
+
+      # Restart Timekeeping from a rebuilt image while the monolith keeps its prior artifact.
+      expect(run_up.call("timekeeping", { timekeeping: "sha256:timekeeping-second" })).to eq(0)
+
+      # "Restarting one application changes the other's recorded image ID." must fail when broken.
+      expect(File.binread(monolith_path)).to eq(monolith_before)
+      expect(JSON.parse(File.read(timekeeping_path)).dig("timekeeping", "image")).to eq("sha256:timekeeping-second")
+    end
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "a failed image build starts nothing and leaves the application's earlier versions record untouched" do
+    failing_builder = Class.new do
+      def build(_app)
+        raise TimekeepingDemo::ImageBuilder::BuildFailed, "docker build failed"
+      end
+    end.new
+    # A double with no allowed messages fails the example if the CLI prepares or starts anything.
+    supervisor = double("timekeeping demo supervisor")
+    caller_env = {
+      "DB_USER" => "monolith_demo_role",
+      "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_demo_role@127.0.0.1/timekeeping_demo",
+      "RAILS_ENV" => "test"
+    }
+
+    Dir.mktmpdir("timekeeping-demo-state") do |state_dir|
+      versions_path = File.join(state_dir, "versions-timekeeping.json")
+      earlier = "#{JSON.pretty_generate('timekeeping' => { 'image' => 'sha256:timekeeping-earlier' })}\n"
+      File.write(versions_path, earlier)
+
+      status = nil
+      expect do
+        status = described_class.run(["up", "timekeeping"], root: Rails.root.to_s, supervisor:,
+                                                            image_builder: failing_builder, state_dir:, caller_env:)
+      end.to output.to_stderr_from_any_process
+
+      expect(status).to eq(1)
+      # The record names what runs; a build that never ran must not replace it.
+      expect(File.read(versions_path)).to eq(earlier)
+    end
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "up resolves each image once and starts and records that first ID even when the tag later resolves to another image" do
+    _head, status = Open3.capture2("git", "-C", Rails.root.to_s, "rev-parse", "HEAD")
+    skip "the checkout is not a git work tree" unless status.success?
+
+    builds = Hash.new(0)
+    image_builder = Object.new
+    image_builder.define_singleton_method(:build) do |app|
+      builds[app.to_s] += 1
+      builds[app.to_s] == 1 ? "sha256:first-#{app}" : "sha256:replaced-#{app}"
+    end
+    prepared = []
+    started = []
+    supervisor = instance_double(TimekeepingDemo::Supervisor)
+    allow(supervisor).to receive(:prepare) { |specs, *_rest, **_kwargs| prepared.concat(specs) }
+    allow(supervisor).to receive(:run) { |specs, *_rest, **_kwargs| started.concat(specs) }
+    caller_env = {
+      "PATH" => ENV.fetch("PATH", "/usr/bin"),
+      "DB_USER" => "monolith_container_user",
+      "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_container_user@127.0.0.1:5432/timekeeping_demo"
+    }
+
+    Dir.mktmpdir("timekeeping-demo-images") do |state_dir|
+      expect(described_class.run(["up"], root: Rails.root.to_s, supervisor:, image_builder:, state_dir:, caller_env:))
+        .to eq(described_class::EX_OK)
+
+      # "Right after the build, it resolves the tag once to its image ID with `docker image inspect`. It starts every container of that application, prepare included, by that ID."
+      expect(builds).to eq("monolith" => 1, "timekeeping" => 1)
+      expect(prepared.map(&:app)).to contain_exactly(:monolith, :timekeeping)
+      expect(started).not_to be_empty
+      (prepared + started).each do |spec|
+        expect(spec.argv).to include("sha256:first-#{spec.app}")
+        expect(spec.argv.none? { |element| element.include?("sha256:replaced-") }).to be(true)
+      end
+
+      # "`VersionRecord.capture` records the same ID in an `image` field beside the git facts."
+      versions = JSON.parse(File.read(File.join(state_dir, "versions.json")))
+      expect(versions.dig("monolith", "image")).to eq("sha256:first-monolith")
+      expect(versions.dig("timekeeping", "image")).to eq("sha256:first-timekeeping")
+    end
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "up monolith builds only the monolith and leaves the recorded Timekeeping image ID byte-identical" do
+    _head, status = Open3.capture2("git", "-C", Rails.root.to_s, "rev-parse", "HEAD")
+    skip "the checkout is not a git work tree" unless status.success?
+
+    built = []
+    image_builder = Object.new
+    image_builder.define_singleton_method(:build) do |app|
+      built << app.to_s
+      "sha256:rebuilt-#{app}"
+    end
+    started = []
+    supervisor = instance_double(TimekeepingDemo::Supervisor)
+    allow(supervisor).to receive(:prepare)
+    allow(supervisor).to receive(:run) { |specs, *_rest, **_kwargs| started.concat(specs) }
+    caller_env = {
+      "PATH" => ENV.fetch("PATH", "/usr/bin"),
+      "DB_USER" => "monolith_container_user",
+      "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_container_user@127.0.0.1:5432/timekeeping_demo"
+    }
+
+    Dir.mktmpdir("timekeeping-demo-restart") do |state_dir|
+      timekeeping_versions = File.join(state_dir, "versions-timekeeping.json")
+      prior_text = "#{JSON.pretty_generate('timekeeping' => { 'revision' => 'prior', 'image' => 'sha256:prior-timekeeping' })}\n"
+      File.write(timekeeping_versions, prior_text)
+
+      expect(described_class.run(%w[up monolith], root: Rails.root.to_s, supervisor:, image_builder:, state_dir:, caller_env:))
+        .to eq(described_class::EX_OK)
+
+      # "Restarting one application changes the other's recorded image ID." must fail when broken.
+      expect(built).to eq(["monolith"])
+      expect(started.map(&:app).uniq).to eq([:monolith])
+      expect(File.read(timekeeping_versions)).to eq(prior_text)
+      monolith_versions = JSON.parse(File.read(File.join(state_dir, "versions-monolith.json")))
+      expect(monolith_versions.keys).to eq(["monolith"])
+      expect(monolith_versions.dig("monolith", "image")).to eq("sha256:rebuilt-monolith")
+    end
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "up refuses with EX_CONFIG before any image build when a database user is missing or both users are equal" do
+    timekeeping_url = "postgres://timekeeping_container_user@127.0.0.1:5432/timekeeping_demo"
+    # "The launcher refuses to start unless both applications name their database users explicitly and the users differ."
+    [
+      { "TIMEKEEPING_DATABASE_URL" => timekeeping_url },
+      { "DB_USER" => "monolith_container_user", "TIMEKEEPING_DATABASE_URL" => "postgres://127.0.0.1:5432/timekeeping_demo" },
+      { "DB_USER" => "timekeeping_container_user", "TIMEKEEPING_DATABASE_URL" => timekeeping_url }
+    ].each do |users|
+      built = []
+      image_builder = Object.new
+      image_builder.define_singleton_method(:build) do |app|
+        built << app
+        "sha256:never"
+      end
+      supervisor = instance_double(TimekeepingDemo::Supervisor)
+      allow(supervisor).to receive(:prepare)
+      allow(supervisor).to receive(:run)
+
+      Dir.mktmpdir("timekeeping-demo-users") do |state_dir|
+        status = nil
+        expect do
+          status = described_class.run(["up"], root: Rails.root.to_s, supervisor:, image_builder:, state_dir:,
+                                               caller_env: { "PATH" => "/usr/bin" }.merge(users))
+        end.to output.to_stderr
+        expect(status).to eq(described_class::EX_CONFIG)
+        expect(built).to eq([])
+        expect(supervisor).not_to have_received(:prepare)
+        expect(supervisor).not_to have_received(:run)
+        expect(Dir.glob(File.join(state_dir, "versions*.json"))).to eq([])
+      end
+    end
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "up timekeeping refuses while another launcher holds the Timekeeping lock, and up monolith still starts" do
+    _head, status = Open3.capture2("git", "-C", Rails.root.to_s, "rev-parse", "HEAD")
+    skip "the checkout is not a git work tree" unless status.success?
+
+    built = []
+    image_builder = Object.new
+    image_builder.define_singleton_method(:build) do |app|
+      built << app.to_s
+      "sha256:locked-#{app}"
+    end
+    supervisor = instance_double(TimekeepingDemo::Supervisor)
+    allow(supervisor).to receive(:prepare)
+    allow(supervisor).to receive(:run)
+    caller_env = {
+      "PATH" => ENV.fetch("PATH", "/usr/bin"),
+      "DB_USER" => "monolith_container_user",
+      "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_container_user@127.0.0.1:5432/timekeeping_demo"
+    }
+
+    Dir.mktmpdir("timekeeping-demo-lock") do |state_dir|
+      File.open(File.join(state_dir, "timekeeping.lock"), File::RDWR | File::CREAT) do |held|
+        expect(held.flock(File::LOCK_EX | File::LOCK_NB)).to be_truthy
+
+        refused = nil
+        expect do
+          refused = described_class.run(%w[up timekeeping], root: Rails.root.to_s, supervisor:, image_builder:,
+                                                            state_dir:, caller_env:)
+        end.to output.to_stderr
+        expect(refused).to eq(described_class::EX_CONFIG)
+        expect(built).to eq([])
+        expect(supervisor).not_to have_received(:prepare)
+        expect(supervisor).not_to have_received(:run)
+
+        expect(described_class.run(%w[up monolith], root: Rails.root.to_s, supervisor:, image_builder:,
+                                                    state_dir:, caller_env:)).to eq(described_class::EX_OK)
+        expect(built).to eq(["monolith"])
+      end
+    end
+  end
+end
+
+require "rails_helper"
+require "json"
+require "open3"
+require "tmpdir"
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "starts and records only the image ID resolved first when the demo tag is replaced later in the launch" do
+    root = Rails.root.to_s
+    _, git_status = Open3.capture2("git", "-C", root, "rev-parse", "HEAD")
+    skip "the checkout is not a git work tree" unless git_status.success?
+
+    # The builder answers a different ID for any second lookup, as if the tag were rebuilt mid-launch.
+    build_calls = Hash.new(0)
+    builder = Object.new
+    builder.define_singleton_method(:build) do |app|
+      build_calls[app] += 1
+      build_calls[app] == 1 ? "sha256:first-#{app}" : "sha256:replaced-#{app}"
+    end
+    seen = []
+    supervisor = Object.new
+    supervisor.define_singleton_method(:prepare) { |specs, **| seen.concat(specs) }
+    supervisor.define_singleton_method(:run) { |specs, **| seen.concat(specs) }
+    caller_env = {
+      "PATH" => ENV.fetch("PATH", "/usr/bin"),
+      "DB_USER" => "monolith_role",
+      "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_role@127.0.0.1:5432/timekeeping_demo"
+    }
+
+    Dir.mktmpdir("timekeeping-demo-state") do |state_dir|
+      status = described_class.run(["up", "timekeeping"], root:, supervisor:, image_builder: builder, state_dir:,
+                                                          caller_env:)
+
+      # "A tag rebuilt mid-launch therefore cannot split one application across two images or make the record differ from what runs."
+      expect(status).to eq(0)
+      expect(build_calls).to eq(timekeeping: 1)
+      expect(seen).not_to be_empty
+      seen.each do |spec|
+        expect(spec.argv.first(2)).to eq(%w[docker run])
+        expect(spec.argv).to include("sha256:first-timekeeping")
+        expect(spec.argv.any? { |argument| argument.include?("replaced") }).to be(false)
+      end
+      versions = JSON.parse(File.read(File.join(state_dir, "versions-timekeeping.json")))
+      expect(versions.dig("timekeeping", "image")).to eq("sha256:first-timekeeping")
+    end
+  end
+end
+
+require "rails_helper"
+require "json"
+require "open3"
+require "tmpdir"
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "restarting the monolith leaves the recorded Timekeeping image ID byte-identical" do
+    root = Rails.root.to_s
+    _, git_status = Open3.capture2("git", "-C", root, "rev-parse", "HEAD")
+    skip "the checkout is not a git work tree" unless git_status.success?
+
+    builder = Object.new
+    builder.define_singleton_method(:build) { |app| "sha256:rebuilt-#{app}" }
+    supervisor = Object.new
+    supervisor.define_singleton_method(:prepare) { |_specs, **| nil }
+    supervisor.define_singleton_method(:run) { |_specs, **| nil }
+    caller_env = {
+      "PATH" => ENV.fetch("PATH", "/usr/bin"),
+      "DB_USER" => "monolith_role",
+      "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_role@127.0.0.1:5432/timekeeping_demo"
+    }
+
+    Dir.mktmpdir("timekeeping-demo-state") do |state_dir|
+      fixed_path = File.join(state_dir, "versions-timekeeping.json")
+      fixed_bytes = "#{JSON.pretty_generate('timekeeping' => { 'image' => 'sha256:earlier-timekeeping' })}\n"
+      File.binwrite(fixed_path, fixed_bytes)
+
+      status = described_class.run(["up", "monolith"], root:, supervisor:, image_builder: builder, state_dir:, caller_env:)
+
+      # The issue lists this as a case that must fail: "Restarting one application changes the other's recorded image ID."
+      expect(status).to eq(0)
+      expect(File.binread(fixed_path)).to eq(fixed_bytes)
+      monolith = JSON.parse(File.read(File.join(state_dir, "versions-monolith.json")))
+      expect(monolith.dig("monolith", "image")).to eq("sha256:rebuilt-monolith")
+      expect(monolith).not_to have_key("timekeeping")
+    end
+  end
+end
+
+require "rails_helper"
+require "json"
+require "tmpdir"
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "a failed image build starts no container and writes no versions record for that application" do
+    builder = Object.new
+    builder.define_singleton_method(:build) { |_app| raise TimekeepingDemo::ImageBuilder::BuildFailed, "docker build failed" }
+    calls = []
+    supervisor = Object.new
+    supervisor.define_singleton_method(:prepare) { |specs, **| calls << [:prepare, specs] }
+    supervisor.define_singleton_method(:run) { |specs, **| calls << [:run, specs] }
+    caller_env = {
+      "PATH" => ENV.fetch("PATH", "/usr/bin"),
+      "DB_USER" => "monolith_role",
+      "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_role@127.0.0.1:5432/timekeeping_demo"
+    }
+
+    Dir.mktmpdir("timekeeping-demo-state") do |state_dir|
+      status = nil
+      expect do
+        status = described_class.run(["up", "timekeeping"], root: Rails.root.to_s, supervisor:, image_builder: builder,
+                                                            state_dir:, caller_env:)
+      end.to output.to_stderr_from_any_process
+
+      # "records the same ID with versions": a launch whose image never resolved must not record or start anything.
+      expect(status).to eq(TimekeepingDemo::CLI::EX_FAILURE)
+      expect(calls).to be_empty
+      expect(File.exist?(File.join(state_dir, "versions-timekeeping.json"))).to be(false)
+      expect(File.exist?(File.join(state_dir, "versions.json"))).to be(false)
+    end
+  end
+end
+
+require "rails_helper"
+require "open3"
+require "tmpdir"
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "a second live launcher of Timekeeping refuses before building or touching containers while the monolith can still start" do
+    root = Rails.root.to_s
+    _, git_status = Open3.capture2("git", "-C", root, "rev-parse", "HEAD")
+    skip "the checkout is not a git work tree" unless git_status.success?
+
+    built = []
+    builder = Object.new
+    builder.define_singleton_method(:build) do |app|
+      built << app
+      "sha256:demo-#{app}"
+    end
+    started = []
+    supervisor = Object.new
+    supervisor.define_singleton_method(:prepare) { |specs, **| started.concat(specs) }
+    supervisor.define_singleton_method(:run) { |specs, **| started.concat(specs) }
+    caller_env = {
+      "PATH" => ENV.fetch("PATH", "/usr/bin"),
+      "DB_USER" => "monolith_role",
+      "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_role@127.0.0.1:5432/timekeeping_demo"
+    }
+
+    Dir.mktmpdir("timekeeping-demo-state") do |state_dir|
+      # Stands in for a live first launcher of Timekeeping holding its lock.
+      File.open(File.join(state_dir, "timekeeping.lock"), File::RDWR | File::CREAT) do |lock|
+        expect(lock.flock(File::LOCK_EX | File::LOCK_NB)).to be_truthy
+
+        status = nil
+        expect do
+          status = described_class.run(["up", "timekeeping"], root:, supervisor:, image_builder: builder, state_dir:,
+                                                              caller_env:)
+        end.to output.to_stderr_from_any_process
+        expect(status).to eq(TimekeepingDemo::CLI::EX_CONFIG)
+        expect(built).to be_empty
+        expect(started).to be_empty
+
+        # The two applications take different locks, so the monolith is still independently deployable.
+        expect(described_class.run(["up", "monolith"], root:, supervisor:, image_builder: builder, state_dir:,
+                                                       caller_env:)).to eq(0)
+        expect(built).to eq([:monolith])
+        expect(started.map(&:app).uniq).to eq([:monolith])
+      end
+    end
+  end
+end
+
+require "rails_helper"
+require "tmpdir"
+
+RSpec.describe TimekeepingDemo::CLI do
+  it "equal or missing database users refuse the launch before any image is built" do
+    built = []
+    builder = Object.new
+    builder.define_singleton_method(:build) do |app|
+      built << app
+      "sha256:demo-#{app}"
+    end
+    supervisor = double("timekeeping demo supervisor that must start nothing")
+    path = ENV.fetch("PATH", "/usr/bin")
+    refused_envs = [
+      { "PATH" => path, "DB_USER" => "shared_role",
+        "TIMEKEEPING_DATABASE_URL" => "postgres://shared_role@127.0.0.1:5432/timekeeping_demo" },
+      { "PATH" => path, "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_role@127.0.0.1:5432/timekeeping_demo" },
+      { "PATH" => path, "DB_USER" => "monolith_role",
+        "TIMEKEEPING_DATABASE_URL" => "postgres://127.0.0.1:5432/timekeeping_demo" }
+    ]
+
+    Dir.mktmpdir("timekeeping-demo-state") do |state_dir|
+      refused_envs.each do |caller_env|
+        status = nil
+        expect do
+          status = described_class.run(["up"], root: Rails.root.to_s, supervisor:, image_builder: builder, state_dir:,
+                                               caller_env:)
+        end.to output.to_stderr_from_any_process
+
+        # "The launcher refuses to start unless both applications name their database users explicitly and the users differ."
+        expect(status).to eq(TimekeepingDemo::CLI::EX_CONFIG)
+      end
+      expect(built).to be_empty
+    end
+  end
+end
+
+RSpec.describe TimekeepingDemo::CLI, "up with a dotenv file to mount" do
+  include_context "with a fixed image ID for every cli_spec up launch"
+
+  def dotenv_mount_specs(caller_env)
+    specs = []
+    supervisor = Object.new
+    supervisor.define_singleton_method(:prepare) { |given, **| specs.concat(given) }
+    supervisor.define_singleton_method(:run) { |given, **| specs.concat(given) }
+    status = Dir.mktmpdir("timekeeping-demo-state") do |state_dir|
+      described_class.run(["up"], root: Rails.root.to_s, supervisor:, state_dir:, caller_env:)
+    end
+    expect(status).to eq(described_class::EX_OK)
+    specs
+  end
+
+  it "mounts TIMEKEEPING_DEMO_DOTENV_FILE read-only into every monolith container only, and nothing when it is unset" do
+    caller_env = {
+      "PATH" => ENV.fetch("PATH", "/usr/bin"),
+      "DB_USER" => "monolith_dotenv_role",
+      "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_dotenv_role@127.0.0.1:5432/timekeeping_demo"
+    }
+    dotenv_path = File.join(Dir.tmpdir, "conflicting.env.test.local")
+    expected_mount = ["--mount", "type=bind,source=#{dotenv_path},target=/rails/.env.test.local,readonly"]
+
+    mounted = dotenv_mount_specs(caller_env.merge("TIMEKEEPING_DEMO_DOTENV_FILE" => dotenv_path))
+    monolith = mounted.select { |spec| spec.app == :monolith }
+    timekeeping = mounted.select { |spec| spec.app == :timekeeping }
+    expect(monolith).not_to be_empty
+    expect(timekeeping).not_to be_empty
+    monolith.each do |spec|
+      expect(spec.argv.each_cons(2).count { |pair| pair == expected_mount }).to eq(1)
+    end
+    expect(timekeeping.none? { |spec| spec.argv.any? { |argument| argument.include?(dotenv_path) } }).to be(true)
+    # The path is a mount source, never a key forwarded into a container.
+    expect(mounted.none? { |spec| spec.env.key?("TIMEKEEPING_DEMO_DOTENV_FILE") }).to be(true)
+
+    unmounted = dotenv_mount_specs(caller_env)
+    expect(unmounted.none? { |spec| spec.argv.any? { |argument| argument.include?(".env") } }).to be(true)
   end
 end
