@@ -134,7 +134,7 @@ RSpec.describe "Api::V1::Cli::TimesheetEntries legacy replay by Idempotency-Key"
       expect(TimesheetEntry.kept.where(user:, note: "Refused")).to be_empty
     end
 
-    it "replays a prepared-store keyless create re-sent while its first try's key is still held" do
+    it "answers a prepared-store keyless create re-sent after its committed first try failed with the stored entry" do
       prepare_local_ownership!
       # The first try's write commits, then its answer fails with a 503 before
       # it leaves the gateway, as a timeout after the commit would.
@@ -156,8 +156,10 @@ RSpec.describe "Api::V1::Cli::TimesheetEntries legacy replay by Idempotency-Key"
 
       send_request :post, api_v1_cli_timesheet_entries_path, params:, headers: cli_auth_headers(cli_token)
 
-      expect(response).to be_successful
-      expect(json_response.dig("entry", "id")).to eq(stored.id)
+      # Without a key the re-send cannot be told from a second identical save,
+      # so it is answered with the stored entry's id, not as saved.
+      expect(response).to have_http_status(:conflict)
+      expect(json_response).to include("reason" => "matches_earlier_save", "stored_entry_id" => stored.id)
       expect(timekeeping_row_counts).to eq(counts_after_first)
       expect(Timekeeping::LocalEntry.where(note: "Prepared keyless resend").count).to eq(1)
       expect(held_pending_create_key_count).to eq(0)
@@ -235,13 +237,16 @@ require_relative "../../../../../support/timekeeping/fake_timekeeping"
     expect(response.status).to be >= 500
 
     send_request :post, api_v1_cli_timesheet_entries_path, params:, headers: cli_auth_headers(cli_token)
-    expect(response).to be_successful
+    # The run again is answered with the entry already stored, not as saved.
+    expect(response).to have_http_status(:conflict)
+    expect(json_response["reason"]).to eq("matches_earlier_save")
 
     stored = Timekeeping::EntryApiClient.new(base_url: cli_resend_base_url).list_entries(
       company_id: company.id, user_id: user.id, from: Date.current - 1, to: Date.current + 1
     ).select { |entry| entry["note"] == note }
     # "a save that is re-sent after a failed answer stores ONE entry, whichever client sends it: the web form (Save clicked again), the CLI/MCP path, and an API call with no `Idempotency-Key`."
     expect(stored.size).to eq(1)
+    expect(json_response["stored_entry_id"]).to eq(stored.first["id"])
   end
 
   # Timekeeping commits the first create sent to it, then the monolith never
@@ -289,9 +294,13 @@ require_relative "../../../../../support/timekeeping/fake_timekeeping"
     lose_first_mcp_resend_answer
 
     expect(call_mcp_time_create_for_resend(note).error?).to be(true)
-    expect(call_mcp_time_create_for_resend(note).error?).to be(false)
+    resend = JSON.parse(call_mcp_time_create_for_resend(note).content.first.fetch(:text))
 
+    # The call again is answered with the entry already stored, not as saved.
+    expect(resend["status"]).to eq(409)
+    expect(resend.dig("data", "reason")).to eq("matches_earlier_save")
     expect(stored_mcp_resend_entries(note).size).to eq(1)
+    expect(resend.dig("data", "stored_entry_id")).to eq(stored_mcp_resend_entries(note).first["id"])
   end
   end
 end

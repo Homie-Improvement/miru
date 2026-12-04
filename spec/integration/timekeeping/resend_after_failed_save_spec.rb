@@ -94,7 +94,8 @@ RSpec.describe "Timekeeping re-sent failed saves", :integrated_runtime, :two_ten
         saves.each do |save|
           note = save.fetch(:note)
           answer = last_answers.fetch(note)
-          expect(answer.fetch(:status)).to eq(200), "#{note}: the re-send answered #{answer.fetch(:status)}"
+          expect(resend_final_statuses(save)).to include(answer.fetch(:status)),
+                                                 "#{note}: the re-send answered #{answer.fetch(:status)}"
           expect(stored_ids.fetch(note).size).to eq(1), "#{note}: stored #{stored_ids.fetch(note).size} entries"
           # "A re-send under the same `Idempotency-Key` still replays its first answer."
           expect(answer.fetch(:entry_id)).to eq(stored_ids.fetch(note).first),
@@ -151,13 +152,22 @@ RSpec.describe "Timekeeping re-sent failed saves", :integrated_runtime, :two_ten
     Thread.new { resend_send(save) }
   end
 
+  # Re-sends until an answer the client would not retry: a success, or, for a
+  # save sent without a key, the 409 matches_earlier_save that names the entry
+  # an earlier failed try already stored.
   def resend_until_success(save)
     answer = nil
     resend_max_attempts.times do
       answer = resend_send(save)
-      break if answer.fetch(:status) == 200
+      break if resend_final_statuses(save).include?(answer.fetch(:status))
     end
     answer
+  end
+
+  # A keyless save's re-send cannot be told from a second identical save, so
+  # it is answered 409 with the stored entry's id instead of a success.
+  def resend_final_statuses(save)
+    save[:headers]&.key?("Idempotency-Key") ? [200] : [200, 409]
   end
 
   def resend_failed?(answer)
@@ -188,12 +198,15 @@ RSpec.describe "Timekeeping re-sent failed saves", :integrated_runtime, :two_ten
   def resend_send_mcp(arguments)
     response = MCP::Miru::Tools::TimeCreateTool.call(**arguments)
     payload = JSON.parse(response.content.first.fetch(:text))
-    { status: payload["status"], entry_id: payload.dig("data", "entry", "id") }
+    data = payload["data"]
+    { status: payload["status"], entry_id: data.is_a?(Hash) ? data.dig("entry", "id") || data["stored_entry_id"] : nil }
   end
 
+  # The created or replayed entry's id, or the stored entry a 409
+  # matches_earlier_save names.
   def resend_entry_id(body)
     parsed = JSON.parse(body.to_s)
-    parsed.is_a?(Hash) ? parsed.dig("entry", "id") : nil
+    parsed.is_a?(Hash) ? parsed.dig("entry", "id") || parsed["stored_entry_id"] : nil
   rescue JSON::ParserError
     nil
   end

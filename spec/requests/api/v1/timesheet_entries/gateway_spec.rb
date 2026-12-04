@@ -625,13 +625,54 @@ require "securerandom"
     expect(response.status).to be >= 500
 
     send_request :post, api_v1_timesheet_entry_index_path, params:, headers: auth_headers(admin)
-    expect(response).to be_successful
+    # Without a key the re-send cannot be told from a second identical save,
+    # so it is not answered as saved: it names the entry already stored.
+    expect(response).to have_http_status(:conflict)
+    expect(json_response["reason"]).to eq("matches_earlier_save")
 
     stored = Timekeeping::EntryApiClient.new(base_url:).list_entries(
       company_id: company.id, user_id: admin.id, from: Date.current - 1, to: Date.current + 1
     ).select { |entry| entry["note"] == note }
     # "a save that is re-sent after a failed answer stores ONE entry, whichever client sends it: the web form (Save clicked again), the CLI/MCP path, and an API call with no `Idempotency-Key`."
     expect(stored.size).to eq(1)
+    expect(json_response["stored_entry_id"]).to eq(stored.first["id"])
+  end
+
+  # A second save with the same values after the earlier one failed must not
+  # be reported as saved while nothing is stored for it. Its first send is
+  # answered with the earlier entry's id, and sending it again stores it.
+  it "never reports an identical keyless web save after a failed one as saved without storing it" do
+    note = "keyless-web-second-save-#{SecureRandom.hex(4)}"
+    params = { project_id: project.id, user_id: admin.id,
+               timesheet_entry: { duration: 30, work_date: Date.current, note:, bill_status: :unbilled } }
+    lost_answers = 0
+    stub_request(:post, ->(uri) { uri.host == "timekeeping.test" && uri.path.end_with?("/entries") })
+      .to_return do |request|
+        answer = fake.call("POST", request.uri.request_uri, headers: request.headers, body: JSON.parse(request.body))
+        if lost_answers.zero?
+          lost_answers += 1
+          raise Net::ReadTimeout
+        end
+        { status: answer.status, body: JSON.generate(answer.body),
+          headers: { "Content-Type" => "application/json" }.merge(answer.headers.to_h) }
+      end
+    stored_ids = lambda do
+      Timekeeping::EntryApiClient.new(base_url:).list_entries(
+        company_id: company.id, user_id: admin.id, from: Date.current - 1, to: Date.current + 1
+      ).select { |entry| entry["note"] == note }.pluck("id")
+    end
+
+    send_request :post, api_v1_timesheet_entry_index_path, params:, headers: auth_headers(admin)
+    expect(response.status).to be >= 500
+    answers = Array.new(2) do
+      send_request :post, api_v1_timesheet_entry_index_path, params:, headers: auth_headers(admin)
+      [response.status, json_response]
+    end
+
+    expect(answers.first.first).to eq(409)
+    expect(answers.second.first).to eq(200)
+    expect(stored_ids.call.size).to eq(2)
+    expect(stored_ids.call).to include(answers.first.last["stored_entry_id"], answers.second.last.dig("entry", "id"))
   end
   end
 end

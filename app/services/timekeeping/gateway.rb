@@ -33,6 +33,24 @@ module Timekeeping
       end
     end
 
+    MATCHES_EARLIER_SAVE_REASON = "matches_earlier_save"
+
+    # Raised when a create sent without an Idempotency-Key took the key of an
+    # earlier identical create whose answer failed, and that earlier create
+    # turned out to be stored. Without a key the server cannot tell a re-send
+    # from a second save with the same values, so it does not answer success:
+    # a second save would then be reported as recorded while nothing was
+    # stored for it. Rendered as 409 matches_earlier_save with the stored
+    # entry's id; the key is released, so the same save sent again is stored.
+    class EarlierSaveStored < StandardError
+      attr_reader :entry_id
+
+      def initialize(entry_id)
+        @entry_id = entry_id
+        super(MATCHES_EARLIER_SAVE_REASON)
+      end
+    end
+
     # What a bulk move or delete did. entries are the requested entries found
     # inside the scope, in request order. refusal is what the caller's check
     # answered; when it is set nothing was written. written is true once at
@@ -93,6 +111,13 @@ module Timekeeping
       @service_client = service_client
       @ownership_reader = ownership_reader
       @pending_create_keys = pending_create_keys
+      @wrote_entry = false
+    end
+
+    # True once a create through this gateway wrote a new entry, false while
+    # every create it ran was answered from a stored receipt.
+    def wrote_entry?
+      @wrote_entry
     end
 
     # Pure: the operation id of one detach attempt. The context's request_id
@@ -163,8 +188,9 @@ module Timekeeping
     # TimesheetEntry: saved on the legacy branch, unsaved when another store
     # owns the entries. A legacy retry with the client's own key returns a
     # read-only copy of the entry the first attempt committed. A create sent
-    # without a key runs under the key PendingCreateKeys holds for it, so its
-    # re-send is answered the same way.
+    # without a key runs under the key PendingCreateKeys gives it; when that
+    # key's earlier create was stored, it raises EarlierSaveStored instead of
+    # returning the earlier entry.
     # :reek:LongParameterList
     def create(project:, attributes:, user: nil, requested_user_id: nil, expected_generation: nil, &resolve_user)
       slot = context.pending_create_slot
@@ -373,11 +399,19 @@ module Timekeeping
       # :reek:LongParameterList
       def create_under_pending_key(slot, project:, attributes:, user:, requested_user_id:, expected_generation:,
                                    resolve_user:)
-        pending_create_keys.with_key(company_id: context.company.id, slot:) do |key|
+        entry, wrote = pending_create_keys.with_key(company_id: context.company.id, slot:) do |key|
           keyed = self.class.new(context: context.with(idempotency_key: key, pending_create_slot: nil), local_owner:,
                                  write_client:, read_client:, service_client:, ownership_reader:, pending_create_keys:)
-          keyed.create(project:, attributes:, user:, requested_user_id:, expected_generation:, &resolve_user)
+          [keyed.create(project:, attributes:, user:, requested_user_id:, expected_generation:, &resolve_user),
+           keyed.wrote_entry?]
         end
+        # Answered from a receipt: the key came from an earlier identical
+        # create whose answer failed but whose entry was stored. That may be
+        # this save's own re-send or a second save with the same values, so
+        # it is reported as neither saved nor failed (EarlierSaveStored).
+        raise EarlierSaveStored, entry.id unless wrote
+
+        entry
       end
 
       # One gateway transaction for the whole request, so a refusal at any
@@ -521,7 +555,10 @@ module Timekeeping
       # already did. The event is raised inside the gateway's transaction, as
       # after_create raises it, so a rollback also drops its stored copy.
       def created_entry(entry, replayed:)
-        entry.notify_created(actor: context.actor) unless replayed
+        unless replayed
+          @wrote_entry = true
+          entry.notify_created(actor: context.actor)
+        end
         entry
       end
 
@@ -1215,6 +1252,7 @@ module Timekeeping
         project.timesheet_entries.new(attributes).tap do |entry|
           entry.user = user
           entry.save!
+          @wrote_entry = true
         end
       end
 

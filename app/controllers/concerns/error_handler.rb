@@ -13,6 +13,7 @@ module ErrorHandler
     rescue_from Timekeeping::EntryApiClient::Error, with: :timekeeping_unavailable
     rescue_from Timekeeping::BillingFence::OwnershipMoving, with: :render_ownership_moving
     rescue_from Timekeeping::Gateway::StaleGeneration, with: :render_stale_generation
+    rescue_from Timekeeping::Gateway::EarlierSaveStored, with: :render_earlier_save_stored
     rescue_from Timekeeping::EntryWriteClient::Forbidden, with: :render_timekeeping_forbidden
     rescue_from Timekeeping::EntryWriteClient::Conflict, with: :render_entry_version_conflict
     rescue_from Timekeeping::EntryWriteClient::Rejected, with: :render_entry_write_rejected
@@ -126,6 +127,14 @@ module ErrorHandler
     # it changed nothing. The client reloads and retries against the new owner.
     def render_stale_generation(_exception)
       render json: { errors: I18n.t("errors.stale_generation"), reason: STALE_GENERATION_REASON }, status: 409
+    end
+
+    # The stored entry is the caller's own: the earlier create had the same
+    # company, actor and body.
+    def render_earlier_save_stored(exception)
+      render json: { errors: I18n.t("errors.matches_earlier_save"),
+                     reason: Timekeeping::Gateway::MATCHES_EARLIER_SAVE_REASON,
+                     stored_entry_id: exception.entry_id }, status: 409
     end
 
     # The save failed in a way the same save can clear later: the reservation
