@@ -26,18 +26,20 @@ RSpec.describe Timekeeping::LocalOwner::ServiceAccess do
   end
 
   # "A grant for one route never admits another. A spec pins the map."
-  it "pins the route to qualified operation map and admits each grant only for its own route" do
+  # Admit is prepare's check with no write, so it shares prepare's grant.
+  it "pins the route to qualified operation map and admits each grant only for the routes that run its operation" do
     map = described_class::ROUTE_OPERATIONS
     expect(map).to eq(
       prepare: "reservations.prepare", commit: "reservations.commit", abort: "reservations.abort",
-      mark_billed: "invoices.mark_billed", detach_entries: Timekeeping::ServiceToken::DETACH_ENTRIES
+      admit: "reservations.prepare", mark_billed: "invoices.mark_billed",
+      detach_entries: Timekeeping::ServiceToken::DETACH_ENTRIES
     )
     expect(Timekeeping::ServiceToken::DETACH_ENTRIES).to eq("agents.detach_entries")
     company_id = 7
-    map.each do |granted_route, granted_name|
+    map.each_value.uniq.each do |granted_name|
       actor = Timekeeping::LocalOwner::Actor.service(name: "svc", company_id:, operations: [granted_name])
-      map.each_key do |route|
-        expected = route == granted_route ? :ok : :forbidden
+      map.each do |route, route_operation|
+        expected = route_operation == granted_name ? :ok : :forbidden
         expect(described_class.call(actor:, operation: route, company_id:)).to eq(expected),
           "grant #{granted_name} on route #{route}"
       end

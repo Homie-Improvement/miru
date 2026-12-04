@@ -12,6 +12,7 @@ Rails.application.routes.draw do
     post "reservations/prepare", to: "reservations#prepare"
     post "reservations/commit", to: "reservations#commit"
     post "reservations/abort", to: "reservations#abort_operation"
+    post "reservations/admit", to: "reservations#admit"
     post "invoices/:invoice_id/mark-billed", to: "reservations#mark_billed"
     post "agents/:agent_id/detach-entries", to: "reservations#detach_entries"
   end

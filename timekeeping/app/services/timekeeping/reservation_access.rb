@@ -11,10 +11,14 @@ module Timekeeping
   # missing id, so a caller cannot tell whether another company exists.
   module ReservationAccess
     # The operation each route runs, as a token's operations claim spells it.
+    # admit runs prepare's check without its writes, so it takes prepare's
+    # grant rather than a new name in the background allowlist, which would
+    # also widen what skips the user entry rules.
     ROUTE_OPERATIONS = {
       prepare: "reservations.prepare",
       commit: "reservations.commit",
       abort: "reservations.abort",
+      admit: "reservations.prepare",
       mark_billed: "invoices.mark_billed",
       detach_entries: "agents.detach_entries"
     }.freeze
