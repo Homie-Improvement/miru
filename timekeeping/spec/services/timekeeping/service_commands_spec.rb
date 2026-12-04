@@ -301,132 +301,132 @@ RSpec.describe Timekeeping::ServiceCommands do
   end
 
   context "more tests 4" do
-  it "stores the monolith fact mark on a detach receipt and refuses only writes whose facts were read before it" do
-    request = described_class::Request.new(route: :detach_entries, company_id: company, actor_name: "agent-destroy",
-                                           target_id: 193, operation_id: SecureRandom.uuid,
-                                           generation: timekeeping_arrange.current_generation, fact_mark: 42)
+    it "stores the monolith fact mark on a detach receipt and refuses only writes whose facts were read before it" do
+      request = described_class::Request.new(route: :detach_entries, company_id: company, actor_name: "agent-destroy",
+                                             target_id: 193, operation_id: SecureRandom.uuid,
+                                             generation: timekeeping_arrange.current_generation, fact_mark: 42)
 
-    outcome = described_class.new(agent_owned: ->(_company_id, _agent_id) { true }).call(request)
+      outcome = described_class.new(agent_owned: ->(_company_id, _agent_id) { true }).call(request)
 
-    expect(outcome.status).to eq(200)
-    expect(ServiceIdempotencyReceipt.where(company_id: company).pluck(:monolith_fact_mark)).to eq([42])
-    # Facts read before the detach took its mark must not admit a write for the agent being deleted.
-    expect(described_class.agent_detached?(company, 193, after_mark: 41)).to be(true)
-    # Facts read after the mark (the deletion rolled back) still admit the agent.
-    expect(described_class.agent_detached?(company, 193, after_mark: 42)).to be(false)
-    expect(described_class.agent_detached?(other_company, 193, after_mark: 41)).to be(false)
-  end
+      expect(outcome.status).to eq(200)
+      expect(ServiceIdempotencyReceipt.where(company_id: company).pluck(:monolith_fact_mark)).to eq([42])
+      # Facts read before the detach took its mark must not admit a write for the agent being deleted.
+      expect(described_class.agent_detached?(company, 193, after_mark: 41)).to be(true)
+      # Facts read after the mark (the deletion rolled back) still admit the agent.
+      expect(described_class.agent_detached?(company, 193, after_mark: 42)).to be(false)
+      expect(described_class.agent_detached?(other_company, 193, after_mark: 41)).to be(false)
+    end
   end
 
   context "more tests 5" do
-  it "keeps the first fact mark when a detach is re-sent under the same operation id and stores no second receipt" do
-    operation_id = SecureRandom.uuid
-    detach = lambda do |mark|
-      request = described_class::Request.new(route: :detach_entries, company_id: company, actor_name: "agent-destroy",
-                                             target_id: 194, operation_id:,
-                                             generation: timekeeping_arrange.current_generation, fact_mark: mark)
-      described_class.new(agent_owned: ->(_company_id, _agent_id) { true }).call(request)
+    it "keeps the first fact mark when a detach is re-sent under the same operation id and stores no second receipt" do
+      operation_id = SecureRandom.uuid
+      detach = lambda do |mark|
+        request = described_class::Request.new(route: :detach_entries, company_id: company, actor_name: "agent-destroy",
+                                               target_id: 194, operation_id:,
+                                               generation: timekeeping_arrange.current_generation, fact_mark: mark)
+        described_class.new(agent_owned: ->(_company_id, _agent_id) { true }).call(request)
+      end
+
+      first = detach.call(50)
+      replayed = detach.call(70)
+
+      expect([replayed.status, replayed.body]).to eq([first.status, first.body])
+      expect(ServiceIdempotencyReceipt.where(company_id: company).pluck(:monolith_fact_mark)).to eq([50])
+      expect(described_class.agent_detached?(company, 194, after_mark: 60)).to be(false)
     end
-
-    first = detach.call(50)
-    replayed = detach.call(70)
-
-    expect([replayed.status, replayed.body]).to eq([first.status, first.body])
-    expect(ServiceIdempotencyReceipt.where(company_id: company).pluck(:monolith_fact_mark)).to eq([50])
-    expect(described_class.agent_detached?(company, 194, after_mark: 60)).to be(false)
-  end
   end
 
   context "more tests 6" do
-  it "refuses writes for an agent whose detach receipt has a null mark and admits one whose receipt predates the mark column" do
-    [[195, nil], [196, 0]].each do |agent_id, mark|
-      request = described_class::Request.new(route: :detach_entries, company_id: company, actor_name: "agent-destroy",
-                                             target_id: agent_id, operation_id: SecureRandom.uuid,
-                                             generation: timekeeping_arrange.current_generation, fact_mark: mark)
-      described_class.new(agent_owned: ->(_company_id, _agent_id) { true }).call(request)
-    end
-    # A receipt that existed before the column was added is set to 0 by the migration.
-    ServiceIdempotencyReceipt.where(company_id: company, operation: described_class.operation_name(:detach_entries, 196))
-      .update_all(monolith_fact_mark: 0)
+    it "refuses writes for an agent whose detach receipt has a null mark and admits one whose receipt predates the mark column" do
+      [[195, nil], [196, 0]].each do |agent_id, mark|
+        request = described_class::Request.new(route: :detach_entries, company_id: company, actor_name: "agent-destroy",
+                                               target_id: agent_id, operation_id: SecureRandom.uuid,
+                                               generation: timekeeping_arrange.current_generation, fact_mark: mark)
+        described_class.new(agent_owned: ->(_company_id, _agent_id) { true }).call(request)
+      end
+      # A receipt that existed before the column was added is set to 0 by the migration.
+      ServiceIdempotencyReceipt.where(company_id: company, operation: described_class.operation_name(:detach_entries, 196))
+        .update_all(monolith_fact_mark: 0)
 
-    # A null mark comes from a detach stored by older code during a rollout; its order against the write is unknown.
-    expect(described_class.agent_detached?(company, 195, after_mark: 1_000)).to be(true)
-    expect(described_class.agent_detached?(company, 196, after_mark: 1)).to be(false)
-  end
+      # A null mark comes from a detach stored by older code during a rollout; its order against the write is unknown.
+      expect(described_class.agent_detached?(company, 195, after_mark: 1_000)).to be(true)
+      expect(described_class.agent_detached?(company, 196, after_mark: 1)).to be(false)
+    end
   end
 
   context "more tests 7" do
-  it "refuses a write only when the agent's detach receipt carries a monolith mark above the write's fact_mark" do
-  request = described_class::Request.new(route: :detach_entries, company_id: company, actor_name: "agent-destroy",
-                                         target_id: 93, operation_id: SecureRandom.uuid,
-                                         generation: timekeeping_arrange.current_generation)
-  described_class.new(agent_owned: ->(_company_id, _agent_id) { true }).call(request)
-  ServiceIdempotencyReceipt.where(company_id: company).update_all(monolith_fact_mark: 50)
+    it "refuses a write only when the agent's detach receipt carries a monolith mark above the write's fact_mark" do
+      request = described_class::Request.new(route: :detach_entries, company_id: company, actor_name: "agent-destroy",
+                                             target_id: 93, operation_id: SecureRandom.uuid,
+                                             generation: timekeeping_arrange.current_generation)
+      described_class.new(agent_owned: ->(_company_id, _agent_id) { true }).call(request)
+      ServiceIdempotencyReceipt.where(company_id: company).update_all(monolith_fact_mark: 50)
 
-  expect(described_class.agent_detached?(company, 93, after_mark: 49)).to be(true)
-  expect(described_class.agent_detached?(company, 93, after_mark: 50)).to be(false)
-  expect(described_class.agent_detached?(company, 93, after_mark: 51)).to be(false)
-  expect(described_class.agent_detached?(other_company, 93, after_mark: 1)).to be(false)
-  end
+      expect(described_class.agent_detached?(company, 93, after_mark: 49)).to be(true)
+      expect(described_class.agent_detached?(company, 93, after_mark: 50)).to be(false)
+      expect(described_class.agent_detached?(company, 93, after_mark: 51)).to be(false)
+      expect(described_class.agent_detached?(other_company, 93, after_mark: 1)).to be(false)
+    end
   end
 
   context "more tests 8" do
-  it "treats a detach receipt with no monolith mark as refusing, and one marked 0 as never refusing" do
-  [94, 95].each do |agent_id|
-    request = described_class::Request.new(route: :detach_entries, company_id: company, actor_name: "agent-destroy",
-                                           target_id: agent_id, operation_id: SecureRandom.uuid,
-                                           generation: timekeeping_arrange.current_generation)
-    described_class.new(agent_owned: ->(_company_id, _agent_id) { true }).call(request)
-  end
-  receipts = ServiceIdempotencyReceipt.where(company_id: company)
-  receipts.where(operation: described_class.operation_name(:detach_entries, 94)).update_all(monolith_fact_mark: nil)
-  receipts.where(operation: described_class.operation_name(:detach_entries, 95)).update_all(monolith_fact_mark: 0)
+    it "treats a detach receipt with no monolith mark as refusing, and one marked 0 as never refusing" do
+      [94, 95].each do |agent_id|
+        request = described_class::Request.new(route: :detach_entries, company_id: company, actor_name: "agent-destroy",
+                                               target_id: agent_id, operation_id: SecureRandom.uuid,
+                                               generation: timekeeping_arrange.current_generation)
+        described_class.new(agent_owned: ->(_company_id, _agent_id) { true }).call(request)
+      end
+      receipts = ServiceIdempotencyReceipt.where(company_id: company)
+      receipts.where(operation: described_class.operation_name(:detach_entries, 94)).update_all(monolith_fact_mark: nil)
+      receipts.where(operation: described_class.operation_name(:detach_entries, 95)).update_all(monolith_fact_mark: 0)
 
-  expect(described_class.agent_detached?(company, 94, after_mark: 1_000)).to be(true)
-  expect(described_class.agent_detached?(company, 95, after_mark: 1)).to be(false)
-  end
-  end
-
-  context "more tests 9" do
-  context "when a detach receipt carries the monolith fact mark" do
-    # Scenario: the write's facts were read (mark 40) before the agent's deletion took its lock (mark 50),
-    # and the write reached Timekeeping only after the detach committed. It must not store an entry
-    # naming the deleted agent.
-    it "refuses a write whose signed facts were read before a detach that carries a higher monolith mark" do
-      ServiceIdempotencyReceipt.create!(
-        company_id: company, actor_name: "agent-destroy", operation: described_class.operation_name(:detach_entries, 93),
-        key: SecureRandom.uuid, fingerprint: "f", status: 200, body: "{}", created_at: Time.current,
-        monolith_fact_mark: 50
-      )
-
-      expect(described_class.agent_detached?(company, 93, after_mark: 40)).to be(true)
-      # Facts read after a deletion that rolled back carry a higher mark and are not refused.
-      expect(described_class.agent_detached?(company, 93, after_mark: 60)).to be(false)
-      expect(described_class.agent_detached?(other_company, 93, after_mark: 40)).to be(false)
-    end
-  end
-  end
-
-  context "more tests 10" do
-  context "when a detach receipt has no monolith fact mark" do
-    # Scenario: old Timekeeping code stored this detach during an overlapping deploy, so its order
-    # against the write's facts is unknown. A null mark must refuse, whatever the write's mark is,
-    # while a receipt from before marks existed (set to 0 by the migration) never refuses.
-    it "refuses a write naming an agent whose detach receipt was stored without a mark during a rolling deploy" do
-      ServiceIdempotencyReceipt.create!(
-        company_id: company, actor_name: "agent-destroy", operation: described_class.operation_name(:detach_entries, 94),
-        key: SecureRandom.uuid, fingerprint: "f", status: 200, body: "{}", created_at: Time.current,
-        monolith_fact_mark: nil
-      )
-      ServiceIdempotencyReceipt.create!(
-        company_id: company, actor_name: "agent-destroy", operation: described_class.operation_name(:detach_entries, 95),
-        key: SecureRandom.uuid, fingerprint: "f", status: 200, body: "{}", created_at: Time.current,
-        monolith_fact_mark: 0
-      )
-
-      expect(described_class.agent_detached?(company, 94, after_mark: 1_000_000)).to be(true)
+      expect(described_class.agent_detached?(company, 94, after_mark: 1_000)).to be(true)
       expect(described_class.agent_detached?(company, 95, after_mark: 1)).to be(false)
     end
   end
+
+  context "more tests 9" do
+    context "when a detach receipt carries the monolith fact mark" do
+      # Scenario: the write's facts were read (mark 40) before the agent's deletion took its lock (mark 50),
+      # and the write reached Timekeeping only after the detach committed. It must not store an entry
+      # naming the deleted agent.
+      it "refuses a write whose signed facts were read before a detach that carries a higher monolith mark" do
+        ServiceIdempotencyReceipt.create!(
+          company_id: company, actor_name: "agent-destroy", operation: described_class.operation_name(:detach_entries, 93),
+          key: SecureRandom.uuid, fingerprint: "f", status: 200, body: "{}", created_at: Time.current,
+          monolith_fact_mark: 50
+        )
+
+        expect(described_class.agent_detached?(company, 93, after_mark: 40)).to be(true)
+        # Facts read after a deletion that rolled back carry a higher mark and are not refused.
+        expect(described_class.agent_detached?(company, 93, after_mark: 60)).to be(false)
+        expect(described_class.agent_detached?(other_company, 93, after_mark: 40)).to be(false)
+      end
+    end
+  end
+
+  context "more tests 10" do
+    context "when a detach receipt has no monolith fact mark" do
+      # Scenario: old Timekeeping code stored this detach during an overlapping deploy, so its order
+      # against the write's facts is unknown. A null mark must refuse, whatever the write's mark is,
+      # while a receipt from before marks existed (set to 0 by the migration) never refuses.
+      it "refuses a write naming an agent whose detach receipt was stored without a mark during a rolling deploy" do
+        ServiceIdempotencyReceipt.create!(
+          company_id: company, actor_name: "agent-destroy", operation: described_class.operation_name(:detach_entries, 94),
+          key: SecureRandom.uuid, fingerprint: "f", status: 200, body: "{}", created_at: Time.current,
+          monolith_fact_mark: nil
+        )
+        ServiceIdempotencyReceipt.create!(
+          company_id: company, actor_name: "agent-destroy", operation: described_class.operation_name(:detach_entries, 95),
+          key: SecureRandom.uuid, fingerprint: "f", status: 200, body: "{}", created_at: Time.current,
+          monolith_fact_mark: 0
+        )
+
+        expect(described_class.agent_detached?(company, 94, after_mark: 1_000_000)).to be(true)
+        expect(described_class.agent_detached?(company, 95, after_mark: 1)).to be(false)
+      end
+    end
   end
 end

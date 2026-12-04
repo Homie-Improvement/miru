@@ -183,25 +183,6 @@ RSpec.describe "Timekeeping section 9.3 failure cases", :integrated_runtime, :tw
     counts.merge(projection: TimesheetEntry.uncached { TimesheetEntry.unscoped.where(company_id: company.id).count })
   end
 
-  # Holds an ACCESS EXCLUSIVE lock on project_members, which
-  # Timekeeping::ReferenceFacts reads for every entry write that names a
-  # project, until something is pushed to release. Answers the holding
-  # thread and its backend pid, or a nil pid when the lock was not taken in
-  # time.
-  def section_9_3_hold_project_members(release)
-    holder_pids = Queue.new
-    locked = Queue.new
-    holder = committed_data_thread(holder_pids) do
-      ApplicationRecord.transaction do
-        ApplicationRecord.connection.execute("LOCK TABLE project_members IN ACCESS EXCLUSIVE MODE")
-        locked << true
-        release.pop
-      end
-    end
-    taken = locked.pop(timeout: TimekeepingSection93Live::LOCK_OBSERVE_SECONDS)
-    [holder, taken ? holder_pids.pop : nil]
-  end
-
   # The employee tries to change the note of an entry they own. Answers the
   # response status.
   def section_9_3_employee_edit_status(employee:, project:, entry:)
@@ -1068,40 +1049,24 @@ RSpec.describe "Timekeeping section 9.3 failure cases", :integrated_runtime, :tw
       aggregate_failures do
         section_9_3_each_company do |name, company|
           employee, project = section_9_3_employee_and_project(company)
-          # Minted before the lock is taken: minting reads the same reference
-          # facts, so under the lock it would wait in this process.
-          token = Timekeeping::UserToken.mint(user: employee, company:, project_ids: [project.id])
           body = Timekeeping::EntryWriteClient.create_body(
             user: employee, project:,
             attributes: { duration: 60, work_date: Date.current.iso8601, note: "Refused without reference facts",
                           bill_status: "unbilled" }
           )
+          # Entry writes read no reference facts from the monolith: Timekeeping
+          # decides on the facts signed into the write token. A token whose
+          # facts were signed for another body holds no valid facts for this
+          # one, so the write must be refused rather than decided on them.
+          other_body = body.merge("note" => "Another save")
+          token = Timekeeping::UserToken.mint(user: employee, company:, project_ids: [project.id],
+                                              body_digest: Timekeeping::EntryWriteClient.body_digest(other_body))
           counts_before = section_9_3_written_counts(company)
-          release = Queue.new
-          holder = nil
-          write = nil
 
-          begin
-            holder, holder_pid = section_9_3_hold_project_members(release)
-            expect(holder_pid).not_to be_nil, "#{name}: the test should hold project_members"
-            next unless holder_pid
-
-            write = Thread.new do
-              section_9_3_post_timekeeping_entry(company_id: company.id, token:, generation:, body:)
-            end
-            waiter = section_9_3_monolith_waiters(holder_pid, count: 1).first
-            expect(waiter && blocked_by?(waiter, holder_pid)).to be(true),
-              "#{name}: the monolith's reference request should wait on the held project_members lock"
-
-            response = write.value
-            expect(response.code).to eq("503"), "#{name}: the entry write answered #{response.code}"
-            expect(JSON.parse(response.body)).to eq("reason" => "reference_unavailable"),
-              "#{name}: the entry write should be refused for its reference facts"
-          ensure
-            release << true
-            stop_committed_data_threads(holder)
-            write&.kill&.join
-          end
+          response = section_9_3_post_timekeeping_entry(company_id: company.id, token:, generation:, body:)
+          expect(response.code).to eq("503"), "#{name}: the entry write answered #{response.code}"
+          expect(JSON.parse(response.body)).to eq("reason" => "reference_unavailable"),
+            "#{name}: the entry write should be refused for its reference facts"
 
           expect(section_9_3_written_counts(company)).to eq(counts_before),
             "#{name}: the refused write should store no entry, receipt or projection row"

@@ -116,28 +116,28 @@ RSpec.describe Timekeeping::ReferenceFacts do
   end
 
   context "more tests 2" do
-  it "for_write leaves out another company's user, project and agent named by one write" do
-    foreign_agent = create(:agent, company: company_b, user: b_only_user, name: "Agent of company B only")
+    it "for_write leaves out another company's user, project and agent named by one write" do
+      foreign_agent = create(:agent, company: company_b, user: b_only_user, name: "Agent of company B only")
 
-    facts = described_class.for_write(company: company_a, project_ids: [project_b.id],
-                                      user_ids: [a_only_user.id, b_only_user.id], agent_ids: [foreign_agent.id])
+      facts = described_class.for_write(company: company_a, project_ids: [project_b.id],
+                                        user_ids: [a_only_user.id, b_only_user.id], agent_ids: [foreign_agent.id])
 
-    expect(facts[:users].pluck(:id)).to eq([a_only_user.id])
-    expect(facts[:projects]).to eq([])
-    expect(facts[:missing_project_ids]).to eq([project_b.id])
-    expect(facts[:agents]).to eq([])
-    expect(facts[:missing_agent_ids]).to eq([foreign_agent.id])
-    expect(JSON.generate(facts)).not_to include(%("company_id":#{company_b.id}))
-  end
+      expect(facts[:users].pluck(:id)).to eq([a_only_user.id])
+      expect(facts[:projects]).to eq([])
+      expect(facts[:missing_project_ids]).to eq([project_b.id])
+      expect(facts[:agents]).to eq([])
+      expect(facts[:missing_agent_ids]).to eq([foreign_agent.id])
+      expect(JSON.generate(facts)).not_to include(%("company_id":#{company_b.id}))
+    end
   end
 
   context "more tests 3" do
-  it "for_write gives a user in two companies only the named company's role and edit window" do
-    facts = described_class.for_write(company: company_b, project_ids: [], user_ids: [shared_user.id], agent_ids: [])
+    it "for_write gives a user in two companies only the named company's role and edit window" do
+      facts = described_class.for_write(company: company_b, project_ids: [], user_ids: [shared_user.id], agent_ids: [])
 
-    expect(facts[:edit_days]).to eq(30)
-    expect(facts[:users]).to eq([{ id: shared_user.id, role: "manager" }])
-  end
+      expect(facts[:edit_days]).to eq(30)
+      expect(facts[:users]).to eq([{ id: shared_user.id, role: "manager" }])
+    end
   end
 end
 

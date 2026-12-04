@@ -218,12 +218,6 @@ module TimekeepingSection93Live
     section_9_3_waiters(section_9_3_timekeeping_database_name, holding_pid, count:, within:)
   end
 
-  # The backend pids of monolith database sessions waiting on holding_pid's
-  # locks, such as the monolith server's answer to a reference request.
-  def section_9_3_monolith_waiters(holding_pid, count:, within: LOCK_OBSERVE_SECONDS)
-    section_9_3_waiters(ActiveRecord::Base.connection_db_config.database, holding_pid, count:, within:)
-  end
-
   # The backend pids of sessions on database_name waiting on holding_pid's
   # locks, directly or queued behind another such session, in pid order, once
   # at least count of them wait; whatever was last seen, possibly fewer, when

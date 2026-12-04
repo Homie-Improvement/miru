@@ -769,73 +769,73 @@ RSpec.describe "Entry write routes" do
   end
 
   context "more tests 3" do
-  it "refuses a create whose write token carries no signed write facts with 503 reference_unavailable, without calling the monolith" do
-    now = Time.now.to_i
-    # A correctly signed write token in the shape minted before signed write
-    # facts existed: no users, agents, fact_mark or body_digest claims. The
-    # write must fail closed rather than fetch or guess the missing facts.
-    facts_free_token = JWT.encode(
-      { sub: employee, company_id: company, role: "employee", primary_role: "employee", purpose: "write",
-        iat: now, exp: now + 60, jti: SecureRandom.uuid },
-      TimekeepingProviderArrange.signing_key, "RS256"
-    )
-    before = entry_write_counts
+    it "refuses a create whose write token carries no signed write facts with 503 reference_unavailable, without calling the monolith" do
+      now = Time.now.to_i
+      # A correctly signed write token in the shape minted before signed write
+      # facts existed: no users, agents, fact_mark or body_digest claims. The
+      # write must fail closed rather than fetch or guess the missing facts.
+      facts_free_token = JWT.encode(
+        { sub: employee, company_id: company, role: "employee", primary_role: "employee", purpose: "write",
+          iat: now, exp: now + 60, jti: SecureRandom.uuid },
+        TimekeepingProviderArrange.signing_key, "RS256"
+      )
+      before = entry_write_counts
 
-    send_write(:post, entries_path, facts_free_token, entry_body)
+      send_write(:post, entries_path, facts_free_token, entry_body)
 
-    expect([response.status, reason]).to eq([503, "reference_unavailable"])
-    expect(WebMock).not_to have_requested(:get, /reference\.test/)
-    expect(entry_write_counts).to eq(before)
-  end
+      expect([response.status, reason]).to eq([503, "reference_unavailable"])
+      expect(WebMock).not_to have_requested(:get, /reference\.test/)
+      expect(entry_write_counts).to eq(before)
+    end
   end
 
   context "more tests 4" do
-  it "refuses a create whose signed body_digest names a different body, so a captured token cannot authorize another write" do
-    now = Time.now.to_i
-    signed_body = entry_body(duration: 15.0)
-    sent_body = entry_body(duration: 480.0)
-    token_for_other_body = JWT.encode(
-      { sub: employee, company_id: company, role: "employee", primary_role: "employee", purpose: "write",
-        edit_days: 30,
-        projects: [{ id: project, company_id: company, billable: false, member: true }],
-        users: [{ id: employee, role: "employee" }],
-        missing_project_ids: [], agents: [], missing_agent_ids: [], fact_mark: 1,
-        body_digest: TimekeepingRules::RequestFingerprint.digest(signed_body),
-        iat: now, exp: now + 60, jti: SecureRandom.uuid },
-      TimekeepingProviderArrange.signing_key, "RS256"
-    )
-    before = entry_write_counts
+    it "refuses a create whose signed body_digest names a different body, so a captured token cannot authorize another write" do
+      now = Time.now.to_i
+      signed_body = entry_body(duration: 15.0)
+      sent_body = entry_body(duration: 480.0)
+      token_for_other_body = JWT.encode(
+        { sub: employee, company_id: company, role: "employee", primary_role: "employee", purpose: "write",
+          edit_days: 30,
+          projects: [{ id: project, company_id: company, billable: false, member: true }],
+          users: [{ id: employee, role: "employee" }],
+          missing_project_ids: [], agents: [], missing_agent_ids: [], fact_mark: 1,
+          body_digest: TimekeepingRules::RequestFingerprint.digest(signed_body),
+          iat: now, exp: now + 60, jti: SecureRandom.uuid },
+        TimekeepingProviderArrange.signing_key, "RS256"
+      )
+      before = entry_write_counts
 
-    send_write(:post, entries_path, token_for_other_body, sent_body)
+      send_write(:post, entries_path, token_for_other_body, sent_body)
 
-    expect([response.status, reason]).to eq([503, "reference_unavailable"])
-    expect(entry_write_counts).to eq(before)
-  end
+      expect([response.status, reason]).to eq([503, "reference_unavailable"])
+      expect(entry_write_counts).to eq(before)
+    end
   end
 
   context "more tests 5" do
-  it "refuses a create whose signed project facts belong to another company" do
-    now = Time.now.to_i
-    body = entry_body
-    crossed_company_token = JWT.encode(
-      { sub: employee, company_id: company, role: "employee", primary_role: "employee", purpose: "write",
-        edit_days: 30,
-        projects: [{ id: project, company_id: company + 1000, billable: false, member: true }],
-        users: [{ id: employee, role: "employee" }],
-        missing_project_ids: [], agents: [], missing_agent_ids: [], fact_mark: 1,
-        body_digest: TimekeepingRules::RequestFingerprint.digest(body),
-        iat: now, exp: now + 60, jti: SecureRandom.uuid },
-      TimekeepingProviderArrange.signing_key, "RS256"
-    )
-    before = entry_write_counts
+    it "refuses a create whose signed project facts belong to another company" do
+      now = Time.now.to_i
+      body = entry_body
+      crossed_company_token = JWT.encode(
+        { sub: employee, company_id: company, role: "employee", primary_role: "employee", purpose: "write",
+          edit_days: 30,
+          projects: [{ id: project, company_id: company + 1000, billable: false, member: true }],
+          users: [{ id: employee, role: "employee" }],
+          missing_project_ids: [], agents: [], missing_agent_ids: [], fact_mark: 1,
+          body_digest: TimekeepingRules::RequestFingerprint.digest(body),
+          iat: now, exp: now + 60, jti: SecureRandom.uuid },
+        TimekeepingProviderArrange.signing_key, "RS256"
+      )
+      before = entry_write_counts
 
-    send_write(:post, entries_path, crossed_company_token, body)
+      send_write(:post, entries_path, crossed_company_token, body)
 
-    expect(response.status).not_to eq(201)
-    expect(response.status).to eq(503)
-    expect(reason).to eq("reference_unavailable")
-    expect(entry_write_counts).to eq(before)
-  end
+      expect(response.status).not_to eq(201)
+      expect(response.status).to eq(503)
+      expect(reason).to eq("reference_unavailable")
+      expect(entry_write_counts).to eq(before)
+    end
   end
 end
 
