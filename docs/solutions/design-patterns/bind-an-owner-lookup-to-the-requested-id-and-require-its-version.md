@@ -25,7 +25,7 @@ applies_when:
 
 ## Context
 
-Before a forwarded update or destroy, `Timekeeping::EntryLookup` reads the entry from whichever store owns it. The policy authorizes that copy, and the write then targets `found.entry.id` with `If-Match: found.version`. The version check stops a change made after the policy check, such as an entry becoming billed.
+Before a forwarded update or destroy, `Timekeeping::EntryLookup` reads the entry from whichever store owns it. The policy authorizes that copy, and the write then targets `found.entry.id`. A destroy sends `If-Match: found.version`. An update sends the request's own If-Match when the client sent one, and `found.version` otherwise (see [Forward the client's If-Match, not the lookup's version, on updates](forward-the-clients-if-match-not-the-lookups-version-on-updates.md)). The version check stops a change made after the policy check, such as an entry becoming billed.
 
 Two guarantees the old code had for free are gone:
 
