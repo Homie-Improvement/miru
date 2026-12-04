@@ -168,9 +168,10 @@ rules:
     other value is compared as sent. The monolith gateway names the source
     fields it read from the entry as it is now, so a receipt stored under the
     body before this header existed still answers after those fields change.
-    A stored answer that does not hold a named field gives no match. Any
-    other route ignores that header, and a value naming any other field is
-    refused as a bad request (400) and changes nothing. Any other
+    A stored answer that does not hold a named field gives no match. Every
+    other request, an ordinary PATCH included, ignores that header; on a
+    replay-only PATCH a value naming any other field is refused as a bad
+    request (400) and changes nothing. Any other
     fingerprint answers idempotency_key_reused. A value that is not 64
     lowercase hexadecimal characters is refused as a bad request (400) and
     changes nothing. A write without the header is fingerprinted by its body.

@@ -576,28 +576,6 @@ RSpec.describe "Entry write routes" do
     end
   end
 
-  context "more tests 19" do
-    it "refuses a replay-only update whose answer-fields header names a field other than a source field" do
-      key = SecureRandom.uuid
-      path = "#{entries_path}/#{entry_id}"
-      first_body = { "note" => "First", "project_id" => project }
-      stored = { "id" => entry_id, "note" => "First", "version" => 7 }
-      IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: employee, operation: "update #{entry_id}",
-                                 key:, fingerprint: TimekeepingRules::RequestFingerprint.digest(first_body), status: 200,
-                                 body: JSON.generate(stored), created_at: Time.current)
-      before = entry_write_counts
-
-      # Naming "note" would let a retry that changed its note be answered from the stored receipt before the edit policy runs.
-      process(:patch, path, params: JSON.generate(first_body.merge("note" => "Other")),
-                            headers: write_headers(employee_token, key:).merge(
-                              "Idempotency-Replay" => "only", "If-Match" => "replay-only", "Idempotency-Answer-Fields" => "note"
-                            ))
-
-      expect(response.status).to eq(400)
-      expect(entry_write_counts).to eq(before)
-    end
-  end
-
   context "more tests 20" do
     it "matches the answer-fields rebuild only within the acting user's own receipt for that entry and key" do
       key = SecureRandom.uuid
@@ -705,18 +683,28 @@ RSpec.describe "Entry write routes" do
   end
 
   context "more tests 25" do
-    it "answers 400 to a replay-only PATCH whose Idempotency-Answer-Fields names note and writes nothing" do
-      path = "#{entries_path}/#{entry_id}"
-      before = entry_write_counts
+    # Naming "note" would let a retry that changed its note be answered from the stored receipt before the edit policy runs.
+    ["note", "source,note"].each do |answer_fields|
+      it "answers 400 to a replay-only PATCH whose Idempotency-Answer-Fields is #{answer_fields.inspect} and writes nothing" do
+        key = SecureRandom.uuid
+        path = "#{entries_path}/#{entry_id}"
+        first_body = { "note" => "First", "source" => "cli", "source_metadata" => {}, "project_id" => project }
+        stored = { "id" => entry_id, "note" => "First", "source" => "cli", "source_metadata" => {}, "version" => 7 }
+        IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: employee,
+                                   operation: "update #{entry_id}", key:,
+                                   fingerprint: TimekeepingRules::RequestFingerprint.digest(first_body), status: 200,
+                                   body: JSON.generate(stored), created_at: Time.current)
+        before = entry_write_counts
 
-      process(:patch, path, params: JSON.generate({ "note" => "Edited", "source" => "cli", "source_metadata" => {} }),
-                            headers: write_headers(employee_token).merge(
-                              "Idempotency-Replay" => "only", "If-Match" => "replay-only",
-                              "Idempotency-Answer-Fields" => "source,note"
-                            ))
+        process(:patch, path, params: JSON.generate(first_body.merge("note" => "Other")),
+                              headers: write_headers(employee_token, key:).merge(
+                                "Idempotency-Replay" => "only", "If-Match" => "replay-only",
+                                "Idempotency-Answer-Fields" => answer_fields
+                              ))
 
-      expect(response.status).to eq(400)
-      expect(entry_write_counts).to eq(before)
+        expect(response.status).to eq(400)
+        expect(entry_write_counts).to eq(before)
+      end
     end
   end
 

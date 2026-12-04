@@ -3,9 +3,9 @@
 require_relative "../spec_helper"
 require "json"
 
+# "Follow-up work should rebuild omitted source values from the receipt's stored answer while still checking every value the retry supplies."
 RSpec.describe TimekeepingRules::AnswerFields do
-  context "more tests 2" do
-    # "Follow-up work should rebuild omitted source values from the receipt's stored answer while still checking every value the retry supplies."
+  describe ".parse" do
     it "accepts only source field names in the answer-fields header value" do
       expect(described_class.parse("source_metadata")).to eq(["source_metadata"])
       expect(described_class.parse("source,source_metadata")).to contain_exactly("source", "source_metadata")
@@ -17,74 +17,46 @@ RSpec.describe TimekeepingRules::AnswerFields do
     end
   end
 
-  context "more tests 3" do
-    # "Follow-up work should rebuild omitted source values from the receipt's stored answer while still checking every value the retry supplies."
-    it "takes only the named fields from the stored answer and keeps every supplied value and the key order" do
-      first = { "note" => "First", "bill_status" => "billed", "source" => "cli", "source_metadata" => {}, "project_id" => 11 }
-      answer = { "id" => 5, "note" => "First", "bill_status" => "billed", "source" => "cli", "source_metadata" => {} }
-      retry_body = first.merge("source" => "automation", "source_metadata" => { "tool" => "runner" })
-
-      rebuilt = described_class.rebuilt_body(retry_body, answer:, fields: %w[source source_metadata])
-      expect(JSON.generate(rebuilt)).to eq(JSON.generate(first))
-
-      changed_note = retry_body.merge("note" => "Other")
-      rebuilt_changed = described_class.rebuilt_body(changed_note, answer:, fields: %w[source source_metadata])
-      expect(rebuilt_changed.fetch("note")).to eq("Other")
-
-      only_metadata = described_class.rebuilt_body(retry_body, answer:, fields: ["source_metadata"])
-      expect(only_metadata.fetch("source")).to eq("automation")
-
-      expect(described_class.rebuilt_body(retry_body, answer:, fields: [])).to be_nil
-      expect(described_class.rebuilt_body(retry_body, answer: "not a hash", fields: ["source_metadata"])).to be_nil
-      expect(described_class.rebuilt_body(retry_body, answer: { "id" => 5 }, fields: ["source_metadata"])).to be_nil
-      expect(described_class.rebuilt_body({ "note" => "First" }, answer:, fields: ["source_metadata"])).to be_nil
+  describe ".rebuilt_body" do
+    let(:first_body) do
+      { "project_id" => 11, "duration" => 45.0, "note" => "First", "source" => "cli", "source_metadata" => {} }
     end
-  end
+    let(:answer) { first_body.merge("id" => 5, "bill_status" => "billed") }
+    let(:retry_body) { first_body.merge("source" => "automation", "source_metadata" => { "tool" => "runner" }) }
 
-  context "more tests 4" do
-    # "Follow-up work should rebuild omitted source values from the receipt's stored answer while still checking every value the retry supplies."
-    it "rebuilds only the named source fields from the stored answer and keeps the first body's key order" do
-      first_body = { "project_id" => 11, "duration" => 45.0, "note" => "CLI edit", "source" => "cli", "source_metadata" => {} }
-      retry_body = { "project_id" => 11, "duration" => 45.0, "note" => "CLI edit", "source" => "automation",
-                     "source_metadata" => { "tool" => "runner" } }
-      answer = first_body.merge("id" => 5, "bill_status" => "unbilled")
-
+    it "takes only the named fields from the stored answer, keeps the first body's key order and leaves the retry body unchanged" do
       rebuilt = described_class.rebuilt_body(retry_body, answer:, fields: %w[source source_metadata])
 
       expect(JSON.generate(rebuilt)).to eq(JSON.generate(first_body))
       expect(retry_body).to include("source" => "automation", "source_metadata" => { "tool" => "runner" })
     end
-  end
 
-  context "more tests 5" do
-    # "Follow-up work should rebuild omitted source values from the receipt's stored answer while still checking every value the retry supplies."
-    it "keeps every value the retry supplies outside the named fields and gives nil when nothing can be rebuilt" do
-      answer = { "note" => "First", "source" => "cli", "source_metadata" => {} }
-      retry_body = { "note" => "Changed", "source" => "manual", "source_metadata" => { "skill" => "other" } }
+    it "keeps every value the retry supplies outside the named fields" do
+      manual_retry = retry_body.merge("source" => "manual")
+      only_metadata = described_class.rebuilt_body(manual_retry, answer:, fields: %w[source_metadata])
+      expect(only_metadata).to eq(first_body.merge("source" => "manual"))
 
-      rebuilt = described_class.rebuilt_body(retry_body, answer:, fields: %w[source_metadata])
-      expect(rebuilt).to eq("note" => "Changed", "source" => "manual", "source_metadata" => {})
-
-      expect(described_class.rebuilt_body(retry_body, answer:, fields: [])).to be_nil
-      expect(described_class.rebuilt_body(retry_body, answer: { "note" => "First" }, fields: %w[source_metadata])).to be_nil
-      expect(described_class.rebuilt_body(retry_body, answer: "not a hash", fields: %w[source_metadata])).to be_nil
-      expect(described_class.rebuilt_body({ "note" => "Changed" }, answer:, fields: %w[source_metadata])).to be_nil
-    end
-  end
-
-  context "more tests 6" do
-    it "keeps a changed supplied note when rebuilding, so a different retry never digests to the first body" do
-      first_body = { "note" => "First", "source" => "cli", "source_metadata" => {}, "project_id" => 11 }
-      answer = { "id" => 5, "note" => "First", "source" => "cli", "source_metadata" => {} }
-      retry_body = { "note" => "Other", "source" => "automation", "source_metadata" => { "tool" => "runner" },
-                     "project_id" => 11 }
-
-      rebuilt = described_class.rebuilt_body(retry_body, answer:, fields: %w[source source_metadata])
-
-      # "Follow-up work should rebuild omitted source values from the receipt's stored answer while still checking every value the retry supplies."
+      changed_note = retry_body.merge("note" => "Other")
+      rebuilt = described_class.rebuilt_body(changed_note, answer:, fields: %w[source source_metadata])
       expect(rebuilt.fetch("note")).to eq("Other")
+      # A retry that changed a supplied value never digests to the first body.
       expect(TimekeepingRules::RequestFingerprint.digest(rebuilt))
         .not_to eq(TimekeepingRules::RequestFingerprint.digest(first_body))
+    end
+
+    # An answer that cannot supply a value gives a miss, never a guessed match.
+    {
+      "no field is named" => [:retry_body, :answer, []],
+      "the answer is not a Hash" => [:retry_body, "not a hash", %w[source_metadata]],
+      "the answer lacks a named field" => [:retry_body, { "id" => 5, "source" => "cli" }, %w[source_metadata]],
+      "the body lacks a named field" => [{ "note" => "First" }, :answer, %w[source_metadata]]
+    }.each do |situation, (body, stored_answer, fields)|
+      it "returns nil when #{situation}" do
+        body = send(body) if body.is_a?(Symbol)
+        stored_answer = send(stored_answer) if stored_answer.is_a?(Symbol)
+
+        expect(described_class.rebuilt_body(body, answer: stored_answer, fields:)).to be_nil
+      end
     end
   end
 end
