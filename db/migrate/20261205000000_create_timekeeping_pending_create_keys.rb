@@ -4,8 +4,9 @@
 # pending. A create whose answer was lost may still have committed, and its
 # client re-sends it under a new request id; the re-send finds the row for its
 # slot and forwards the same key, so the stored receipt answers it instead of
-# a second entry being written. A successful or refused answer deletes the row,
-# so a later save with the same values gets a new key and is stored.
+# a second entry being written. Only a successful answer deletes the row, so a
+# later save with the same values gets a new key and is stored; a refusal keeps
+# it, because another try under the same key may still commit.
 class CreateTimekeepingPendingCreateKeys < ActiveRecord::Migration[8.1]
   def change
     create_table :timekeeping_pending_create_keys do |t|

@@ -103,4 +103,46 @@ describe("createEntriesWithOwnKeys for the copy-week action", () => {
     expect(sends[3].key).toBe(sends[1].key);
     expect(storedBodies.size).toBe(2);
   });
+
+  it("keeps an unresolved row's key when a refreshed retry leaves out a committed row", async () => {
+    const sends: { key: unknown; body: string }[] = [];
+    let failRowTwo = true;
+    api.defaults.adapter = (config: InternalAxiosRequestConfig) => {
+      const key = AxiosHeaders.from(config.headers).get("Idempotency-Key");
+      const body = String(config.data);
+      sends.push({ key, body });
+      if (failRowTwo && body.includes('"n":2')) {
+        failRowTwo = false;
+
+        return Promise.reject(
+          new AxiosError(
+            "Service Unavailable",
+            AxiosError.ERR_BAD_RESPONSE,
+            config,
+            null,
+            { config, status: 503, statusText: "", headers: {}, data: {} }
+          )
+        );
+      }
+
+      return Promise.resolve({
+        config,
+        status: 200,
+        statusText: "",
+        headers: {},
+        data: {},
+      });
+    };
+    const saveKeys = createSaveKeys();
+
+    await expect(
+      createEntriesWithOwnKeys([{ n: 1 }, { n: 2 }], 4, saveKeys, "copy-week")
+    ).rejects.toThrow();
+    // The refresh shows row one stored, so the retry sends only row two.
+    await createEntriesWithOwnKeys([{ n: 2 }], 4, saveKeys, "copy-week");
+
+    expect(sends).toHaveLength(3);
+    expect(sends[2].body).toBe(sends[1].body);
+    expect(sends[2].key).toBe(sends[1].key);
+  });
 });

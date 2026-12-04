@@ -225,19 +225,4 @@ RSpec.describe Timekeeping::PendingCreateKeys do
     expect(keys.first).to be_present
   end
   end
-
-  context "pending create candidate keys" do
-  # The gateway releases a refused create's key only when its own candidate
-  # was claimed; a key an earlier try holds may still commit under that try.
-  it "returns the earlier try's held key, not a later try's candidate" do
-    company = create(:company)
-    slot = Digest::SHA256.hexdigest("pending-create-candidate-slot")
-
-    first = described_class.claim(company_id: company.id, slot:, candidate: "pending-candidate-first")
-    second = described_class.claim(company_id: company.id, slot:, candidate: "pending-candidate-second")
-
-    expect(first).to eq("pending-candidate-first")
-    expect(second).to eq("pending-candidate-first")
-  end
-  end
 end

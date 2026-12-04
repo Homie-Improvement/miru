@@ -97,6 +97,7 @@ const FloatingTimer: React.FC<FloatingTimerProps> = ({
   const { user, company } = useUserContext();
   const queryClient = useQueryClient();
   const saveKeys = useSaveKeys();
+  const pendingWorkDates = useRef(new Map<string, string>());
   const isInline = placement === "inline";
 
   const [isMinimized, setIsMinimized] = useState(false);
@@ -406,29 +407,40 @@ const FloatingTimer: React.FC<FloatingTimerProps> = ({
       p => p.id === timer.projectId
     )?.billable;
 
+    // Each timer is its own save, so two timers with the same values never
+    // share a key. A click after a failed save of this timer reuses its key.
+    const draftId = `timer:${timer.id}`;
+    // The work date is fixed at the timer's first save attempt, so a retry
+    // after midnight sends the same values and keeps the same key.
+    const workDate =
+      pendingWorkDates.current.get(draftId) ??
+      new Date().toISOString().split("T")[0];
+
+    pendingWorkDates.current.set(draftId, workDate);
+
     const entry: TimerEntryPayload = {
       project_id: timer.projectId,
       timesheet_entry: {
-        work_date: new Date().toISOString().split("T")[0],
+        work_date: workDate,
         duration: Math.floor(timer.elapsedTime / 1000 / 60), // Convert to minutes
         note: timer.description,
         bill_status: isBillable ? "unbilled" : "non_billable",
       },
     };
-    // Each timer is its own save, so two timers with the same values never
-    // share a key. A click after a failed save of this timer reuses its key.
-    const draftId = `timer:${timer.id}`;
+
+    const idempotencyKey = saveKeys.keyFor(
+      draftId,
+      saveSignature({ entry, userId: user?.id })
+    );
 
     saveTimerMutation.mutate(
+      { entry, userId: user?.id, idempotencyKey },
       {
-        entry,
-        userId: user?.id,
-        idempotencyKey: saveKeys.keyFor(
-          draftId,
-          saveSignature({ entry, userId: user?.id })
-        ),
-      },
-      { onSuccess: () => saveKeys.settle(draftId) }
+        onSuccess: () => {
+          saveKeys.settle(draftId, idempotencyKey);
+          pendingWorkDates.current.delete(draftId);
+        },
+      }
     );
   };
 

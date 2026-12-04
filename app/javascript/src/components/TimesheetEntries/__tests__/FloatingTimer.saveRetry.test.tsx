@@ -240,4 +240,28 @@ describe("FloatingTimer Save under the app's mutation retry", () => {
     expect(sends[2].body).toEqual(sends[0].body);
     expect(sends[2].key).toBe(sends[0].key);
   });
+
+  it("keeps the first try's work date and key when Save is clicked again after midnight", async () => {
+    const sends: SaveSend[] = [];
+    api.defaults.adapter = saveRecordingAdapter(2, sends);
+    seedTimer(stoppedTimer());
+    await renderTimer(0);
+
+    vi.setSystemTime(CLICK_TIME);
+    await click(i18n.t("timer.stop"));
+    await click(i18n.t("timeTracking.saveEntry"));
+    await advance(PAST_RETRY_DELAY_MS);
+    expect(sends).toHaveLength(2);
+
+    // The clock is left past midnight for the second click.
+    expect(new Date().toISOString().startsWith(CLICK_DAY)).toBe(false);
+    await click(i18n.t("timeTracking.saveEntry"));
+    await advance(PAST_RETRY_DELAY_MS);
+
+    expect(sends).toHaveLength(3);
+    expect(sends[2].body).toMatchObject({
+      timesheet_entry: { work_date: CLICK_DAY },
+    });
+    expect(sends[2].key).toBe(sends[0].key);
+  });
 });

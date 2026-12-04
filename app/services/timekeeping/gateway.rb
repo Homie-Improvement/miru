@@ -55,15 +55,6 @@ module Timekeeping
     CONFIRMED_REPLAY_MISSES = [ActiveRecord::RecordNotFound, EntryWriteClient::Conflict,
                                EntryWriteClient::KeyReused].freeze
 
-    # The refusals of a create that prove this try wrote nothing, so the try
-    # that claimed its pending key releases it (see create_under_pending_key). Any other error,
-    # such as a lost answer or a 503, may follow a committed write, so the key
-    # stays held for the client's re-send. OwnershipMoving is listed under its
-    # billing parent's name, which renders the same 503.
-    UNWRITTEN_CREATE_REFUSALS = [EntryWriteClient::Rejected, EntryWriteClient::Forbidden, EntryWriteClient::Conflict,
-                                 ActiveRecord::RecordNotFound, ActiveRecord::RecordInvalid,
-                                 BillingFence::OwnershipMoving, StaleGeneration].freeze
-
     # Reads the ownership row under a share lock, or nil when it is missing.
     # Never TimekeepingOwnership.current, whose RecordNotFound would answer a
     # write with 404 instead of refusing it.
@@ -375,22 +366,19 @@ module Timekeeping
       # holds, through a gateway whose context carries that key, so every
       # owner stores and replays the receipt as for a client's own key. The
       # claim is made outside the write's transaction, so a write that rolls
-      # back still leaves the key for the re-send. A success releases it. A
-      # refusal that wrote nothing releases it only when this try claimed the
-      # key: a key an earlier try already held may still commit under that
-      # try, so it stays held for the next re-send. Any other error keeps it.
+      # back still leaves the key for the re-send. Only a success releases it.
+      # A refusal proves only that this try wrote nothing: another try under
+      # the same key may still commit, so the key stays held. A held key that
+      # is re-sent after a refusal is evaluated again, because only
+      # successful answers are stored as receipts.
       # :reek:LongParameterList
       def create_under_pending_key(slot, project:, attributes:, user:, requested_user_id:, expected_generation:,
                                    resolve_user:)
-        candidate = SecureRandom.uuid
-        key = pending_create_keys.claim(company_id: context.company.id, slot:, candidate:)
+        key = pending_create_keys.claim(company_id: context.company.id, slot:)
         keyed = self.class.new(context: context.with(idempotency_key: key, pending_create_slot: nil), local_owner:,
                                write_client:, read_client:, service_client:, ownership_reader:, pending_create_keys:)
         keyed.create(project:, attributes:, user:, requested_user_id:, expected_generation:, &resolve_user)
              .tap { pending_create_keys.release(slot:, key:) }
-      rescue *UNWRITTEN_CREATE_REFUSALS
-        pending_create_keys.release(slot:, key:) if key == candidate
-        raise
       end
 
       # One gateway transaction for the whole request, so a refusal at any

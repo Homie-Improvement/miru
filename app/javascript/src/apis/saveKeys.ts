@@ -15,7 +15,7 @@ import { newIdempotencyKey, type IdempotencyKey } from "./idempotency";
 // never outlives the page or reaches another user or company.
 export type SaveKeys = {
   keyFor: (draftId: string, signature: string) => IdempotencyKey;
-  settle: (draftId: string) => void;
+  settle: (draftId: string, key: IdempotencyKey) => void;
 };
 
 type HeldKey = { signature: string; key: IdempotencyKey };
@@ -33,8 +33,10 @@ export const createSaveKeys = (): SaveKeys => {
 
       return key;
     },
-    settle: draftId => {
-      held.delete(draftId);
+    // Only the key that succeeded is dropped: a late success of an earlier
+    // save must not drop the key a newer, edited save of the draft holds.
+    settle: (draftId, key) => {
+      if (held.get(draftId)?.key === key) held.delete(draftId);
     },
   };
 };
@@ -72,10 +74,11 @@ export const sendWithHeldKey = <Sent extends Promise<Answer>>(
   values: unknown,
   send: (key: IdempotencyKey) => Sent
 ): Sent => {
-  const sent = send(saveKeys.keyFor(draftId, saveSignature(values)));
+  const key = saveKeys.keyFor(draftId, saveSignature(values));
+  const sent = send(key);
   sent.then(
     answer => {
-      if (isSuccess(answer)) saveKeys.settle(draftId);
+      if (isSuccess(answer)) saveKeys.settle(draftId, key);
     },
     () => {
       // The caller handles the failure; the key stays held for its resend.

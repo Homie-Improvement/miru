@@ -115,17 +115,23 @@ RSpec.describe "Api::V1::Cli::TimesheetEntries legacy replay by Idempotency-Key"
       expect(entry.reload.duration).to eq(30)
     end
 
-    it "releases the held key of a keyless create the store refuses, so nothing stays pending" do
-      archived = create(:project, billable: true, client: project.client)
-      archived.discard
+    # Another try under the same key may still commit, so a refusal keeps the
+    # key; a refused try stores no receipt, so its re-send is evaluated again.
+    it "keeps the held key of a keyless create the store refuses after the claim" do
+      claims = 0
+      allow(Timekeeping::PendingCreateKeys).to receive(:claim).and_wrap_original do |original, **args|
+        claims += 1
+        original.call(**args)
+      end
 
       send_request :post, api_v1_cli_timesheet_entries_path,
-                   params: { timesheet_entry: keyless_cli_create_params("Refused")[:timesheet_entry]
-                     .merge(project_id: archived.id, duration_minutes: -5) },
+                   params: keyless_cli_create_params("Refused", duration_minutes: -5),
                    headers: cli_auth_headers(cli_token)
 
       expect(response.status).to be_between(400, 499)
-      expect(held_pending_create_key_count).to eq(0)
+      expect(claims).to eq(1)
+      expect(held_pending_create_key_count).to eq(1)
+      expect(TimesheetEntry.kept.where(user:, note: "Refused")).to be_empty
     end
 
     it "replays a prepared-store keyless create re-sent while its first try's key is still held" do

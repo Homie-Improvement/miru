@@ -120,6 +120,18 @@ describe("held save keys", () => {
     expect(server.sentKeys[1]).not.toBe(server.sentKeys[0]);
   });
 
+  it("keeps an edited save's key when an earlier save of the draft succeeds late", () => {
+    const saveKeys = createSaveKeys();
+    const keyA = saveKeys.keyFor("create", saveSignature({ duration: 30 }));
+    const keyB = saveKeys.keyFor("create", saveSignature({ duration: 45 }));
+
+    saveKeys.settle("create", keyA);
+
+    expect(saveKeys.keyFor("create", saveSignature({ duration: 45 }))).toBe(
+      keyB
+    );
+  });
+
   it("gives two drafts with identical values different keys", () => {
     const saveKeys = createSaveKeys();
     const signature = saveSignature({ duration: 30, note: "same" });
