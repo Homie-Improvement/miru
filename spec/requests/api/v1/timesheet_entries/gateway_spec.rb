@@ -274,6 +274,96 @@ RSpec.describe "Api::V1::TimesheetEntry gateway forwarded token", type: :request
       expect(fake.requests).to be_empty
     end
   end
+
+  context "more tests 34", type: :request do
+    it "answers a forwarded update whose If-Match is not a version with 409 version_conflict, sends that If-Match, and keeps the stored entry" do
+      entry_id = fake.add_entry(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                work_date: Date.current.iso8601, note: "Stored", bill_status: "unbilled").fetch("id")
+
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
+        project_id: project.id,
+        timesheet_entry: { duration: 10, work_date: Date.current, note: "Overwrite", bill_status: :unbilled }
+      }, headers: auth_headers(admin).merge("If-Match" => "abc")
+
+      # "After cutover, an update carrying a stale `If-Match` answers 409 with reason `version_conflict` and stores nothing; the request's `If-Match` (not a freshly read version) reaches the owner."
+      # A client-chosen value that is not a version must never be swapped for the version the lookup read.
+      expect(response.status).to eq(409)
+      expect(response.parsed_body).to eq("errors" => I18n.t("errors.entry_version_conflict"), "reason" => "version_conflict")
+      patch_request = fake.requests.find { |request| request[:method] == "PATCH" }
+      sent_if_match = patch_request&.fetch(:headers)&.find { |key, _value| key.to_s.casecmp?("If-Match") }&.last
+      expect(sent_if_match).to eq("abc")
+      expect(fake.stored_entry(entry_id)["note"]).to eq("Stored")
+    end
+  end
+
+  context "more tests 35", type: :request do
+    it "refuses a forwarded unbilled update on a non-billable project with only the legacy message and keeps the stored entry" do
+      closed_project = create(:project, billable: false, client: create(:client, company:))
+      fake.register_project(id: closed_project.id, company_id: company.id, billable: false)
+      entry_id = fake.add_entry(company_id: company.id, user_id: admin.id, project_id: closed_project.id,
+                                work_date: Date.current.iso8601, note: "Stored", bill_status: "non_billable").fetch("id")
+
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
+        project_id: closed_project.id,
+        timesheet_entry: { duration: 10, work_date: Date.current, note: "Edited", bill_status: :unbilled }
+      }, headers: auth_headers(admin)
+
+      # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
+      # The answer carries only the fixed legacy text, never project or company data.
+      expect(response.status).to eq(422)
+      expect(response.parsed_body).to eq("errors" => I18n.t("errors.validate_billable_project"))
+      expect(fake.stored_entry(entry_id).values_at("bill_status", "note")).to eq(%w[non_billable Stored])
+    end
+  end
+
+  context "more tests 36", type: :request do
+    it "refuses a forwarded update with duration 6000001 with only the legacy duration message and keeps the stored duration" do
+      entry_id = fake.add_entry(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                work_date: Date.current.iso8601, duration: 30.0, note: "Stored",
+                                bill_status: "unbilled").fetch("id")
+
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
+        project_id: project.id,
+        timesheet_entry: { duration: 6_000_001, work_date: Date.current, note: "Too long", bill_status: :unbilled }
+      }, headers: auth_headers(admin)
+
+      # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
+      expect(response.status).to eq(422)
+      expect(response.parsed_body).to eq("errors" => "Duration must be less than or equal to 6000000")
+      expect(fake.stored_entry(entry_id).values_at("duration", "note")).to eq([30.0, "Stored"])
+    end
+  end
+
+  context "more tests 37", type: :request do
+    # "After cutover, an update carrying a stale `If-Match` answers 409 with reason `version_conflict` and stores nothing; the request's `If-Match` (not a freshly read version) reaches the owner."
+    it "after cutover a PATCH whose If-Match names the version a second writer moved past answers 409 version_conflict, sends one PATCH only and keeps the newer note" do
+      entry_id = fake.add_entry(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                work_date: Date.current.iso8601, duration: 30.0, note: "First",
+                                bill_status: "unbilled").fetch("id")
+      stale_version = fake.stored_entry(entry_id).fetch("version")
+
+      # The second writer sends no If-Match and moves the entry to a newer version.
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
+        project_id: project.id,
+        timesheet_entry: { duration: 30, work_date: Date.current, note: "Second writer", bill_status: :unbilled }
+      }, headers: auth_headers(admin)
+      expect(response).to be_successful
+      expect(fake.stored_entry(entry_id).fetch("version")).to be > stale_version
+
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params: {
+        project_id: project.id,
+        timesheet_entry: { duration: 30, work_date: Date.current, note: "Stale overwrite", bill_status: :unbilled }
+      }, headers: auth_headers(admin).merge("If-Match" => stale_version.to_s)
+
+      expect(response.status).to eq(409)
+      expect(response.parsed_body["reason"]).to eq("version_conflict")
+      expect(fake.stored_entry(entry_id).fetch("note")).to eq("Second writer")
+      # A 409 must reach the client; the gateway never re-sends the write with a freshly read version.
+      patches = fake.requests.select { |request| request[:method] == "PATCH" }
+      expect(patches.size).to eq(2)
+      expect(patches.last[:headers]["If-Match"]).to eq(stale_version.to_s)
+    end
+  end
 end
 
 RSpec.describe "Api::V1::TimesheetEntry gateway employee target", type: :request do

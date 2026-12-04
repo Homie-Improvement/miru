@@ -254,48 +254,48 @@ RSpec.describe Timekeeping::EntryWriter do
   end
 
   context "more tests 3" do
-  # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
-  it "refuses an update to duration 6000001 with 422 duration_out_of_range, writes nothing, and accepts 6000000" do
-    # Arranged before the counts, so they include the entry under test.
-    entry_id
-    before = entry_write_counts
+    # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
+    it "refuses an update to duration 6000001 with 422 duration_out_of_range, writes nothing, and accepts 6000000" do
+      # Arranged before the counts, so they include the entry under test.
+      entry_id
+      before = entry_write_counts
 
-    refused = described_class.new.call(command(:update, entry_id:, body: { "duration" => 6_000_001.0 }))
+      refused = described_class.new.call(command(:update, entry_id:, body: { "duration" => 6_000_001.0 }))
 
-    expect([refused.status, JSON.parse(refused.body)]).to eq([422, { "reason" => "duration_out_of_range" }])
-    expect(Entry.find(entry_id).attributes).to include("duration" => 90.0, "version" => 1)
-    expect(entry_write_counts.except(:idempotency_receipts)).to eq(before.except(:idempotency_receipts))
+      expect([refused.status, JSON.parse(refused.body)]).to eq([422, { "reason" => "duration_out_of_range" }])
+      expect(Entry.find(entry_id).attributes).to include("duration" => 90.0, "version" => 1)
+      expect(entry_write_counts.except(:idempotency_receipts)).to eq(before.except(:idempotency_receipts))
 
-    accepted = described_class.new.call(command(:update, entry_id:, body: { "duration" => 6_000_000.0 }))
+      accepted = described_class.new.call(command(:update, entry_id:, body: { "duration" => 6_000_000.0 }))
 
-    expect(accepted.status).to eq(200)
-    expect(Entry.find(entry_id).duration).to eq(6_000_000.0)
-  end
+      expect(accepted.status).to eq(200)
+      expect(Entry.find(entry_id).duration).to eq(6_000_000.0)
+    end
   end
 
   context "more tests 4" do
-  # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
-  it "refuses an update that leaves an unbilled entry on a non-billable project with 422 unbilled_non_billable_project" do
-    non_billable = timekeeping_arrange.project(company:, billable: false)
-    non_billable_entry = timekeeping_arrange.entry(company:, user: owner, project: non_billable,
-                                                   bill_status: "non_billable")
-    refusal = [422, { "reason" => "unbilled_non_billable_project" }]
+    # "After cutover, the duration bound and the billable-project rule refuse the same updates with the same 422 answers as before cutover, checked where the owner of the data accepts the write."
+    it "refuses an update that leaves an unbilled entry on a non-billable project with 422 unbilled_non_billable_project" do
+      non_billable = timekeeping_arrange.project(company:, billable: false)
+      non_billable_entry = timekeeping_arrange.entry(company:, user: owner, project: non_billable,
+                                                     bill_status: "non_billable")
+      refusal = [422, { "reason" => "unbilled_non_billable_project" }]
 
-    # The body names the non-billable project and asks for unbilled.
-    named = described_class.new.call(command(:update, entry_id: non_billable_entry,
-                                                      body: { "project_id" => non_billable, "bill_status" => "unbilled" }))
-    # The body sends only bill_status; the stored project is non-billable.
-    status_only = described_class.new.call(command(:update, entry_id: non_billable_entry,
-                                                            body: { "bill_status" => "unbilled" }))
-    # The body moves a stored unbilled entry onto the non-billable project.
-    moved = described_class.new.call(command(:update, entry_id:, body: { "project_id" => non_billable }))
+      # The body names the non-billable project and asks for unbilled.
+      named = described_class.new.call(command(:update, entry_id: non_billable_entry,
+                                                        body: { "project_id" => non_billable, "bill_status" => "unbilled" }))
+      # The body sends only bill_status; the stored project is non-billable.
+      status_only = described_class.new.call(command(:update, entry_id: non_billable_entry,
+                                                              body: { "bill_status" => "unbilled" }))
+      # The body moves a stored unbilled entry onto the non-billable project.
+      moved = described_class.new.call(command(:update, entry_id:, body: { "project_id" => non_billable }))
 
-    expect([named, status_only, moved].map { |outcome| [outcome.status, JSON.parse(outcome.body)] })
-      .to eq([refusal, refusal, refusal])
-    expect(Entry.find(non_billable_entry).attributes).to include("bill_status" => "non_billable", "version" => 1)
-    expect(Entry.find(entry_id).attributes).to include("project_id" => project, "version" => 1)
-    expect(OutboxSnapshot.count).to eq(0)
-  end
+      expect([named, status_only, moved].map { |outcome| [outcome.status, JSON.parse(outcome.body)] })
+        .to eq([refusal, refusal, refusal])
+      expect(Entry.find(non_billable_entry).attributes).to include("bill_status" => "non_billable", "version" => 1)
+      expect(Entry.find(entry_id).attributes).to include("project_id" => project, "version" => 1)
+      expect(OutboxSnapshot.count).to eq(0)
+    end
   end
 end
 

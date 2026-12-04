@@ -251,4 +251,29 @@ RSpec.describe "Api::V1::TimesheetEntry#update", type: :request do
       expect(json_response["error"]).to match(I18n.t("devise.failure.unauthenticated"))
     end
   end
+
+  context "more tests 2", type: :request do
+    # "One parity check runs the same update cases before cutover, after cutover and after rollback, and expects the same answers in all three; it runs in CI."
+    # The legacy store never raises its version, so If-Match "1" names a version it does not hold.
+    it "before cutover a PATCH with If-Match 1 after a second writer answers 409 version_conflict and keeps the second writer's note" do
+      create(:employment, company:, user:)
+      user.add_role :admin, company
+      sign_in user
+
+      send_request :patch, api_v1_timesheet_entry_path(timesheet_entry.id), params: {
+        project_id: project.id,
+        timesheet_entry: { duration: 10, work_date: Time.current, note: "Second writer", bill_status: :unbilled }
+      }, headers: auth_headers(user)
+      expect(response).to be_successful
+
+      send_request :patch, api_v1_timesheet_entry_path(timesheet_entry.id), params: {
+        project_id: project.id,
+        timesheet_entry: { duration: 10, work_date: Time.current, note: "Stale overwrite", bill_status: :unbilled }
+      }, headers: auth_headers(user).merge("If-Match" => "1")
+
+      expect(response.status).to eq(409)
+      expect(response.parsed_body["reason"]).to eq("version_conflict")
+      expect(timesheet_entry.reload.note).to eq("Second writer")
+    end
+  end
 end
