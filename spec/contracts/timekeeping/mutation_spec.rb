@@ -132,7 +132,11 @@ RSpec.describe "Timekeeping contract examples against fakes with one rule broken
     ["accepts an unbilled entry on a non-billable project", :entry_api,
      { timekeeping: { entry_values: lambda do |**values|
        TimekeepingRules::EntryRules.value_decision(**values, project_billable: true)
-     end } }]
+     end } }],
+    ["admits another company's entry", :reservations,
+     { timekeeping: { admit_table: prepare_table_answering.call(:not_found, :add_provisional) } }],
+    ["admits an entry committed to another active invoice", :reservations,
+     { timekeeping: { admit_table: prepare_table_answering.call(:on_another_invoice, :add_provisional) } }]
   ]
 
   it "passes every group with the unbroken fakes" do

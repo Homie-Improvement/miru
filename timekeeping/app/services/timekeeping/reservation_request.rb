@@ -50,6 +50,16 @@ module Timekeeping
         handler: ReservationOperations,
         build: ->(values) { reservation_request(values) }
       },
+      # A check that stores nothing, so it is never released: its entries are
+      # checked as an active holding's.
+      admit: {
+        fields: %w[invoice_id entries],
+        handler: ReservationOperations,
+        build: lambda do |values|
+          reservation_request(values, disposition: TimekeepingRules::ReservationDecision::ACTIVE_DISPOSITION,
+                                      entry_ids: values[:body]["entries"])
+        end
+      },
       mark_billed: {
         fields: %w[operation_id],
         handler: ServiceCommands,

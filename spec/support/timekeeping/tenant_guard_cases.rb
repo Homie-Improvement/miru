@@ -126,7 +126,12 @@ module TenantGuardCases
     [:reference, :show, :probe, %i[none], :requester, OK, {}],
     [:handoff, :settle, :probe, %i[none], :requester, UNAUTHORIZED, {}],
     [:handoff, :stop_applying, :probe, %i[none], :requester, UNAUTHORIZED, {}],
-    [:handoff, :drain, :probe, %i[none], :requester, UNAUTHORIZED, {}]
+    [:handoff, :drain, :probe, %i[none], :requester, UNAUTHORIZED, {}],
+    # Admit stores nothing, so the owner's own admit runs first as for a read.
+    # It refuses only an invoice another company holds (reservations.yml
+    # rules.admit_invoice_holder), which the owner's invoice is.
+    [:reservations, :admit, :probe, %i[invoice_id], :owner, NOT_FOUND, {}],
+    [:reservations, :admit, :probe, %i[entry_id], :owner, PREPARE_ENTRY_CONFLICT, {}]
   ].freeze
 
   # Literal body values the requester's valid requests carry beside its ids.
@@ -247,6 +252,9 @@ module TenantGuardCases
         in [:reservations, :prepare]
           { "invoice_id" => values.fetch(:invoice_id), "operation_id" => values.fetch(:operation_id),
             "generation" => values.fetch(:generation), "disposition" => "active", "entries" => [values.fetch(:entry_id)] }
+        in [:reservations, :admit]
+          { "invoice_id" => values.fetch(:invoice_id), "generation" => values.fetch(:generation),
+            "entries" => [values.fetch(:entry_id)] }
         in [:reservations, :commit | :abort]
           { "invoice_id" => values.fetch(:invoice_id), "operation_id" => values.fetch(:operation_id),
             "generation" => values.fetch(:generation) }
