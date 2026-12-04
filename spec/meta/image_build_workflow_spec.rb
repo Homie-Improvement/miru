@@ -21,7 +21,13 @@ module ImageBuildWorkflowRules
   # Any action whose name, before the @ref, mentions login: docker/login-action,
   # aws-actions/amazon-ecr-login, azure/docker-login and the like.
   LOGIN_ACTION = /\A[^@]*login[^@]*@/i
-  SHELL_PUSH = /\bdocker\s+push\b|--push\b/
+  SHELL_PUSH = /\bdocker\s+(?:image\s+)?push\b|--push\b/
+  # The matrix only proves coverage if every build reads its Dockerfile and
+  # platform from it, rather than from a fixed value.
+  BUILD_MATRIX_INPUTS = {
+    "file" => /\A\$\{\{\s*matrix\.dockerfile\s*\}\}\z/,
+    "platforms" => /\A\$\{\{\s*matrix\.platform\s*\}\}\z/
+  }.freeze
   SHELL_LOGIN = /\bdocker\s+login\b/
   CACHE_INPUTS = %w[cache-from cache-to].freeze
   SHELL_CACHE = /--cache-(from|to)\b|type=gha/
@@ -38,7 +44,19 @@ module ImageBuildWorkflowRules
       image_build_login_problems(steps) +
       image_build_secret_problems(workflow) +
       image_build_cache_problems(workflow) +
-      image_build_matrix_problems(jobs)
+      image_build_matrix_problems(jobs) +
+      image_build_matrix_input_problems(steps)
+  end
+
+  def image_build_matrix_input_problems(steps)
+    steps.select { |step| step["uses"].to_s.start_with?(BUILD_ACTION) }.flat_map do |step|
+      inputs = step.fetch("with", {})
+      BUILD_MATRIX_INPUTS.filter_map do |input, matrix_reference|
+        next if inputs[input].to_s.match?(matrix_reference)
+
+        "step #{step.fetch("name", step["uses"])} does not read #{input} from the matrix"
+      end
+    end
   end
 
   # A cache written by one pull request and read by a later run would let one
@@ -643,6 +661,24 @@ RSpec.describe "image build workflow trigger and permission edges" do
     build_step.fetch("with")["cache-to"] = "type=gha,mode=max"
 
     expect(image_build_workflow_problems(mutated)).to include("the workflow imports or exports a build cache")
+  end
+
+  it "reports a script that pushes with docker image push" do
+    mutated.fetch("jobs").values.first.fetch("steps") << { "name" => "Publish image", "run" => "docker image push miru:ci" }
+
+    expect(image_build_workflow_problems(mutated)).to include("step Publish image pushes an image from its script")
+  end
+
+  it "reports a build step whose file is fixed instead of read from the matrix" do
+    build_step.fetch("with")["file"] = "Dockerfile"
+
+    expect(image_build_workflow_problems(mutated)).to include(a_string_matching(/does not read file from the matrix/))
+  end
+
+  it "reports a build step whose platforms are fixed instead of read from the matrix" do
+    build_step.fetch("with")["platforms"] = "linux/amd64"
+
+    expect(image_build_workflow_problems(mutated)).to include(a_string_matching(/does not read platforms from the matrix/))
   end
 end
 
