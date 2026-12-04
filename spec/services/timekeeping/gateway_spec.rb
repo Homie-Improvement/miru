@@ -3406,6 +3406,300 @@ RSpec.describe Timekeeping::Gateway do
       expect(timekeeping_row_counts).to eq(rows_before)
     end
   end
+
+  context "more tests 8" do
+  it "answers a billed update retried under Timekeeping from Timekeeping's own receipt before the edit policy, forwarding no second write and storing nothing" do
+    company = create(:company)
+    project = create(:project, billable: true, client: create(:client, company:))
+    user = timekeeping_member(company, "admin")
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
+      .update_columns(owner: "timekeeping", generation: 2, handoff_step: nil)
+    billed = Timekeeping::LocalEntry.new(
+      id: 9_675_001, company_id: company.id, user_id: user.id, project_id: project.id, work_date: Date.current,
+      duration: 30.0, note: "Billed", bill_status: "billed", version: 2, review_status: "not_required"
+    )
+    stored_answer = Timekeeping::LocalOwner::RESPONSE_FIELDS.index_with do |field|
+      Timekeeping::EntryOutbox.json_value(field == "locked" ? false : billed.read_attribute(field))
+    end
+    read_client = instance_double(Timekeeping::EntryApiClient)
+    allow(read_client).to receive(:show_entry) { stored_answer }
+    # No update_entry is allowed on this double, so any forwarded second write fails the example.
+    write_client = instance_double(Timekeeping::EntryWriteClient)
+    allow(write_client).to receive(:replay_update_entry).and_return(stored_answer)
+    context = Timekeeping::WriteContext.new(company:, actor: user, actor_kind: "user",
+                                            request_id: SecureRandom.uuid, idempotency_key: "k1")
+    edit_policy_calls = 0
+    rows_before = timekeeping_row_counts
+    legacy_before = TimesheetEntry.count
+
+    # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
+    replayed = described_class.new(context:, write_client:, read_client:).update(
+      entry_id: billed.id, project:, attributes: { bill_status: "billed" },
+      authorize: lambda { |_entry|
+        edit_policy_calls += 1
+        raise Pundit::NotAuthorizedError
+      },
+      authorize_replay: ->(_entry) { }
+    )
+
+    expect(replayed.id).to eq(billed.id)
+    expect(replayed.bill_status.to_s).to eq("billed")
+    # "The stored receipt is read before the edit policy under every owner (legacy, prepared, Timekeeping)."
+    expect(edit_policy_calls).to eq(0)
+    expect(write_client).to have_received(:replay_update_entry).once
+    expect(timekeeping_row_counts).to eq(rows_before)
+    expect(TimesheetEntry.count).to eq(legacy_before)
+  end
+  end
+
+  context "more tests 9" do
+  it "under the Timekeeping owner a billed update retried with the same key is answered from Timekeeping's receipt without calling the edit policy" do
+    company = create(:company)
+    project = create(:project, billable: true, client: create(:client, company:))
+    admin = timekeeping_member(company, "admin")
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(owner: "timekeeping", generation: 2)
+    stored = {
+      "id" => 9_675_001, "company_id" => company.id, "version" => 1, "project_id" => project.id,
+      "user_id" => admin.id, "work_date" => Date.current.iso8601, "duration" => 30.0, "note" => "Before",
+      "bill_status" => "unbilled", "review_status" => "approved", "source" => "manual", "source_metadata" => {},
+      "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil, "external_run_id" => nil,
+      "external_session_id" => nil, "locked" => false
+    }
+    committed = nil
+    read_client = instance_double(Timekeeping::EntryApiClient)
+    allow(read_client).to receive(:show_entry) { committed || stored }
+    write_client = instance_double(Timekeeping::EntryWriteClient)
+    allow(write_client).to receive(:update_entry) do |**_arguments|
+      committed = stored.merge("bill_status" => "billed", "version" => 2)
+    end
+    allow(write_client).to receive(:replay_update_entry) do |**_arguments|
+      raise ActiveRecord::RecordNotFound.new("Couldn't find TimesheetEntry", "TimesheetEntry") if committed.nil?
+
+      committed
+    end
+    update_with = lambda do |authorize|
+      context = Timekeeping::WriteContext.new(company:, actor: admin, actor_kind: "user", request_id: SecureRandom.uuid,
+                                              idempotency_key: "timekeeping-billed-gateway-key")
+      described_class.new(context:, write_client:, read_client:)
+                     .update(entry_id: stored["id"], project:, attributes: { bill_status: "billed" },
+                             authorize:, authorize_replay: ->(_) { })
+    end
+    first = update_with.call(->(_) { })
+    policy_calls = []
+    refusing_policy = lambda do |record|
+      policy_calls << record
+      raise Pundit::NotAuthorizedError
+    end
+
+    second = update_with.call(refusing_policy)
+
+    # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
+    expect([second.id, second.bill_status]).to eq([first.id, "billed"])
+    # "The stored receipt is read before the edit policy under every owner (legacy, prepared, Timekeeping)."
+    expect(policy_calls).to be_empty
+    expect(write_client).to have_received(:update_entry).once
+  end
+  end
+
+  context "more tests 50" do
+  it "a Timekeeping-owned update whose receipt read times out raises the service error before the edit policy and forwards no write" do
+    company = create(:company)
+    project = create(:project, billable: true, client: create(:client, company:))
+    actor = timekeeping_member(company, "admin")
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(owner: "timekeeping", generation: 2)
+    row = {
+      "id" => 9_675_001, "company_id" => company.id, "version" => 3, "project_id" => project.id,
+      "user_id" => actor.id, "work_date" => Date.current.iso8601, "duration" => 30.0, "note" => "Before",
+      "bill_status" => "unbilled", "review_status" => "approved", "source" => "manual", "source_metadata" => {},
+      "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil, "external_run_id" => nil,
+      "external_session_id" => nil, "locked" => false
+    }
+    read_client = instance_double(Timekeeping::EntryApiClient)
+    allow(read_client).to receive(:show_entry).and_return(row)
+    # update_entry is not allowed on this double, so a forwarded write fails the example.
+    write_client = instance_double(Timekeeping::EntryWriteClient)
+    allow(write_client).to receive(:replay_update_entry)
+      .and_raise(Timekeeping::EntryWriteClient::Error, "Timekeeping did not answer in time")
+    context = Timekeeping::WriteContext.new(company:, actor:, actor_kind: "user", request_id: SecureRandom.uuid,
+                                            idempotency_key: "receipt-read-timeout-key")
+    policy_calls = []
+    refusing_policy = lambda do |_entry|
+      policy_calls << :edit
+      raise Pundit::NotAuthorizedError
+    end
+
+    # A failed receipt read is not a confirmed miss: answering it with the edit policy's 403 would
+    # bring back the refusal of a committed update whenever Timekeeping is slow.
+    expect do
+      described_class.new(context:, write_client:, read_client:).update(
+        entry_id: row["id"], project:, authorize: refusing_policy, authorize_replay: ->(_entry) { },
+        attributes: { duration: 30, work_date: Date.current.iso8601, note: "Billed once", bill_status: "billed" }
+      )
+    end.to raise_error(Timekeeping::EntryWriteClient::Error)
+    expect(policy_calls).to be_empty
+  end
+  end
+
+  context "more tests 60" do
+  it "a Timekeeping-owned update whose receipt read meets an older provider's version conflict runs the edit policy and forwards exactly one write" do
+    company = create(:company)
+    project = create(:project, billable: true, client: create(:client, company:))
+    actor = timekeeping_member(company, "admin")
+    TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID).update_columns(owner: "timekeeping", generation: 2)
+    row = {
+      "id" => 9_675_002, "company_id" => company.id, "version" => 3, "project_id" => project.id,
+      "user_id" => actor.id, "work_date" => Date.current.iso8601, "duration" => 30.0, "note" => "Before",
+      "bill_status" => "unbilled", "review_status" => "approved", "source" => "manual", "source_metadata" => {},
+      "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil, "external_run_id" => nil,
+      "external_session_id" => nil, "locked" => false
+    }
+    read_client = instance_double(Timekeeping::EntryApiClient)
+    allow(read_client).to receive(:show_entry).and_return(row)
+    write_client = instance_double(Timekeeping::EntryWriteClient)
+    # A provider that ignores Idempotency-Replay on PATCH refuses the fixed If-Match as a version conflict.
+    allow(write_client).to receive(:replay_update_entry).and_raise(Timekeeping::EntryWriteClient::Conflict)
+    forwarded = []
+    allow(write_client).to receive(:update_entry) do |**arguments|
+      forwarded << arguments
+      row.merge("note" => "Edited", "version" => 4)
+    end
+    context = Timekeeping::WriteContext.new(company:, actor:, actor_kind: "user", request_id: SecureRandom.uuid,
+                                            idempotency_key: "older-provider-conflict-key")
+    policy_calls = []
+
+    entry = described_class.new(context:, write_client:, read_client:).update(
+      entry_id: row["id"], project:, authorize: ->(_entry) { policy_calls << :edit },
+      attributes: { duration: 30, work_date: Date.current.iso8601, note: "Edited", bill_status: "unbilled" }
+    )
+
+    # The conflict is a confirmed miss, never an answer: the request continues as it does today, with
+    # the edit policy and then one forwarded write at the version the lookup read.
+    expect(policy_calls).to eq([:edit])
+    expect(forwarded.size).to eq(1)
+    expect(forwarded.first[:version]).to eq(3)
+    expect(entry.note).to eq("Edited")
+  end
+  end
+
+  context "when Timekeeping owns the entries and an update asks for its stored receipt" do
+    let(:tk_receipt_company) { create(:company) }
+    let(:tk_receipt_project) { create(:project, billable: true, client: create(:client, company: tk_receipt_company)) }
+    let(:tk_receipt_admin) { timekeeping_member(tk_receipt_company, "admin") }
+    let(:tk_receipt_row) do
+      {
+        "id" => 9_675_101, "company_id" => tk_receipt_company.id, "version" => 3, "project_id" => tk_receipt_project.id,
+        "user_id" => tk_receipt_admin.id, "work_date" => Date.current.iso8601, "duration" => 30.0, "note" => "Before",
+        "bill_status" => "billed", "review_status" => "approved", "source" => "cli",
+        "source_metadata" => { "tool" => "miru-cli" }, "agent_id" => nil, "proof_url" => nil, "proof_metadata" => nil,
+        "external_run_id" => nil, "external_session_id" => nil, "locked" => false
+      }
+    end
+    let(:tk_receipt_read_client) do
+      instance_double(Timekeeping::EntryApiClient).tap do |client|
+        allow(client).to receive(:show_entry) { tk_receipt_row }
+      end
+    end
+    let(:tk_receipt_write_client) { instance_double(Timekeeping::EntryWriteClient) }
+    let(:tk_receipt_refusing_policy) { ->(_entry) { raise Pundit::NotAuthorizedError } }
+
+    before do
+      TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
+        .update_columns(owner: "timekeeping", generation: 2, handoff_step: nil)
+    end
+
+    def tk_receipt_gateway(idempotency_key:, actor_kind: "user")
+      context = Timekeeping::WriteContext.new(company: tk_receipt_company, actor: tk_receipt_admin, actor_kind:,
+                                              request_id: SecureRandom.uuid, idempotency_key:)
+      described_class.new(context:, write_client: tk_receipt_write_client, read_client: tk_receipt_read_client)
+    end
+
+    it "runs the edit policy and raises its refusal when Timekeeping holds another request's receipt under the key" do
+      allow(tk_receipt_write_client).to receive(:replay_update_entry).and_raise(Timekeeping::EntryWriteClient::KeyReused)
+
+      expect do
+        tk_receipt_gateway(idempotency_key: "tk-receipt-reused").update(
+          entry_id: tk_receipt_row["id"], project: tk_receipt_project, attributes: { note: "Other values" },
+          authorize: tk_receipt_refusing_policy
+        )
+      end.to raise_error(Pundit::NotAuthorizedError)
+    end
+
+    it "sends no replay-only update for a request without the client's own key" do
+      allow(tk_receipt_write_client).to receive(:replay_update_entry)
+
+      expect do
+        tk_receipt_gateway(idempotency_key: nil).update(
+          entry_id: tk_receipt_row["id"], project: tk_receipt_project, attributes: { bill_status: "billed" },
+          authorize: tk_receipt_refusing_policy
+        )
+      end.to raise_error(Pundit::NotAuthorizedError)
+      expect(tk_receipt_write_client).not_to have_received(:replay_update_entry)
+    end
+
+    it "holds a replayed answer to authorize_replay" do
+      allow(tk_receipt_write_client).to receive(:replay_update_entry).and_return(tk_receipt_row)
+
+      expect do
+        tk_receipt_gateway(idempotency_key: "tk-receipt-unreadable").update(
+          entry_id: tk_receipt_row["id"], project: tk_receipt_project, attributes: { bill_status: "billed" },
+          authorize: ->(_entry) { }, authorize_replay: tk_receipt_refusing_policy
+        )
+      end.to raise_error(Pundit::NotAuthorizedError)
+    end
+
+    it "refuses a replayed answer that names another company as not found" do
+      allow(tk_receipt_write_client).to receive(:replay_update_entry)
+        .and_return(tk_receipt_row.merge("company_id" => create(:company).id))
+
+      expect do
+        tk_receipt_gateway(idempotency_key: "tk-receipt-other-company").update(
+          entry_id: tk_receipt_row["id"], project: tk_receipt_project, attributes: { bill_status: "billed" },
+          authorize: ->(_entry) { }, authorize_replay: ->(_entry) { }
+        )
+      end.to raise_error(ActiveRecord::RecordNotFound)
+    end
+
+    it "replays a committed update without calling the project block, so an archived project does not refuse it" do
+      allow(tk_receipt_write_client).to receive(:replay_update_entry).and_return(tk_receipt_row)
+      resolved = []
+
+      replayed = tk_receipt_gateway(idempotency_key: "tk-receipt-archived").update(
+        entry_id: tk_receipt_row["id"], requested_project_id: tk_receipt_project.id.to_s,
+        attributes: { bill_status: "billed" }, authorize: tk_receipt_refusing_policy, authorize_replay: ->(_entry) { }
+      ) do |project_id|
+        resolved << project_id
+        raise ActiveRecord::RecordNotFound
+      end
+
+      expect(replayed.id).to eq(tk_receipt_row["id"])
+      expect(resolved).to be_empty
+    end
+
+    it "sends the body and fingerprint a forwarded CLI update that sets only source_metadata sends" do
+      probes = []
+      allow(tk_receipt_write_client).to receive(:replay_update_entry) do |**arguments|
+        probes << arguments
+        raise ActiveRecord::RecordNotFound
+      end
+      forwarded = []
+      allow(tk_receipt_write_client).to receive(:update_entry) do |**arguments|
+        forwarded << arguments
+        tk_receipt_row
+      end
+
+      tk_receipt_gateway(idempotency_key: "tk-receipt-cli-body", actor_kind: "cli").update(
+        entry_id: tk_receipt_row["id"], project: tk_receipt_project,
+        attributes: { source_metadata: { "tool" => "miru-cli-edit" } }, authorize: ->(_entry) { }
+      )
+
+      expect(probes.size).to eq(1)
+      expect(forwarded.size).to eq(1)
+      expect(probes.first.slice(:body, :fingerprint, :entry_id, :generation))
+        .to eq(forwarded.first.slice(:body, :fingerprint, :entry_id, :generation))
+      # The source the request leaves out is filled from the looked-up entry, as forward_update does.
+      expect(probes.first[:body].keys).to include("source", "source_metadata")
+    end
+  end
 end
 
 RSpec.describe Timekeeping::Gateway, committed_data: true do
@@ -6805,6 +7099,8 @@ RSpec.describe Timekeeping::Gateway, "legacy update and delete receipts by idemp
       forwarded = nil
       answer = nil
       write_client = instance_double(Timekeeping::EntryWriteClient)
+      # Timekeeping holds no receipt for the first attempt yet.
+      allow(write_client).to receive(:replay_update_entry).and_raise(ActiveRecord::RecordNotFound)
       allow(write_client).to receive(:update_entry) do |**arguments|
         forwarded = arguments
         answer = cross_owner_entry_answer(entry).merge("duration" => 45.0, "note" => "Cross-owner update",
@@ -7031,6 +7327,8 @@ RSpec.describe Timekeeping::Gateway, "legacy update and delete receipts by idemp
       sent_body = nil
       answer = nil
       write_client = instance_double(Timekeeping::EntryWriteClient)
+      # Timekeeping holds no receipt for the first attempt yet.
+      allow(write_client).to receive(:replay_update_entry).and_raise(ActiveRecord::RecordNotFound)
       allow(write_client).to receive(:update_entry) do |**arguments|
         # The client sends only the fields the writer may forward, in that list's order.
         sent_body = JSON.parse(JSON.generate(Timekeeping::EntryWriteClient.forwarded_fields(
@@ -7108,6 +7406,8 @@ RSpec.describe Timekeeping::Gateway, "legacy update and delete receipts by idemp
       sent_body = nil
       answer = nil
       write_client = instance_double(Timekeeping::EntryWriteClient)
+      # Timekeeping holds no receipt for the first attempt yet.
+      allow(write_client).to receive(:replay_update_entry).and_raise(ActiveRecord::RecordNotFound)
       allow(write_client).to receive(:update_entry) do |**arguments|
         sent_body = JSON.parse(JSON.generate(Timekeeping::EntryWriteClient.forwarded_fields(
                                                arguments.fetch(:body), actor_kind: "cli", operation: :update
