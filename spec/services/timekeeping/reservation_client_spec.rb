@@ -1074,8 +1074,11 @@ RSpec.describe Timekeeping::ReservationClient do
         )
       end
       # A service that admits every requested entry under the company, so the
-      # outcome turns only on the local claim locks.
-      admitting_http = lambda do |_method, _path, body:, **|
+      # outcome turns only on the local claim locks. Each call is recorded, so
+      # a busy admit that still posted would show here.
+      crossing_sent = Queue.new
+      admitting_http = lambda do |_method, path, body:, **|
+        crossing_sent << [path, body["invoice_id"]]
         listed = body["entries"].map { |id| { "entry_id" => id, "company_id" => company.id } }
         TimekeepingContract::Response.new(status: 200, body: { "entries" => listed })
       end
@@ -1130,6 +1133,10 @@ RSpec.describe Timekeeping::ReservationClient do
       expect(results.grep(ActiveRecord::Deadlocked)).to eq([])
       expect(results.map(&:class)).to eq([Invoices::OperationErrors::PrepareRetryable] * 2)
       expect(results.map(&:message)).to eq(%w[claim_lock_busy claim_lock_busy])
+      # Only the two first admits reached the service; both busy admits sent nothing.
+      sent_paths = Array.new(crossing_sent.size) { crossing_sent.pop }
+      expect(sent_paths.map(&:last)).to contain_exactly(sents[0].id, sents[1].id)
+      expect(sent_paths.map(&:first).uniq).to eq(["/v1/companies/#{company.id}/reservations/admit"])
     end
   end
 end
@@ -1509,6 +1516,31 @@ RSpec.describe Timekeeping::ReservationClient, "mark_billed" do
 end
 
 RSpec.describe Timekeeping::ReservationClient, "admit" do
+  let(:admit_path) { "/v1/companies/41/reservations/admit" }
+  let(:no_claims) { instance_double(Invoices::OtherInvoiceClaimCheck, conflicts: []) }
+  let(:sent_paths) { [] }
+
+  def admit_request(entries, generation: 2)
+    Invoices::ReservationRequest.new(
+      company_id: 41, invoice_id: 501, operation_id: SecureRandom.uuid, generation:,
+      disposition: "active", entries:
+    )
+  end
+
+  # A client whose service answers every request with the block's result,
+  # recording each path it was sent to.
+  def client_answering(claim_check: no_claims, &reply)
+    http = lambda do |_method, path, headers:, body:|
+      sent_paths << path
+      reply.call
+    end
+    described_class.new(http:, credential: ->(**) { "token" }, claim_check:)
+  end
+
+  def admit_answer(status, body)
+    TimekeepingContract::Response.new(status:, body:)
+  end
+
   it "admit posts the contract's admit route under a prepare grant and answers prepared when the service confirms every entry under the request's company" do
     sent = []
     http = lambda do |method, path, headers:, body:|
@@ -1520,19 +1552,91 @@ RSpec.describe Timekeeping::ReservationClient, "admit" do
       granted << [company_id, operation]
       "token"
     end
-    no_claims = instance_double(Invoices::OtherInvoiceClaimCheck, conflicts: [])
-    request = Invoices::ReservationRequest.new(
-      company_id: 41, invoice_id: 501, operation_id: SecureRandom.uuid, generation: 1,
-      disposition: "active", entries: [7001]
-    )
 
-    outcome = described_class.new(http:, credential:, claim_check: no_claims).admit(request)
+    outcome = described_class.new(http:, credential:, claim_check: no_claims).admit(admit_request([7001], generation: 1))
 
     expect(outcome.state).to eq("prepared")
     expect(outcome.conflicts).to eq([])
-    expect(sent).to eq([["POST", "/v1/companies/41/reservations/admit",
-                         { "invoice_id" => 501, "generation" => 1, "entries" => [7001] }]])
+    expect(sent).to eq([["POST", admit_path, { "invoice_id" => 501, "generation" => 1, "entries" => [7001] }]])
     expect(granted).to eq([[41, "reservations.prepare"]])
+  end
+
+  it "admit refuses as not_found an entry the service's admit answer lists under another company" do
+    client = client_answering do
+      admit_answer(200, { "entries" => [{ "entry_id" => 7001, "company_id" => 41 },
+                                        { "entry_id" => 7002, "company_id" => 42 }] })
+    end
+
+    outcome = client.admit(admit_request([7001, 7002]))
+
+    # The admit answer is authoritative for each entry's company: an entry it
+    # places under another company must be refused, never admitted.
+    expect(sent_paths).to eq([admit_path])
+    expect(outcome.state).to eq("refused")
+    expect(outcome.conflicts).to eq([{ entry_id: 7002, reason: "not_found" }])
+  end
+
+  it "admit refuses as not_found a requested entry the service's admit answer leaves out, and an entry it adds unasked" do
+    client = client_answering do
+      admit_answer(200, { "entries" => [{ "entry_id" => 7001, "company_id" => 41 },
+                                        { "entry_id" => 7999, "company_id" => 41 }] })
+    end
+
+    outcome = client.admit(admit_request([7001, 7002]))
+
+    # An answer that does not confirm exactly the requested entries under the
+    # request's company gives no evidence the omitted entry is the company's.
+    expect(sent_paths).to eq([admit_path])
+    expect(outcome.state).to eq("refused")
+    expect(outcome.conflicts).to contain_exactly({ entry_id: 7002, reason: "not_found" },
+                                                 { entry_id: 7999, reason: "not_found" })
+  end
+
+  it "admit answers retryable, never prepared, when the admit request cannot reach the service" do
+    client = client_answering { raise Timekeeping::ReservationHttp::Error, "connection refused" }
+
+    outcome = client.admit(admit_request([7001]))
+
+    # A save whose admit got no answer must roll back and may be retried; it
+    # must not be admitted and must not be refused as if the entry were absent.
+    expect(sent_paths).to eq([admit_path])
+    expect(outcome.state).to eq("retryable")
+  end
+
+  it "admit answers retryable when the service refuses the admit as stale_generation or sends a 200 without an entries list" do
+    answers = {
+      "stale generation" => admit_answer(409, { "reason" => "stale_generation" }),
+      "200 without entries" => admit_answer(200, { "state" => "prepared" })
+    }
+
+    states = answers.transform_values do |reply|
+      sent_paths.clear
+      outcome = client_answering { reply }.admit(admit_request([7001]))
+      [sent_paths.dup, outcome.state]
+    end
+
+    # A fenced service and a malformed success are both answers nothing may
+    # treat as an admission.
+    expect(states).to eq(
+      "stale generation" => [[admit_path], "retryable"],
+      "200 without entries" => [[admit_path], "retryable"]
+    )
+  end
+
+  it "admit refuses on_another_invoice an entry another kept invoice claims locally even when the service admits it" do
+    claimed_elsewhere = instance_double(Invoices::OtherInvoiceClaimCheck,
+                                        conflicts: [{ entry_id: 7001, reason: "on_another_invoice" }])
+    client = client_answering(claim_check: claimed_elsewhere) do
+      admit_answer(200, { "entries" => [{ "entry_id" => 7001, "company_id" => 41 }] })
+    end
+
+    outcome = client.admit(admit_request([7001]))
+
+    # The service cannot see claims of live sent invoices, so the local claim
+    # check must still refuse a second invoice taking the same entry.
+    expect(sent_paths).to eq([admit_path])
+    expect(outcome.state).to eq("refused")
+    expect(outcome.conflicts).to eq([{ entry_id: 7001, reason: "on_another_invoice" }])
   end
 end
 
@@ -1553,8 +1657,11 @@ RSpec.describe Timekeeping::ReservationClient, "admit beside a draft's claim che
       )
     end
     # A service that admits every requested entry under the company, so only
-    # the local claim check can refuse.
-    admitting_http = lambda do |_method, _path, body:, **|
+    # the local claim check can refuse. Each call is recorded, so a busy admit
+    # that still posted would show here.
+    beside_draft_sent = Queue.new
+    admitting_http = lambda do |_method, path, body:, **|
+      beside_draft_sent << path
       listed = body["entries"].map { |id| { "entry_id" => id, "company_id" => company.id } }
       TimekeepingContract::Response.new(status: 200, body: { "entries" => listed })
     end
@@ -1582,6 +1689,7 @@ RSpec.describe Timekeeping::ReservationClient, "admit beside a draft's claim che
       expect(busy_admit_thread.join(10)).to be_truthy
       busy = busy_admit_thread.value
       expect([busy.state, busy.reason]).to eq(%w[retryable claim_lock_busy])
+      expect(beside_draft_sent.size).to eq(0)
     ensure
       release_draft << true
     end
@@ -1886,140 +1994,5 @@ RSpec.describe Timekeeping::ReservationClient, "admit through the service" do
       expect(fake.reservations_for(entry_id)).to eq([])
       expect(TimesheetEntry.exists?(entry_id)).to be(false)
     end
-  end
-end
-
-RSpec.describe Timekeeping::ReservationClient do
-  it "admit refuses as not_found an entry the service's admit answer lists under another company" do
-    answer = Struct.new(:status, :body)
-    request = Invoices::ReservationRequest.new(
-      company_id: 41, invoice_id: 501, operation_id: SecureRandom.uuid,
-      generation: 2, disposition: "active", entries: [7001, 7002]
-    )
-    paths = []
-    http = lambda do |_method, path, headers:, body:|
-      paths << path
-      answer.new(200, { "entries" => [{ "entry_id" => 7001, "company_id" => 41 },
-                                       { "entry_id" => 7002, "company_id" => 42 }] })
-    end
-    no_claims = instance_double(Invoices::OtherInvoiceClaimCheck, conflicts: [])
-    client = described_class.new(http:, credential: ->(**) { "token" }, claim_check: no_claims)
-
-    outcome = client.admit(request)
-
-    # The admit answer is authoritative for each entry's company: an entry it
-    # places under another company must be refused, never admitted.
-    expect(paths).to eq(["/v1/companies/41/reservations/admit"])
-    expect(outcome.state).to eq("refused")
-    expect(outcome.conflicts).to eq([{ entry_id: 7002, reason: "not_found" }])
-  end
-end
-
-RSpec.describe Timekeeping::ReservationClient do
-  it "admit refuses as not_found a requested entry the service's admit answer leaves out, and an entry it adds unasked" do
-    answer = Struct.new(:status, :body)
-    request = Invoices::ReservationRequest.new(
-      company_id: 41, invoice_id: 501, operation_id: SecureRandom.uuid,
-      generation: 2, disposition: "active", entries: [7001, 7002]
-    )
-    paths = []
-    http = lambda do |_method, path, headers:, body:|
-      paths << path
-      answer.new(200, { "entries" => [{ "entry_id" => 7001, "company_id" => 41 },
-                                       { "entry_id" => 7999, "company_id" => 41 }] })
-    end
-    no_claims = instance_double(Invoices::OtherInvoiceClaimCheck, conflicts: [])
-    client = described_class.new(http:, credential: ->(**) { "token" }, claim_check: no_claims)
-
-    outcome = client.admit(request)
-
-    # An answer that does not confirm exactly the requested entries under the
-    # request's company gives no evidence the omitted entry is the company's.
-    expect(paths).to eq(["/v1/companies/41/reservations/admit"])
-    expect(outcome.state).to eq("refused")
-    expect(outcome.conflicts).to contain_exactly({ entry_id: 7002, reason: "not_found" },
-                                                 { entry_id: 7999, reason: "not_found" })
-  end
-end
-
-RSpec.describe Timekeeping::ReservationClient do
-  it "admit answers retryable, never prepared, when the admit request cannot reach the service" do
-    request = Invoices::ReservationRequest.new(
-      company_id: 41, invoice_id: 501, operation_id: SecureRandom.uuid,
-      generation: 2, disposition: "active", entries: [7001]
-    )
-    paths = []
-    http = lambda do |_method, path, headers:, body:|
-      paths << path
-      raise Timekeeping::ReservationHttp::Error, "connection refused"
-    end
-    no_claims = instance_double(Invoices::OtherInvoiceClaimCheck, conflicts: [])
-    client = described_class.new(http:, credential: ->(**) { "token" }, claim_check: no_claims)
-
-    outcome = client.admit(request)
-
-    # A save whose admit got no answer must roll back and may be retried; it
-    # must not be admitted and must not be refused as if the entry were absent.
-    expect(paths).to eq(["/v1/companies/41/reservations/admit"])
-    expect(outcome.state).to eq("retryable")
-  end
-end
-
-RSpec.describe Timekeeping::ReservationClient do
-  it "admit answers retryable when the service refuses the admit as stale_generation or sends a 200 without an entries list" do
-    answer = Struct.new(:status, :body)
-    request = Invoices::ReservationRequest.new(
-      company_id: 41, invoice_id: 501, operation_id: SecureRandom.uuid,
-      generation: 2, disposition: "active", entries: [7001]
-    )
-    no_claims = instance_double(Invoices::OtherInvoiceClaimCheck, conflicts: [])
-    answers = {
-      "stale generation" => answer.new(409, { "reason" => "stale_generation" }),
-      "200 without entries" => answer.new(200, { "state" => "prepared" })
-    }
-
-    states = answers.transform_values do |reply|
-      paths = []
-      http = lambda do |_method, path, headers:, body:|
-        paths << path
-        reply
-      end
-      outcome = described_class.new(http:, credential: ->(**) { "token" }, claim_check: no_claims).admit(request)
-      [paths, outcome.state]
-    end
-
-    # A fenced service and a malformed success are both answers nothing may
-    # treat as an admission.
-    expect(states).to eq(
-      "stale generation" => [["/v1/companies/41/reservations/admit"], "retryable"],
-      "200 without entries" => [["/v1/companies/41/reservations/admit"], "retryable"]
-    )
-  end
-end
-
-RSpec.describe Timekeeping::ReservationClient do
-  it "admit refuses on_another_invoice an entry another kept invoice claims locally even when the service admits it" do
-    answer = Struct.new(:status, :body)
-    request = Invoices::ReservationRequest.new(
-      company_id: 41, invoice_id: 501, operation_id: SecureRandom.uuid,
-      generation: 2, disposition: "active", entries: [7001]
-    )
-    paths = []
-    http = lambda do |_method, path, headers:, body:|
-      paths << path
-      answer.new(200, { "entries" => [{ "entry_id" => 7001, "company_id" => 41 }] })
-    end
-    claimed_elsewhere = Class.new do
-      def conflicts(_request) = [{ entry_id: 7001, reason: "on_another_invoice" }]
-    end.new
-    client = described_class.new(http:, credential: ->(**) { "token" }, claim_check: claimed_elsewhere)
-
-    outcome = client.admit(request)
-
-    # The service cannot see claims of live sent invoices, so the local claim
-    # check must still refuse a second invoice taking the same entry.
-    expect(paths).to eq(["/v1/companies/41/reservations/admit"])
-    expect(outcome.state).to eq("refused")
-    expect(outcome.conflicts).to eq([{ entry_id: 7001, reason: "on_another_invoice" }])
   end
 end

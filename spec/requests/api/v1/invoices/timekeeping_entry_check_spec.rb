@@ -53,107 +53,74 @@ RSpec.describe "Api::V1::Invoices#create entry check under the timekeeping owner
     expect(unprojected_fake.entry_locked?(entry_id)).to be(true)
   end
 
-  context "more tests 2", type: :request, committed_data: true do
-    let(:sent_admit_foreign_company) { create(:company) }
-    let(:sent_admit_foreign_user) { create(:user, current_workspace_id: sent_admit_foreign_company.id) }
-    let(:sent_admit_foreign_project) do
-      create(:project, client: create(:client, company: sent_admit_foreign_company), billable: true)
+  context "when a sent invoice under the timekeeping owner gains an entry the paused relay has not projected" do
+    let(:sent_admit_path) { "/v1/companies/#{unprojected_company.id}/reservations/admit" }
+    let(:sent_admit_other_company) { create(:company) }
+    let(:sent_admit_other_user) { create(:user, current_workspace_id: sent_admit_other_company.id) }
+    let(:sent_admit_other_project) do
+      create(:project, client: create(:client, company: sent_admit_other_company), billable: true)
     end
 
-    it "a sent invoice PATCHed with another company's unprojected entry is refused by the service's admit answer with nothing changed" do
-      create(:employment, company: sent_admit_foreign_company, user: sent_admit_foreign_user)
-      invoice = create(:invoice, company: unprojected_company, client: unprojected_client, status: "sent")
+    before do
       TimekeepingOwnership.current.update!(owner: "timekeeping", handoff_step: nil)
       unprojected_fake.generation = TimekeepingOwnership.current.generation
       allow(Timekeeping::ReservationHttp).to receive(:new)
         .and_return(TimekeepingContract::FakeClient.new(timekeeping: unprojected_fake, relay: nil))
-      foreign_id = TimesheetEntry.maximum(:id).to_i + 8_000
-      unprojected_fake.add_entry(company_id: sent_admit_foreign_company.id, user_id: sent_admit_foreign_user.id,
-                                 project_id: sent_admit_foreign_project.id, id: foreign_id)
-      expect(TimesheetEntry.exists?(foreign_id)).to be(false)
-      lines_before = InvoiceLineItem.where(invoice_id: invoice.id).order(:id).pluck(:id, :timesheet_entry_id)
-
-      expect do
-        send_request :patch, api_v1_invoice_path(invoice), params: {
-          invoice: {
-            invoice_line_items_attributes: [
-              { name: "Foreign", description: "sent", date: Date.current.iso8601, rate: 100, quantity: 60,
-                timesheet_entry_id: foreign_id }
-            ]
-          }
-        }, headers: auth_headers(unprojected_admin)
-      end.to not_change(InvoiceLineItem, :count)
-        .and not_change(InvoiceLineItemTimeEntry, :count)
-
-      expect(response).to have_http_status(422)
-      expect(InvoiceLineItem.where(invoice_id: invoice.id).order(:id).pluck(:id, :timesheet_entry_id)).to eq(lines_before)
-      expect(unprojected_fake.reservations_for(foreign_id)).to eq([])
-      expect(unprojected_fake.entry_locked?(foreign_id)).to be(false)
-      # The company check on a sent invoice must come from Timekeeping's own answer, sent under the invoice's company.
-      admit_paths = unprojected_fake.requests.pluck(:path).grep(%r{/reservations/admit\z})
-      expect(admit_paths).to eq(["/v1/companies/#{unprojected_company.id}/reservations/admit"])
     end
-  end
 
-  context "more tests 3", type: :request, committed_data: true do
+    # An entry that exists only in Timekeeping, as one logged while the relay is paused.
+    def sent_admit_entry(id, company:, user:, project:)
+      unprojected_fake.add_entry(company_id: company.id, user_id: user.id, project_id: project.id, id:)
+      expect(TimesheetEntry.exists?(id)).to be(false)
+      id
+    end
+
+    def sent_admit_foreign_entry(id)
+      create(:employment, company: sent_admit_other_company, user: sent_admit_other_user)
+      sent_admit_entry(id, company: sent_admit_other_company, user: sent_admit_other_user,
+                           project: sent_admit_other_project)
+    end
+
+    def sent_admit_line(entry_id)
+      { name: "Paused", description: "sent", date: Date.current.iso8601, rate: 100, quantity: 60,
+        timesheet_entry_id: entry_id }
+    end
+
+    def sent_admit_paths
+      unprojected_fake.requests.pluck(:path).grep(%r{/reservations/admit\z})
+    end
+
     # "The Timekeeping reservations contract has an admit route, and a test shows that adding an entry Timekeeping
     # holds but the projection lacks to a sent invoice, while the relay is paused, saves and is admitted by the service."
-    it "saves a sent invoice line for an entry only Timekeeping holds, admitted by the service with nothing reserved" do
-      invoice = create(:invoice, company: unprojected_company, client: unprojected_client, status: "sent",
-                                 invoice_number: "INV-SENT-ADMIT-001")
-      TimekeepingOwnership.current.update!(owner: "timekeeping", handoff_step: nil)
-      unprojected_fake.generation = TimekeepingOwnership.current.generation
-      allow(Timekeeping::ReservationHttp).to receive(:new)
-        .and_return(TimekeepingContract::FakeClient.new(timekeeping: unprojected_fake, relay: nil))
-      entry_id = TimesheetEntry.maximum(:id).to_i + 1_500
-      unprojected_fake.add_entry(company_id: unprojected_company.id, user_id: unprojected_admin.id,
-                                 project_id: unprojected_project.id, id: entry_id)
-      expect(TimesheetEntry.exists?(entry_id)).to be(false)
+    it "saves the sent invoice line, admitted by the service with nothing reserved, and the invoice stays sent" do
+      sent = create(:invoice, company: unprojected_company, client: unprojected_client, status: :sent)
+      entry_id = sent_admit_entry(TimesheetEntry.maximum(:id).to_i + 1_500, company: unprojected_company,
+                                                                          user: unprojected_admin,
+                                                                          project: unprojected_project)
 
-      send_request :patch, api_v1_invoice_path(invoice), params: {
+      send_request :patch, api_v1_invoice_path(sent), params: {
         invoice: {
-          invoice_line_items_attributes: [
-            { name: "Paused", description: "sent", date: Date.current.iso8601, rate: 100, quantity: 60,
-              timesheet_entry_id: entry_id }
-          ]
+          client_id: unprojected_client.id, invoice_number: sent.invoice_number, issue_date: sent.issue_date.iso8601,
+          due_date: sent.due_date.iso8601, status: "sent", currency: unprojected_company.base_currency,
+          invoice_line_items_attributes: [sent_admit_line(entry_id)]
         }
       }, headers: auth_headers(unprojected_admin)
 
       expect(response).to have_http_status(:ok), response.body
-      expect(InvoiceLineItem.where(invoice_id: invoice.id).pluck(:timesheet_entry_id)).to eq([entry_id])
-      admit_path = "/v1/companies/#{unprojected_company.id}/reservations/admit"
-      expect(unprojected_fake.requests.pluck(:path)).to include(admit_path)
+      expect(sent.reload.status).to eq("sent")
+      expect(InvoiceLineItem.where(invoice_id: sent.id).pluck(:timesheet_entry_id)).to eq([entry_id])
+      expect(sent_admit_paths).to eq([sent_admit_path])
       # Admit is a check only: the service keeps no reservation and does not lock the entry for it.
       expect(unprojected_fake.reservations_for(entry_id)).to eq([])
       expect(unprojected_fake.entry_locked?(entry_id)).to be(false)
       expect(TimesheetEntry.exists?(entry_id)).to be(false)
     end
-  end
 
-  context "more tests 4", type: :request, committed_data: true do
-    it "refuses a sent invoice line for another company's unprojected entry through the service admit, twice alike, with nothing written" do
-      other_company = create(:company)
-      other_user = create(:user, current_workspace_id: other_company.id)
-      create(:employment, company: other_company, user: other_user)
-      other_project = create(:project, client: create(:client, company: other_company), billable: true)
-      invoice = create(:invoice, company: unprojected_company, client: unprojected_client, status: "sent",
-                                 invoice_number: "INV-SENT-ADMIT-FOREIGN-001")
-      TimekeepingOwnership.current.update!(owner: "timekeeping", handoff_step: nil)
-      unprojected_fake.generation = TimekeepingOwnership.current.generation
-      allow(Timekeeping::ReservationHttp).to receive(:new)
-        .and_return(TimekeepingContract::FakeClient.new(timekeeping: unprojected_fake, relay: nil))
-      foreign_id = TimesheetEntry.maximum(:id).to_i + 1_700
-      unprojected_fake.add_entry(company_id: other_company.id, user_id: other_user.id, project_id: other_project.id,
-                                 id: foreign_id)
-      expect(TimesheetEntry.exists?(foreign_id)).to be(false)
-      params = {
-        invoice: {
-          invoice_line_items_attributes: [
-            { name: "Foreign", description: "sent", date: Date.current.iso8601, rate: 100, quantity: 60,
-              timesheet_entry_id: foreign_id }
-          ]
-        }
-      }
+    it "refuses another company's entry through the service admit, twice alike, under the invoice's own company, with nothing changed" do
+      invoice = create(:invoice, company: unprojected_company, client: unprojected_client, status: "sent")
+      foreign_id = sent_admit_foreign_entry(TimesheetEntry.maximum(:id).to_i + 1_700)
+      lines_before = InvoiceLineItem.where(invoice_id: invoice.id).order(:id).pluck(:id, :timesheet_entry_id)
+      params = { invoice: { invoice_line_items_attributes: [sent_admit_line(foreign_id)] } }
 
       answers = []
       expect do
@@ -167,161 +134,55 @@ RSpec.describe "Api::V1::Invoices#create entry check under the timekeeping owner
 
       expect(answers.map(&:first)).to all(eq(422))
       expect(answers.uniq.size).to eq(1)
-      # The refusal comes from Timekeeping's admit answer, which a retry repeats without storing anything.
-      admit_path = "/v1/companies/#{unprojected_company.id}/reservations/admit"
-      expect(unprojected_fake.requests.pluck(:path).count(admit_path)).to eq(2)
-      expect(unprojected_fake.reservations_for(foreign_id)).to eq([])
-      expect(unprojected_fake.entry_locked?(foreign_id)).to be(false)
-    end
-  end
-
-  context "more tests 5", type: :request, committed_data: true do
-    it "a sent invoice under the timekeeping owner refuses another company's unprojected entry through the service admit, under its own company, with nothing changed" do
-      other_company = create(:company)
-      other_user = create(:user, current_workspace_id: other_company.id)
-      create(:employment, company: other_company, user: other_user)
-      other_project = create(:project, client: create(:client, company: other_company), billable: true)
-      invoice = create(:invoice, company: unprojected_company, client: unprojected_client, status: "sent")
-      line_ids_before = InvoiceLineItem.where(invoice_id: invoice.id).order(:id).pluck(:id)
-
-      TimekeepingOwnership.current.update!(owner: "timekeeping", handoff_step: nil)
-      unprojected_fake.generation = TimekeepingOwnership.current.generation
-      allow(Timekeeping::ReservationHttp).to receive(:new)
-        .and_return(TimekeepingContract::FakeClient.new(timekeeping: unprojected_fake, relay: nil))
-      # The other company's entry exists only in Timekeeping, as one logged while the relay is paused.
-      foreign_id = TimesheetEntry.maximum(:id).to_i + 7_100
-      unprojected_fake.add_entry(company_id: other_company.id, user_id: other_user.id,
-                                 project_id: other_project.id, id: foreign_id)
-      expect(TimesheetEntry.exists?(foreign_id)).to be(false)
-
-      expect do
-        send_request :patch, api_v1_invoice_path(invoice), params: {
-          invoice: {
-            invoice_line_items_attributes: [
-              { name: "Foreign", description: "paused", date: Date.current.iso8601, rate: 100, quantity: 60,
-                timesheet_entry_id: foreign_id }
-            ]
-          }
-        }, headers: auth_headers(unprojected_admin)
-      end.to not_change(InvoiceLineItem, :count)
-        .and not_change(InvoiceLineItemTimeEntry, :count)
-
-      expect(response).to have_http_status(:unprocessable_entity)
       expect(response.body).to include("not found")
       expect(response.body).not_to include(foreign_id.to_s)
-      expect(InvoiceLineItem.where(invoice_id: invoice.id).order(:id).pluck(:id)).to eq(line_ids_before)
+      expect(InvoiceLineItem.where(invoice_id: invoice.id).order(:id).pluck(:id, :timesheet_entry_id)).to eq(lines_before)
       expect(unprojected_fake.reservations_for(foreign_id)).to eq([])
       expect(unprojected_fake.entry_locked?(foreign_id)).to be(false)
-      # The service, not the paused projection, decides whose entry it is: the sent invoice's admit goes to
-      # Timekeeping, and only ever under the invoice's own company.
-      admit_paths = unprojected_fake.requests.pluck(:path).grep(%r{/reservations/admit\z})
-      expect(admit_paths).to eq(["/v1/companies/#{unprojected_company.id}/reservations/admit"])
-      expect(unprojected_fake.requests.pluck(:path).grep(%r{/companies/#{other_company.id}/})).to be_empty
+      # The service, not the paused projection, decides whose entry it is: each retry asks Timekeeping again,
+      # and only ever under the invoice's own company.
+      expect(sent_admit_paths).to eq([sent_admit_path] * 2)
+      expect(unprojected_fake.requests.pluck(:path).grep(%r{/companies/#{sent_admit_other_company.id}/})).to be_empty
     end
-  end
 
-  context "more tests 6", type: :request, committed_data: true do
-    it "a sent invoice under the timekeeping owner saves its own company's unprojected entry but keeps nothing when the same save also names another company's entry" do
-      other_company = create(:company)
-      other_user = create(:user, current_workspace_id: other_company.id)
-      create(:employment, company: other_company, user: other_user)
-      other_project = create(:project, client: create(:client, company: other_company), billable: true)
+    it "keeps nothing when one save names both its own company's entry and another company's, and saves its own entry alone" do
       mixed_invoice = create(:invoice, company: unprojected_company, client: unprojected_client, status: "sent")
       own_invoice = create(:invoice, company: unprojected_company, client: unprojected_client, status: "sent")
-
-      TimekeepingOwnership.current.update!(owner: "timekeeping", handoff_step: nil)
-      unprojected_fake.generation = TimekeepingOwnership.current.generation
-      allow(Timekeeping::ReservationHttp).to receive(:new)
-        .and_return(TimekeepingContract::FakeClient.new(timekeeping: unprojected_fake, relay: nil))
-      own_id = TimesheetEntry.maximum(:id).to_i + 7_200
-      foreign_id = own_id + 1
-      unprojected_fake.add_entry(company_id: unprojected_company.id, user_id: unprojected_admin.id,
-                                 project_id: unprojected_project.id, id: own_id)
-      unprojected_fake.add_entry(company_id: other_company.id, user_id: other_user.id,
-                                 project_id: other_project.id, id: foreign_id)
-
-      line = ->(entry_id) { { name: "Paused", description: "AC5", date: Date.current.iso8601, rate: 100, quantity: 60,
-                              timesheet_entry_id: entry_id } }
+      own_id = sent_admit_entry(TimesheetEntry.maximum(:id).to_i + 7_200, company: unprojected_company,
+                                                                         user: unprojected_admin,
+                                                                         project: unprojected_project)
+      foreign_id = sent_admit_foreign_entry(own_id + 1)
 
       # One save naming both entries is refused whole: the company's own entry is not kept beside the foreign one.
       send_request :patch, api_v1_invoice_path(mixed_invoice), params: {
-        invoice: { invoice_line_items_attributes: [line.call(own_id), line.call(foreign_id)] }
+        invoice: { invoice_line_items_attributes: [sent_admit_line(own_id), sent_admit_line(foreign_id)] }
       }, headers: auth_headers(unprojected_admin)
       expect(response).to have_http_status(:unprocessable_entity)
       expect(InvoiceLineItem.where(invoice_id: mixed_invoice.id, timesheet_entry_id: [own_id, foreign_id])).to be_empty
 
-      # "The Timekeeping reservations contract has an admit route, and a test shows that adding an entry Timekeeping
-      # holds but the projection lacks to a sent invoice, while the relay is paused, saves and is admitted by the service."
       send_request :patch, api_v1_invoice_path(own_invoice), params: {
-        invoice: { invoice_line_items_attributes: [line.call(own_id)] }
+        invoice: { invoice_line_items_attributes: [sent_admit_line(own_id)] }
       }, headers: auth_headers(unprojected_admin)
       expect(response).to have_http_status(:ok), response.body
       expect(InvoiceLineItem.where(invoice_id: own_invoice.id).pluck(:timesheet_entry_id)).to include(own_id)
       expect(TimesheetEntry.exists?(own_id)).to be(false)
-      expect(unprojected_fake.requests.pluck(:path))
-        .to include("/v1/companies/#{unprojected_company.id}/reservations/admit")
+      expect(sent_admit_paths).to include(sent_admit_path)
       expect(InvoiceLineItem.where(timesheet_entry_id: foreign_id)).to be_empty
       expect(unprojected_fake.reservations_for(foreign_id)).to eq([])
     end
-  end
 
-  context "more tests 7", type: :request, committed_data: true do
-    it "under the timekeeping owner a sent invoice saves a new line naming an entry the projection lacks, and the service admits it" do
-      sent = create(:invoice, company: unprojected_company, client: unprojected_client, status: :sent)
-      TimekeepingOwnership.current.update!(owner: "timekeeping", handoff_step: nil)
-      unprojected_fake.generation = TimekeepingOwnership.current.generation
-      allow(Timekeeping::ReservationHttp).to receive(:new)
-        .and_return(TimekeepingContract::FakeClient.new(timekeeping: unprojected_fake, relay: nil))
-      entry_id = TimesheetEntry.maximum(:id).to_i + 1_500
-      unprojected_fake.add_entry(company_id: unprojected_company.id, user_id: unprojected_admin.id,
-                                 project_id: unprojected_project.id, id: entry_id)
-      # The paused relay has not copied the entry into the projection.
-      expect(TimesheetEntry.exists?(entry_id)).to be(false)
-
-      send_request :patch, api_v1_invoice_path(sent), params: {
-        invoice: {
-          client_id: unprojected_client.id, invoice_number: sent.invoice_number, issue_date: sent.issue_date.iso8601,
-          due_date: sent.due_date.iso8601, status: "sent", currency: unprojected_company.base_currency,
-          invoice_line_items_attributes: [
-            { name: "Paused sent", description: "admit", date: Date.current.iso8601, rate: 100, quantity: 60,
-              timesheet_entry_id: entry_id }
-          ]
-        }
-      }, headers: auth_headers(unprojected_admin)
-
-      # "The Timekeeping reservations contract has an admit route, and a test shows that adding an entry Timekeeping holds but the projection lacks to a sent invoice, while the relay is paused, saves and is admitted by the service."
-      expect(response).to have_http_status(:ok), response.body
-      expect(sent.reload.status).to eq("sent")
-      expect(InvoiceLineItem.where(invoice_id: sent.id).pluck(:timesheet_entry_id)).to eq([entry_id])
-      admit_paths = unprojected_fake.requests.pluck(:path).grep(%r{/reservations/admit\z})
-      expect(admit_paths).to eq(["/v1/companies/#{unprojected_company.id}/reservations/admit"])
-      expect(TimesheetEntry.exists?(entry_id)).to be(false)
-    end
-  end
-
-  context "when a sent invoice names an unprojected entry another invoice holds committed" do
-    it "refuses the line through the service admit with nothing changed" do
+    it "refuses an entry another invoice holds committed through the service admit with nothing changed" do
       holder = create(:invoice, company: unprojected_company, client: unprojected_client, status: "sent")
       invoice = create(:invoice, company: unprojected_company, client: unprojected_client, status: "sent")
-      TimekeepingOwnership.current.update!(owner: "timekeeping", handoff_step: nil)
-      unprojected_fake.generation = TimekeepingOwnership.current.generation
-      allow(Timekeeping::ReservationHttp).to receive(:new)
-        .and_return(TimekeepingContract::FakeClient.new(timekeeping: unprojected_fake, relay: nil))
-      entry_id = TimesheetEntry.maximum(:id).to_i + 7_300
-      unprojected_fake.add_entry(company_id: unprojected_company.id, user_id: unprojected_admin.id,
-                                 project_id: unprojected_project.id, id: entry_id)
+      entry_id = sent_admit_entry(TimesheetEntry.maximum(:id).to_i + 7_300, company: unprojected_company,
+                                                                           user: unprojected_admin,
+                                                                           project: unprojected_project)
       unprojected_fake.add_reservation(entry_id:, invoice_id: holder.id, state: "committed", disposition: "active")
-      expect(TimesheetEntry.exists?(entry_id)).to be(false)
       reservations_before = unprojected_fake.reservations_for(entry_id)
 
       expect do
         send_request :patch, api_v1_invoice_path(invoice), params: {
-          invoice: {
-            invoice_line_items_attributes: [
-              { name: "Taken", description: "sent", date: Date.current.iso8601, rate: 100, quantity: 60,
-                timesheet_entry_id: entry_id }
-            ]
-          }
+          invoice: { invoice_line_items_attributes: [sent_admit_line(entry_id)] }
         }, headers: auth_headers(unprojected_admin)
       end.to not_change(InvoiceLineItem, :count)
         .and not_change(InvoiceLineItemTimeEntry, :count)
@@ -329,8 +190,7 @@ RSpec.describe "Api::V1::Invoices#create entry check under the timekeeping owner
       expect(response).to have_http_status(:unprocessable_content)
       expect(InvoiceLineItem.where(invoice_id: invoice.id, timesheet_entry_id: entry_id)).to be_empty
       expect(unprojected_fake.reservations_for(entry_id)).to eq(reservations_before)
-      admit_paths = unprojected_fake.requests.pluck(:path).grep(%r{/reservations/admit\z})
-      expect(admit_paths).to eq(["/v1/companies/#{unprojected_company.id}/reservations/admit"])
+      expect(sent_admit_paths).to eq([sent_admit_path])
     end
   end
 end
