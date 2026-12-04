@@ -3329,8 +3329,11 @@ RSpec.describe "Api::V1::TimesheetEntry gateway forwarded client Idempotency-Key
     # A key derived from the request id would differ on every re-send and store a second entry.
     it "forwards a create with no Idempotency-Key under its held pending key, not one derived from its request id" do
       held_keys = []
-      allow(Timekeeping::PendingCreateKeys).to receive(:claim).and_wrap_original do |claim, **arguments|
-        claim.call(**arguments).tap { |key| held_keys << key }
+      allow(Timekeeping::PendingCreateKeys).to receive(:with_key).and_wrap_original do |with_key, **arguments, &block|
+        with_key.call(**arguments) do |key|
+          held_keys << key
+          block.call(key)
+        end
       end
 
       send_request :post, api_v1_timesheet_entry_index_path, params: {

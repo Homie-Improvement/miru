@@ -119,9 +119,9 @@ RSpec.describe "Api::V1::Cli::TimesheetEntries legacy replay by Idempotency-Key"
     # key; a refused try stores no receipt, so its re-send is evaluated again.
     it "keeps the held key of a keyless create the store refuses after the claim" do
       claims = 0
-      allow(Timekeeping::PendingCreateKeys).to receive(:claim).and_wrap_original do |original, **args|
+      allow(Timekeeping::PendingCreateKeys).to receive(:with_key).and_wrap_original do |original, **args, &block|
         claims += 1
-        original.call(**args)
+        original.call(**args, &block)
       end
 
       send_request :post, api_v1_cli_timesheet_entries_path,

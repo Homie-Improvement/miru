@@ -1302,7 +1302,6 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_05_000000) do
     t.bigint "company_id", null: false
     t.string "slot_digest", null: false
     t.string "key", null: false
-    t.boolean "in_flight", default: true, null: false
     t.datetime "created_at", null: false
     t.index ["slot_digest", "key"], name: "index_timekeeping_pending_create_keys_on_slot_digest_and_key", unique: true
   end
