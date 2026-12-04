@@ -13,6 +13,27 @@ RSpec.describe TimekeepingDemo::Supervisor do
     true
   end
 
+  # A spec whose argv stands in for `docker run`, with the container name the
+  # plan gives it.
+  def demo_supervisor_container_spec(name, argv)
+    TimekeepingDemo::ProcessSpec.new(name:, app: name.split("_").first.to_sym, container: "timekeeping-demo-#{name}",
+                                     argv:, env: { "PATH" => ENV.fetch("PATH") })
+  end
+
+  # Records every docker subcommand instead of running Docker.
+  def demo_supervisor_recording_docker(calls)
+    lambda do |*args, **|
+      calls << args.flatten.map(&:to_s)
+      true
+    end
+  end
+
+  # Ruby source for a docker runner that runs nothing, for the launcher
+  # processes these specs spawn.
+  def demo_supervisor_no_docker
+    "->(*) { true }"
+  end
+
   it "stops a process its leader forked even after that leader has exited" do
     Dir.mktmpdir("timekeeping-demo-supervisor") do |dir|
       child_pid_file = File.join(dir, "child.pid")
@@ -22,11 +43,11 @@ RSpec.describe TimekeepingDemo::Supervisor do
         echo $! > #{child_pid_file}
         exit 3
       SH
-      spec = TimekeepingDemo::ProcessSpec.new(name: "monolith_leader", app: :monolith, argv: ["sh", "-c", script],
-                                              chdir: dir, env: { "PATH" => ENV.fetch("PATH") })
+      spec = demo_supervisor_container_spec("monolith_leader", ["sh", "-c", script])
 
       expect do
-        described_class.new(output: StringIO.new).run([spec], stop_signals: [])
+        described_class.new(output: StringIO.new, docker: demo_supervisor_recording_docker([]))
+                       .run([spec], stop_signals: [])
       end.to raise_error(TimekeepingDemo::Supervisor::ProcessFailed, /monolith_leader exited/)
 
       child_pid = Integer(File.read(child_pid_file).strip, 10)
@@ -61,13 +82,6 @@ RSpec.describe TimekeepingDemo::Supervisor do
     Integer(File.read(path).strip, 10)
   end
 
-  def demo_supervisor_group_alive?(group)
-    Process.kill(0, -group)
-    true
-  rescue Errno::ESRCH
-    false
-  end
-
   it "stops every process group, including a child that ignores TERM, when the launcher receives TERM" do
     Dir.mktmpdir("timekeeping-demo-supervisor") do |dir|
       child_pid_file = File.join(dir, "child.pid")
@@ -78,11 +92,13 @@ RSpec.describe TimekeepingDemo::Supervisor do
         wait
       SH
       code = <<~RUBY
-        spec = TimekeepingDemo::ProcessSpec.new(name: "monolith_leader", app: :monolith, argv: ["sh", "-c", ARGV[0]],
-                                                chdir: ARGV[1], env: { "PATH" => ENV.fetch("PATH") })
-        TimekeepingDemo::Supervisor.new(output: StringIO.new).run([spec], stop_signals: %w[TERM])
+        spec = TimekeepingDemo::ProcessSpec.new(name: "monolith_leader", app: :monolith,
+                                                container: "timekeeping-demo-monolith_leader",
+                                                argv: ["sh", "-c", ARGV[0]], env: { "PATH" => ENV.fetch("PATH") })
+        TimekeepingDemo::Supervisor.new(output: StringIO.new, docker: #{demo_supervisor_no_docker})
+                                   .run([spec], stop_signals: %w[TERM])
       RUBY
-      launcher = spawn_demo_supervisor_launcher(code, script, dir)
+      launcher = spawn_demo_supervisor_launcher(code, script)
       begin
         child_pid = wait_for_demo_supervisor_file(child_pid_file)
         Process.kill("TERM", launcher)
@@ -97,25 +113,28 @@ RSpec.describe TimekeepingDemo::Supervisor do
     end
   end
 
-  it "stops a running db:prepare when the launcher receives TERM during preparation" do
+  it "stops a running prepare container when the launcher receives TERM during preparation" do
     Dir.mktmpdir("timekeeping-demo-supervisor") do |dir|
       prepare_pid_file = File.join(dir, "prepare.pid")
-      # Stands in for bin/rails db:prepare: records its pid and keeps running.
-      FileUtils.mkdir_p(File.join(dir, "bin"))
-      File.write(File.join(dir, "bin", "rails"), "#!/bin/sh\necho $$ > #{prepare_pid_file}\nwhile :; do sleep 1; done\n")
-      File.chmod(0o755, File.join(dir, "bin", "rails"))
+      calls_file = File.join(dir, "docker_calls")
+      # Stands in for `docker run ... bin/rails db:prepare`: records its pid and keeps running.
+      prepare_script = "echo $$ > #{prepare_pid_file}; while :; do sleep 1; done"
       code = <<~RUBY
-        spec = TimekeepingDemo::ProcessSpec.new(name: "monolith_web", app: :monolith, argv: [],
-                                                chdir: ARGV[0], env: { "PATH" => ENV.fetch("PATH") })
-        TimekeepingDemo::Supervisor.new(output: StringIO.new).prepare([spec])
+        spec = TimekeepingDemo::ProcessSpec.new(name: "monolith_prepare", app: :monolith,
+                                                container: "timekeeping-demo-monolith_prepare",
+                                                argv: ["sh", "-c", ARGV[0]], env: { "PATH" => ENV.fetch("PATH") })
+        docker = ->(*args) { File.open(ARGV[1], "a") { |file| file.puts(args.join(" ")) } }
+        TimekeepingDemo::Supervisor.new(output: StringIO.new, docker:).prepare([spec])
       RUBY
-      launcher = spawn_demo_supervisor_launcher(code, dir)
+      launcher = spawn_demo_supervisor_launcher(code, prepare_script, calls_file)
       begin
         prepare_pid = wait_for_demo_supervisor_file(prepare_pid_file)
         Process.kill("TERM", launcher)
         Process.wait(launcher)
 
         expect(demo_supervisor_process_ended?(prepare_pid)).to be(true)
+        expect(File.read(calls_file).lines.map(&:chomp))
+          .to include("stop -t #{described_class::STOP_GRACE_SECONDS} timekeeping-demo-monolith_prepare")
       ensure
         kill_demo_supervisor_leftover(launcher)
         kill_demo_supervisor_leftover(prepare_pid)
@@ -123,149 +142,209 @@ RSpec.describe TimekeepingDemo::Supervisor do
     end
   end
 
-  it "run appends and flushes each group id to groups_path before the next spawn" do
-    Dir.mktmpdir("timekeeping-demo-groups") do |dir|
-      groups_path = File.join(dir, "process_groups")
+  it "run appends and flushes each container name to containers_path before the next spawn" do
+    Dir.mktmpdir("timekeeping-demo-containers") do |dir|
+      containers_path = File.join(dir, "containers")
       sleeper = ["sh", "-c", "while :; do sleep 1; done"]
       specs = [
-        TimekeepingDemo::ProcessSpec.new(name: "monolith_web", app: :monolith, argv: sleeper,
-                                         chdir: dir, env: { "PATH" => ENV.fetch("PATH") }),
-        TimekeepingDemo::ProcessSpec.new(name: "monolith_worker", app: :monolith, argv: sleeper,
-                                         chdir: dir, env: { "PATH" => ENV.fetch("PATH") }),
+        demo_supervisor_container_spec("monolith_web", sleeper),
+        demo_supervisor_container_spec("monolith_worker", sleeper),
         # Exits at once, so run raises ProcessFailed and stops the other two.
-        TimekeepingDemo::ProcessSpec.new(name: "timekeeping_web", app: :timekeeping, argv: ["sh", "-c", "exit 0"],
-                                         chdir: dir, env: { "PATH" => ENV.fetch("PATH") })
+        demo_supervisor_container_spec("timekeeping_web", ["sh", "-c", "exit 0"])
       ]
       seen_at_spawn = []
-      spawned = []
       allow(Process).to receive(:spawn).and_wrap_original do |original, *args, **kwargs|
-        seen_at_spawn << (File.exist?(groups_path) ? File.read(groups_path) : "")
-        original.call(*args, **kwargs).tap { |pid| spawned << pid }
+        seen_at_spawn << File.read(containers_path)
+        original.call(*args, **kwargs)
       end
 
-      # "Right after each spawn in `prepare` and `run`, it appends the group id on its own line and flushes it."
       expect do
-        described_class.new(output: StringIO.new, groups_path:).run(specs, stop_signals: [])
+        described_class.new(output: StringIO.new, containers_path:, docker: demo_supervisor_recording_docker([]))
+                       .run(specs, stop_signals: [])
       end.to raise_error(TimekeepingDemo::Supervisor::ProcessFailed)
 
-      expect(seen_at_spawn).to eq(["", "#{spawned[0]}\n", "#{spawned[0]}\n#{spawned[1]}\n"])
-      expect(File.read(groups_path)).to eq(spawned.map { |pid| "#{pid}\n" }.join)
+      names = specs.map(&:container)
+      expect(seen_at_spawn).to eq([names.take(1), names.take(2), names].map { |taken| taken.map { |name| "#{name}\n" }.join })
+      expect(File.read(containers_path)).to eq(names.map { |name| "#{name}\n" }.join)
     end
   end
 
-  it "prepare records each db:prepare group id before waiting on it" do
-    Dir.mktmpdir("timekeeping-demo-groups") do |dir|
-      groups_path = File.join(dir, "process_groups")
-      %w[monolith timekeeping].each do |app_dir|
-        FileUtils.mkdir_p(File.join(dir, app_dir, "bin"))
-        File.write(File.join(dir, app_dir, "bin", "rails"), "#!/bin/sh\nexit 0\n")
-        File.chmod(0o755, File.join(dir, app_dir, "bin", "rails"))
-      end
+  it "stops the containers it started by name with docker stop, then removes them with docker rm -f" do
+    Dir.mktmpdir("timekeeping-demo-containers") do |dir|
+      calls = []
       specs = [
-        TimekeepingDemo::ProcessSpec.new(name: "monolith_web", app: :monolith, argv: [],
-                                         chdir: File.join(dir, "monolith"), env: { "PATH" => ENV.fetch("PATH") }),
-        TimekeepingDemo::ProcessSpec.new(name: "timekeeping_web", app: :timekeeping, argv: [],
-                                         chdir: File.join(dir, "timekeeping"), env: { "PATH" => ENV.fetch("PATH") })
+        demo_supervisor_container_spec("timekeeping_web", ["sh", "-c", "while :; do sleep 1; done"]),
+        demo_supervisor_container_spec("timekeeping_relay", ["sh", "-c", "exit 3"])
       ]
-      waited = []
-      recorded_at_wait = []
-      allow(Process).to receive(:wait2).and_wrap_original do |original, pid, *rest|
-        waited << pid
-        # Kept as text, so a line such as "+4242" never passes as the pid it would convert to.
-        recorded_at_wait << (File.exist?(groups_path) ? File.read(groups_path).lines.map(&:strip) : [])
-        original.call(pid, *rest)
-      end
 
-      # "Right after each spawn in `prepare` and `run`, it appends the group id on its own line and flushes it."
-      described_class.new(output: StringIO.new, groups_path:).prepare(specs)
+      expect do
+        described_class.new(output: StringIO.new, containers_path: File.join(dir, "containers"),
+                            docker: demo_supervisor_recording_docker(calls)).run(specs, stop_signals: [])
+      end.to raise_error(TimekeepingDemo::Supervisor::ProcessFailed, /timekeeping_relay exited/)
 
-      expect(waited.size).to eq(2)
-      expect(waited.zip(recorded_at_wait).map { |pid, recorded| recorded.include?(pid.to_s) }).to eq([true, true])
-      # The id being waited on is the newest line, so each id is written before its own wait.
-      expect(waited.zip(recorded_at_wait).map { |pid, recorded| recorded.last == pid.to_s }).to eq([true, true])
-      expect(File.read(groups_path).lines.size).to eq(2)
-      expect(File.read(groups_path)).to eq(waited.map { |pid| "#{pid}\n" }.join)
+      names = specs.map(&:container)
+      expect(calls).to eq([
+                            ["rm", "-f", names[0]],
+                            ["rm", "-f", names[1]],
+                            ["stop", "-t", described_class::STOP_GRACE_SECONDS.to_s, *names],
+                            ["rm", "-f", *names]
+                          ])
     end
   end
 
-  # "Do not change how the supervisor stops processes on Ctrl-C or TERM."
-  it "with groups_path a TERM to the launcher still stops every group, including a child that ignores TERM" do
-    Dir.mktmpdir("timekeeping-demo-groups") do |dir|
-      child_pid_file = File.join(dir, "child.pid")
-      groups_path = File.join(dir, "process_groups")
-      script = <<~SH
-        sh -c 'trap "" TERM; while :; do sleep 1; done' &
-        echo $! > #{child_pid_file}
-        wait
-      SH
-      code = <<~RUBY
-        spec = TimekeepingDemo::ProcessSpec.new(name: "monolith_leader", app: :monolith, argv: ["sh", "-c", ARGV[0]],
-                                                chdir: ARGV[1], env: { "PATH" => ENV.fetch("PATH") })
-        TimekeepingDemo::Supervisor.new(output: StringIO.new, groups_path: ARGV[2]).run([spec], stop_signals: %w[TERM])
-      RUBY
-      launcher = spawn_demo_supervisor_launcher(code, script, dir, groups_path)
-      child_pid = nil
-      begin
-        child_pid = wait_for_demo_supervisor_file(child_pid_file)
-        Process.kill("TERM", launcher)
-        _, status = Process.wait2(launcher)
+  it "prepare runs each spec's argv in turn and raises ProcessFailed when one fails" do
+    Dir.mktmpdir("timekeeping-demo-containers") do |dir|
+      ran_path = File.join(dir, "ran")
+      specs = [
+        demo_supervisor_container_spec("monolith_prepare", ["sh", "-c", "echo monolith >> #{ran_path}"]),
+        demo_supervisor_container_spec("timekeeping_prepare", ["sh", "-c", "echo timekeeping >> #{ran_path}; exit 4"])
+      ]
 
-        expect(status).to be_success
-        expect(demo_supervisor_process_ended?(child_pid)).to be(true)
-        recorded = File.read(groups_path).lines.map(&:strip).reject(&:empty?).map { |line| Integer(line, 10) }
-        expect(recorded.size).to eq(1)
-        expect(recorded.none? { |group| demo_supervisor_group_alive?(group) }).to be(true)
-      ensure
-        kill_demo_supervisor_leftover(launcher)
-        kill_demo_supervisor_leftover(child_pid)
-      end
+      expect do
+        described_class.new(output: StringIO.new, docker: demo_supervisor_recording_docker([])).prepare(specs)
+      end.to raise_error(TimekeepingDemo::Supervisor::ProcessFailed, /timekeeping_prepare failed/)
+      expect(File.read(ran_path).lines.map(&:chomp)).to eq(%w[monolith timekeeping])
     end
   end
 
-  it "leaves every spawned group id in the file, so the groups can be killed after a KILLed launcher" do
-    Dir.mktmpdir("timekeeping-demo-groups") do |dir|
-      groups_path = File.join(dir, "process_groups")
+  it "leaves every started container name in the file after the launcher is KILLed" do
+    Dir.mktmpdir("timekeeping-demo-containers") do |dir|
+      containers_path = File.join(dir, "containers")
+      client_pids_path = File.join(dir, "client_pids")
       code = <<~RUBY
-        env = { "PATH" => ENV.fetch("PATH") }
+        argv = ["sh", "-c", "echo $$ >> \#{ARGV[1]}; exec sleep 60"]
         specs = %w[monolith_web timekeeping_web].map do |name|
-          TimekeepingDemo::ProcessSpec.new(name:, app: name.split("_").first.to_sym, argv: ["sleep", "60"],
-                                           chdir: ARGV[0], env:)
+          TimekeepingDemo::ProcessSpec.new(name:, app: name.split("_").first.to_sym, container: "timekeeping-demo-\#{name}",
+                                           argv:, env: { "PATH" => ENV.fetch("PATH") })
         end
-        TimekeepingDemo::Supervisor.new(output: StringIO.new, groups_path: ARGV[1]).run(specs, stop_signals: %w[TERM])
+        TimekeepingDemo::Supervisor.new(output: StringIO.new, containers_path: ARGV[0], docker: #{demo_supervisor_no_docker})
+                                   .run(specs, stop_signals: %w[TERM])
       RUBY
-      launcher = spawn_demo_supervisor_launcher(code, dir, groups_path)
-      recorded = []
+      launcher = spawn_demo_supervisor_launcher(code, containers_path, client_pids_path)
       begin
+        recorded = []
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
         until recorded.size == 2 || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
           sleep 0.05
-          recorded = File.exist?(groups_path) ? File.read(groups_path).lines.map { |line| Integer(line, 10) } : []
+          recorded = File.exist?(containers_path) ? File.read(containers_path).lines.map(&:chomp) : []
         end
         Process.kill("KILL", launcher)
         Process.wait(launcher)
 
-        expect(recorded.size).to eq(2)
-        expect(recorded.all? { |group| demo_supervisor_group_alive?(group) }).to be(true)
-        recorded.each { |group| Process.kill("KILL", -group) }
-        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
-        sleep 0.05 until recorded.none? { |group| demo_supervisor_group_alive?(group) } ||
-                         Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
-        expect(recorded.none? { |group| demo_supervisor_group_alive?(group) }).to be(true)
+        expect(File.read(containers_path).lines.map(&:chomp))
+          .to eq(%w[timekeeping-demo-monolith_web timekeeping-demo-timekeeping_web])
       ensure
-        [launcher, *recorded.map { |group| -group }].each { |target| kill_demo_supervisor_leftover(target) }
+        kill_demo_supervisor_leftover(launcher)
+        # The stand-in clients outlive the KILLed launcher; end them here.
+        client_pids = File.exist?(client_pids_path) ? File.read(client_pids_path).split : []
+        client_pids.each { |pid| kill_demo_supervisor_leftover(Integer(pid, 10)) }
       end
     end
   end
 
-  it "writes no file when groups_path is nil" do
-    Dir.mktmpdir("timekeeping-demo-groups") do |dir|
-      spec = TimekeepingDemo::ProcessSpec.new(name: "monolith_web", app: :monolith, argv: ["sh", "-c", "exit 0"],
-                                              chdir: dir, env: { "PATH" => ENV.fetch("PATH") })
+  it "writes no file when containers_path is nil" do
+    Dir.mktmpdir("timekeeping-demo-containers") do |dir|
+      spec = demo_supervisor_container_spec("monolith_web", ["sh", "-c", "exit 0"])
 
       expect do
-        described_class.new(output: StringIO.new).run([spec], stop_signals: [])
+        described_class.new(output: StringIO.new, docker: demo_supervisor_recording_docker([]))
+                       .run([spec], stop_signals: [])
       end.to raise_error(TimekeepingDemo::Supervisor::ProcessFailed)
       expect(Dir.children(dir)).to be_empty
     end
+  end
+
+  context "more tests 2" do
+  it "records only container names in the containers file, never a value from the spec environment" do
+    Dir.mktmpdir("timekeeping-demo-containers") do |dir|
+      containers_path = File.join(dir, "containers")
+      secret_env = {
+        "PATH" => ENV.fetch("PATH"),
+        "TIMEKEEPING_TOKEN_PRIVATE_KEY" => "-----BEGIN PRIVATE KEY-----containers-file-secret",
+        "TIMEKEEPING_SERVICE_TOKEN" => "containers-file-service-token",
+        "DB_PASS" => "containers-file-db-password"
+      }
+      prepare_spec = TimekeepingDemo::ProcessSpec.new(name: "monolith_prepare", app: :monolith,
+                                                      container: "timekeeping-demo-monolith_prepare",
+                                                      argv: ["sh", "-c", "exit 0"], env: secret_env)
+      web_spec = TimekeepingDemo::ProcessSpec.new(name: "monolith_web", app: :monolith,
+                                                  container: "timekeeping-demo-monolith_web",
+                                                  argv: ["sh", "-c", "exit 3"], env: secret_env)
+      supervisor = described_class.new(output: StringIO.new, containers_path:, docker: double("docker").as_null_object)
+
+      supervisor.prepare([prepare_spec])
+      expect { supervisor.run([web_spec], stop_signals: []) }
+        .to raise_error(TimekeepingDemo::Supervisor::ProcessFailed)
+
+      # "No secret value appears on a docker run command line, in versions files or in the containers file, and no port is exposed beyond 127.0.0.1."
+      text = File.read(containers_path)
+      expect(text.lines.map(&:chomp)).to include("timekeeping-demo-monolith_web")
+      leaked = secret_env.except("PATH").values.any? { |secret| text.include?(secret) }
+      expect(leaked).to be(false)
+      expect(text).not_to include("PRIVATE KEY")
+    end
+  end
+  end
+
+  context "more tests 3" do
+  it "prepare runs the spec's own container argv after recording its container name and removing only that same-named leftover" do
+  Dir.mktmpdir("timekeeping-demo-containers") do |dir|
+    containers_path = File.join(dir, "containers")
+    seen_path = File.join(dir, "seen")
+    docker_calls = []
+    docker = lambda do |*args, **|
+      docker_calls << args.flatten.map(&:to_s)
+      true
+    end
+    name = "timekeeping-demo-timekeeping_prepare"
+    # Stands in for `docker run ... bin/rails db:prepare`: it copies what the
+    # containers file held at the moment it was started.
+    argv = ["sh", "-c", "cat #{containers_path} > #{seen_path}"]
+    spec = TimekeepingDemo::ProcessSpec.new(name: "timekeeping_prepare", app: :timekeeping, container: name,
+                                            argv:, env: { "PATH" => ENV.fetch("PATH") })
+
+    described_class.new(output: StringIO.new, containers_path:, docker:).prepare([spec])
+
+    # "It runs the prepare command from the spec instead of `PREPARE_COMMAND`, and it starts and stops containers by name, recorded in a containers file that replaces the process groups file."
+    expect(File.read(seen_path).lines.map(&:chomp)).to include(name)
+    # "A launcher killed abruptly leaves its containers running, so the next launch must not meet a leftover container with the same name."
+    removal = docker_calls.find { |call| call.include?("rm") && call.include?(name) }
+    expect(removal).not_to be_nil
+    expect(docker_calls.flatten.any? { |argument| argument.start_with?("timekeeping-demo-monolith") }).to be(false)
+  end
+  end
+  end
+
+  context "more tests 4" do
+  it "removes a leftover container of the same name before starting it, and only for this launch's own names" do
+    Dir.mktmpdir("timekeeping-demo-leftover") do |dir|
+      started_marker = File.join(dir, "started")
+      containers_path = File.join(dir, "containers")
+      docker_calls = []
+      docker = lambda do |*args, **|
+        docker_calls << { args: args.flatten.map(&:to_s), started: File.exist?(started_marker) }
+        true
+      end
+      spec = TimekeepingDemo::ProcessSpec.new(name: "monolith_web", app: :monolith,
+                                              container: "timekeeping-demo-monolith_web",
+                                              argv: ["sh", "-c", "touch #{started_marker}; exit 3"],
+                                              env: { "PATH" => ENV.fetch("PATH") })
+
+      begin
+        described_class.new(output: StringIO.new, containers_path:, docker:).run([spec], stop_signals: [])
+      rescue TimekeepingDemo::Supervisor::ProcessFailed
+        nil
+      end
+
+      # "A launcher killed abruptly leaves its containers running, so the next launch must not meet a leftover container with the same name."
+      removal = docker_calls.find do |call|
+        call[:args].include?("rm") && call[:args].include?("-f") && call[:args].include?("timekeeping-demo-monolith_web")
+      end
+      expect(removal).not_to be_nil
+      expect(removal[:started]).to be(false)
+      expect(docker_calls.flat_map { |call| call[:args] }.grep(/\Atimekeeping-demo-timekeeping_/)).to eq([])
+      expect(File.read(containers_path).lines.map(&:chomp)).to include("timekeeping-demo-monolith_web")
+    end
+  end
   end
 end

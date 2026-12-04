@@ -1,71 +1,91 @@
 # frozen_string_literal: true
 
 module TimekeepingDemo
-  # Starts the demo's processes, each in its own process group with exactly
-  # the environment its ProcessSpec holds, and stops all of them together.
-  # Every decision about what runs, where and with which keys is made in
-  # RuntimePlan; this class only carries it out.
+  # Starts the demo's containers, each through its own `docker run` client
+  # spawned with exactly the environment its ProcessSpec holds, and stops all
+  # of them together. Every decision about what runs, from which image and
+  # with which keys is made in RuntimePlan; this class only carries it out.
   class Supervisor
     class ProcessFailed < StandardError; end
 
     STOP_GRACE_SECONDS = 10
     POLL_SECONDS = 0.25
-    PREPARE_COMMAND = %w[bin/rails db:prepare].freeze
 
-    # groups_path: a file that receives every process group id, one per line,
-    # as soon as the group exists. Each app leads its own group, so a launcher
-    # killed before it can stop them leaves them running; the file lets
-    # whoever started the launcher find and stop them. nil records nothing.
-    def initialize(output: $stderr, groups_path: nil)
-      @output = output
-      @groups_path = groups_path
+    # Runs one docker subcommand, such as `rm -f <name>`, and answers whether
+    # it succeeded. Its output is dropped: it can name a container but never
+    # needs to reach the launcher's terminal.
+    DEFAULT_DOCKER = lambda do |*args|
+      system("docker", *args, out: File::NULL, err: File::NULL)
     end
 
-    # Creates or migrates each application's database once, with that
-    # application's own environment. Raises ProcessFailed when one fails.
+    # containers_path: a file that receives every container name, one per
+    # line, before that container's `docker run` starts. A launcher killed
+    # before it can stop them leaves its containers running; the file lets
+    # whoever started the launcher find and stop them. nil records nothing.
+    # docker: called with the arguments of one docker subcommand.
+    def initialize(output: $stderr, containers_path: nil, docker: DEFAULT_DOCKER)
+      @output = output
+      @containers_path = containers_path
+      @docker = docker
+    end
+
+    # Runs each prepare spec (one per application, such as db:prepare in a
+    # container) to the end, one after another. Raises ProcessFailed when one
+    # fails.
     def prepare(specs)
-      specs.uniq(&:app).each do |spec|
-        pid = spawn(spec, PREPARE_COMMAND, pgroup: true)
+      specs.each do |spec|
+        pid = start(spec)
         status = nil
         begin
-          record_group(pid)
           _, status = Process.wait2(pid)
         ensure
           # Reached without a status when the wait was interrupted, such as by
-          # Ctrl-C or a TERM to the launcher: stop db:prepare with it.
-          stop([pid], { pid => "db:prepare" }) unless status
+          # Ctrl-C or a TERM to the launcher: stop the prepare container with it.
+          stop([pid], { pid => spec.name }, [spec.container]) unless status
         end
-        raise ProcessFailed, "db:prepare failed for #{spec.app} (#{status})" unless status.success?
+        raise ProcessFailed, "#{spec.name} failed (#{status})" unless status.success?
       end
     end
 
-    # Starts every process and blocks until one of stop_signals arrives, then
-    # stops them all. If any process exits on its own, the rest are stopped and
-    # ProcessFailed is raised, so the runtime never keeps going with a worker
-    # or web app missing.
+    # Starts every container and blocks until one of stop_signals arrives,
+    # then stops them all. If any container exits on its own, the rest are
+    # stopped and ProcessFailed is raised, so the runtime never keeps going
+    # with a worker or web app missing.
     def run(specs, stop_signals:)
       stop_pipe, previous_handlers = trap_stop_signals(stop_signals)
       running = {}
-      # Each process leads its own group, whose id is the leader's pid. The
-      # groups are kept apart from the unreaped leaders because a leader can
-      # exit while processes it forked, such as queue workers, keep running.
+      # Each docker client leads its own process group, whose id is its pid.
+      # The groups are kept apart from the unreaped clients because a client
+      # can exit while processes it forked keep running.
       groups = []
+      containers = []
       specs.each do |spec|
-        pid = spawn(spec, spec.argv, pgroup: true)
+        containers << spec.container
+        pid = start(spec)
         running[pid] = spec.name
         groups << pid
-        record_group(pid)
         @output.puts "timekeeping-demo: started #{spec.name}"
       end
       exited = wait_for_stop_or_exit(running, stop_pipe.first)
       raise ProcessFailed, "#{exited.fetch(:name)} exited (#{exited.fetch(:status)}); stopped the rest" if exited
     ensure
-      stop(groups, running) if groups
+      stop(groups, running, containers) if groups
       previous_handlers&.each { |signal, handler| Signal.trap(signal, handler) }
       stop_pipe&.each(&:close)
     end
 
     private
+
+      # Records the name first, so a launcher killed between these steps
+      # still leaves the container findable, then removes a container of the
+      # same name that a killed launcher left behind. Only this spec's own
+      # name is removed, so the other application's containers are never
+      # touched.
+      def start(spec)
+        record_container(spec.container)
+        @docker.call("rm", "-f", spec.container)
+        spawn(spec)
+      end
 
       # The trap handler only writes to a pipe, because a trap handler may not
       # take locks; the main loop reads it. Answers the pipe and the handlers
@@ -92,12 +112,15 @@ module TimekeepingDemo
         end
       end
 
-      # Sends TERM to every process group started, waits up to
-      # STOP_GRACE_SECONDS for every member of every group to exit, then KILLs
-      # any group still holding a process. A leader that was already reaped
-      # does not end its group: the processes it forked are still signalled.
-      def stop(groups, running)
+      # Sends TERM to every docker client's group, which the client passes on
+      # to its container, then asks Docker to stop the containers by name
+      # within STOP_GRACE_SECONDS. A container keeps running when only its
+      # client is killed, so stopping by name is what ends it. Then waits for
+      # the clients, removes the containers and KILLs any group still holding
+      # a process.
+      def stop(groups, running, containers)
         groups.each { |group| signal_group("TERM", group) }
+        @docker.call("stop", "-t", STOP_GRACE_SECONDS.to_s, *containers) unless containers.empty?
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + STOP_GRACE_SECONDS
         loop do
           # Reaping keeps an exited leader from staying in its group as a zombie.
@@ -107,18 +130,19 @@ module TimekeepingDemo
 
           sleep POLL_SECONDS
         end
+        @docker.call("rm", "-f", *containers) unless containers.empty?
         groups.each { |group| signal_group("KILL", group) }
         running.each_key { |pid| reap(pid) }
         running.clear
       end
 
-      # Appends and flushes at once, so the id is on disk even if the launcher
-      # is killed before its next step.
-      def record_group(group)
-        return unless @groups_path
+      # Appends and flushes at once, so the name is on disk even if the
+      # launcher is killed before its next step.
+      def record_container(name)
+        return unless @containers_path
 
-        File.open(@groups_path, "a") do |file|
-          file.puts(group)
+        File.open(@containers_path, "a") do |file|
+          file.puts(name)
           file.flush
         end
       end
@@ -148,12 +172,12 @@ module TimekeepingDemo
         nil
       end
 
-      # unsetenv_others drops everything the caller holds, so the process gets
-      # only spec.env. The unbundled block keeps the launcher's own Bundler
-      # setup from leaking in when it runs under one.
-      def spawn(spec, argv, pgroup:)
+      # unsetenv_others drops everything the caller holds, so the docker
+      # client gets only spec.env. The unbundled block keeps the launcher's
+      # own Bundler setup from leaking in when it runs under one.
+      def spawn(spec)
         with_unbundled_env do
-          Process.spawn(spec.env, *argv, chdir: spec.chdir, unsetenv_others: true, pgroup: pgroup || nil)
+          Process.spawn(spec.env, *spec.argv, unsetenv_others: true, pgroup: true)
         end
       end
 
