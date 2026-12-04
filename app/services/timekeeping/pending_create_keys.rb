@@ -14,9 +14,10 @@ module Timekeeping
   # claims the same row and forwards its key, and the stored receipt answers.
   #
   # The key itself is random: a key built from the request values would be
-  # predictable and could replay another action's answer. A successful or
-  # refused answer releases the row, so a later create with the same values is
-  # a new save under a new key, not a replay of the first one.
+  # predictable and could replay another action's answer. A successful answer
+  # releases the row, and so does a refusal of the try that claimed it, so a
+  # later create with the same values is a new save under a new key, not a
+  # replay of the first one.
   module PendingCreateKeys
     # The receipts a held key can still be replayed from are kept this long
     # (contracts/timekeeping/idempotency.yml retention_hours), so an older
@@ -45,11 +46,12 @@ module Timekeeping
 
     module_function
 
-    # Returns the key the slot holds, claiming a new random one when it holds
-    # none or only an expired one.
-    def claim(company_id:, slot:, now: Time.current)
+    # Returns the key the slot holds, claiming candidate when it holds none or
+    # only an expired one. A caller that passes its own candidate can tell from
+    # the answer whether an earlier try already held the slot.
+    def claim(company_id:, slot:, now: Time.current, candidate: SecureRandom.uuid)
       CLAIM_ATTEMPTS.times do
-        key = held_or_inserted_key(company_id:, slot:, now:)
+        key = held_or_inserted_key(company_id:, slot:, now:, candidate:)
         return key if key
       end
       # Rendered as the retryable 503, which is what the client should do.
@@ -63,9 +65,9 @@ module Timekeeping
       execute(RELEASE_SQL, slot, key)
     end
 
-    def held_or_inserted_key(company_id:, slot:, now:)
+    def held_or_inserted_key(company_id:, slot:, now:, candidate:)
       execute(PRUNE_SQL, now)
-      select_key(CLAIM_SQL, company_id, slot, SecureRandom.uuid, now, now + RETENTION) || select_key(HELD_SQL, slot)
+      select_key(CLAIM_SQL, company_id, slot, candidate, now, now + RETENTION) || select_key(HELD_SQL, slot)
     end
 
     # with_connection, not connection: the latter leases the connection to the

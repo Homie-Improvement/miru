@@ -55,8 +55,8 @@ module Timekeeping
     CONFIRMED_REPLAY_MISSES = [ActiveRecord::RecordNotFound, EntryWriteClient::Conflict,
                                EntryWriteClient::KeyReused].freeze
 
-    # The refusals of a create that prove nothing was written, so its held
-    # pending key is released (see create_under_pending_key). Any other error,
+    # The refusals of a create that prove this try wrote nothing, so the try
+    # that claimed its pending key releases it (see create_under_pending_key). Any other error,
     # such as a lost answer or a 503, may follow a committed write, so the key
     # stays held for the client's re-send. OwnershipMoving is listed under its
     # billing parent's name, which renders the same 503.
@@ -375,18 +375,21 @@ module Timekeeping
       # holds, through a gateway whose context carries that key, so every
       # owner stores and replays the receipt as for a client's own key. The
       # claim is made outside the write's transaction, so a write that rolls
-      # back still leaves the key for the re-send. A success or a refusal that
-      # wrote nothing releases it; any other error keeps it held.
+      # back still leaves the key for the re-send. A success releases it. A
+      # refusal that wrote nothing releases it only when this try claimed the
+      # key: a key an earlier try already held may still commit under that
+      # try, so it stays held for the next re-send. Any other error keeps it.
       # :reek:LongParameterList
       def create_under_pending_key(slot, project:, attributes:, user:, requested_user_id:, expected_generation:,
                                    resolve_user:)
-        key = pending_create_keys.claim(company_id: context.company.id, slot:)
+        candidate = SecureRandom.uuid
+        key = pending_create_keys.claim(company_id: context.company.id, slot:, candidate:)
         keyed = self.class.new(context: context.with(idempotency_key: key, pending_create_slot: nil), local_owner:,
                                write_client:, read_client:, service_client:, ownership_reader:, pending_create_keys:)
         keyed.create(project:, attributes:, user:, requested_user_id:, expected_generation:, &resolve_user)
              .tap { pending_create_keys.release(slot:, key:) }
       rescue *UNWRITTEN_CREATE_REFUSALS
-        pending_create_keys.release(slot:, key:) if key
+        pending_create_keys.release(slot:, key:) if key == candidate
         raise
       end
 
