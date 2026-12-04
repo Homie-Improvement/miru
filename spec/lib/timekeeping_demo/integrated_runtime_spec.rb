@@ -305,6 +305,25 @@ RSpec.describe IntegratedRuntime do
     described_class.new(root:, env: {}, credentials:, ports: { monolith: 40_011, timekeeping: 40_012, monolith_reference: 40_013 })
   end
 
+  # Timekeeping refuses every write until its reference read answers, so a
+  # boot that returned before the reference listener was up would hand the
+  # specs a runtime that answers every write 503.
+  it "waits for the monolith, the reference listener on its own port, and Timekeeping before it reports ready" do
+    runtime = integrated_runtime_teardown_fixture(Dir.pwd)
+    polled = []
+    allow(runtime).to receive(:reap_launcher).and_return(false)
+    allow(runtime).to receive(:get) do |uri|
+      polled << uri.to_s
+      uri.port == 40_013 ? Net::HTTPUnauthorized.new("1.1", "401", "Unauthorized") : Net::HTTPOK.new("1.1", "200", "OK")
+    end
+
+    runtime.send(:wait_until_ready)
+
+    expect(runtime.reference_url).to eq("http://127.0.0.1:40013")
+    expect(polled).to include("http://127.0.0.1:40013/internal/v1/companies/0/reference",
+                              "http://127.0.0.1:40011/health")
+  end
+
   it "stop! kills a recorded app group whose launcher already exited, and a second stop! does nothing" do
     Dir.mktmpdir("integrated-runtime-teardown") do |root|
       groups_file = File.join(root, "tmp", "timekeeping-demo", "process_groups")

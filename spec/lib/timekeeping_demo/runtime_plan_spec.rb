@@ -397,8 +397,8 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
            )).to be_nil
   end
 
-  context "more tests 2", "demo Puma config and blank monolith database keys" do
-    it "binds the reference listener to loopback and points only Timekeeping's reference URL at it without the service token in any argument" do
+  context "reference listener" do
+    it "binds the reference listener to loopback and points every Timekeeping process's reference URL at it, with snapshots on the web port and no service token in any argument" do
       credentials = TimekeepingDemo::Credentials.generate
       processes = described_class.build(
         root: Rails.root.to_s,
@@ -416,12 +416,15 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
       listener = processes.find { |spec| spec.name == "monolith_reference" }
       expect(listener).not_to be_nil
       expect(listener.app).to eq(:monolith)
-      expect(listener.argv).to include("tcp://127.0.0.1:3002")
+      expect(listener.argv).to include("tcp://127.0.0.1:3002", "config/timekeeping_reference.ru")
       expect(listener.argv.join(" ")).not_to include("0.0.0.0")
 
-      timekeeping_env = processes.find { |spec| spec.name == "timekeeping_web" }.env
-      expect(timekeeping_env.fetch("MONOLITH_REFERENCE_URL")).to eq("http://127.0.0.1:3002")
-      expect(timekeeping_env.fetch("MONOLITH_SNAPSHOT_URL")).to eq("http://127.0.0.1:3000")
+      timekeeping = processes.select { |spec| spec.app == :timekeeping }
+      expect(timekeeping.map(&:name)).to include("timekeeping_web")
+      timekeeping.each do |spec|
+        expect(spec.env.fetch("MONOLITH_REFERENCE_URL")).to eq("http://127.0.0.1:3002")
+        expect(spec.env.fetch("MONOLITH_SNAPSHOT_URL")).to eq("http://127.0.0.1:3000")
+      end
 
       processes.each do |spec|
         expect(spec.argv.join(" ")).not_to include(credentials.service_token)
@@ -429,34 +432,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
     end
   end
 
-  context "more tests 3", "demo Puma config and blank monolith database keys" do
-    it "points Timekeeping's reference reads at the dedicated loopback listener while snapshots stay on the web port" do
-      processes = described_class.build(
-        root: Rails.root.to_s,
-        procfile: Rails.root.join("Procfile.timekeeping").read,
-        caller_env: {
-          "PATH" => ENV.fetch("PATH", "/usr/bin"),
-          "DB_USER" => "monolith_demo_user",
-          "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_demo_user@127.0.0.1:5432/timekeeping_demo"
-        },
-        credentials: TimekeepingDemo::Credentials.generate,
-        ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
-        images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
-      ).processes
-
-      listener = processes.find { |spec| spec.name == "monolith_reference" }
-      expect(listener.app).to eq(:monolith)
-      expect(listener.argv).to include("tcp://127.0.0.1:3002", "config/timekeeping_reference.ru")
-      expect(listener.argv.join(" ")).not_to include("0.0.0.0")
-
-      processes.select { |spec| spec.app == :timekeeping }.each do |spec|
-        expect(spec.env.fetch("MONOLITH_REFERENCE_URL")).to eq("http://127.0.0.1:3002")
-        expect(spec.env.fetch("MONOLITH_SNAPSHOT_URL")).to eq("http://127.0.0.1:3000")
-      end
-    end
-  end
-
-  context "more tests 4", "demo Puma config and blank monolith database keys" do
+  context "web capacity keys" do
     # "At the shipped settings (`WEB_CONCURRENCY=2`, `RAILS_MAX_THREADS=5`), 20 and 32 writers in flight at once, each making 10 creates, all get 2xx answers, and the entries stored equal the 2xx answers."
     it "passes the caller's WEB_CONCURRENCY and RAILS_MAX_THREADS to every monolith process and to no Timekeeping process" do
       build_with = lambda do |extra_env|

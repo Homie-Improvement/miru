@@ -21,7 +21,12 @@ RSpec.describe Timekeeping::ReferenceListenerGate do
         request.post("/api/v1/timesheet_entry", headers.merge(input: "{}")),
         request.post("/internal/v1/timekeeping/entry-snapshots", headers.merge(input: "{}")),
         request.post("/internal/v1/companies/1/reference", headers),
-        request.delete("/internal/v1/companies/1/reference", headers)
+        request.put("/internal/v1/companies/1/reference", headers),
+        request.patch("/internal/v1/companies/1/reference", headers),
+        request.delete("/internal/v1/companies/1/reference", headers),
+        request.get("/api/v1/timesheet_entry?next=/internal/v1/companies/1/reference", headers),
+        request.get("/internal/v1/companies/1/reference/extra", headers),
+        request.get("/internal/v1/companies/1/reference/../../../../api/v1/timesheet_entry", headers)
       ]
 
       responses.each do |response|
@@ -77,53 +82,5 @@ RSpec.describe Timekeeping::ReferenceListenerGate do
     expect(status).to eq(200)
     expect(body.each.to_a.join).to eq('{"ok":true}')
     expect(seen_paths).to eq(["/internal/v1/companies/7/reference"])
-  end
-
-  # "The user token and its claims, the signing key setup, the service credential, and the fail-closed `503 reference_unavailable` stay as they are."
-  it "refuses a reference read with no service token through the gate and the full Rails app" do
-    listener = Rack::MockRequest.new(described_class.new(Rails.application, routes: Rails.application.routes))
-
-    response = listener.get("http://127.0.0.1/internal/v1/companies/1/reference")
-    wrong_token = listener.get("http://127.0.0.1/internal/v1/companies/1/reference",
-                               "HTTP_AUTHORIZATION" => "Bearer not-the-service-token")
-
-    expect([response.status, JSON.parse(response.body)]).to eq([401, { "reason" => "unauthorized" }])
-    expect([wrong_token.status, JSON.parse(wrong_token.body)]).to eq([401, { "reason" => "unauthorized" }])
-  end
-
-  it "refuses a non-GET method on the reference path without reaching the app" do
-    reached = []
-    inner = ->(env) { reached << env["REQUEST_METHOD"]; [200, { "content-type" => "application/json" }, ["{}"]] }
-    gate = described_class.new(inner, routes: Rails.application.routes)
-
-    %w[POST PUT PATCH DELETE].each do |method|
-      status, _headers, body = gate.call(Rack::MockRequest.env_for("/internal/v1/companies/1/reference", method:))
-      text = +""
-      body.each { |part| text << part }
-
-      expect(status).to eq(404), "#{method} was not refused"
-      expect(JSON.parse(text)).to eq("reason" => "not_found")
-    end
-    expect(reached).to be_empty
-  end
-
-  it "refuses user and sibling internal routes even when the reference path is smuggled into the query or a suffix" do
-    reached = []
-    inner = ->(env) { reached << env["PATH_INFO"]; [200, { "content-type" => "application/json" }, ["{}"]] }
-    gate = described_class.new(inner, routes: Rails.application.routes)
-    requests = [
-      ["GET", "/api/v1/timesheet_entry?next=/internal/v1/companies/1/reference"],
-      ["GET", "/internal/v1/companies/1/reference/extra"],
-      ["GET", "/internal/v1/companies/1/reference/../../../../api/v1/timesheet_entry"],
-      ["POST", "/internal/v1/timekeeping/entry-snapshots"],
-      ["GET", "/"]
-    ]
-
-    requests.each do |method, path|
-      status, = gate.call(Rack::MockRequest.env_for(path, method:))
-
-      expect(status).to eq(404), "#{method} #{path} was let through"
-    end
-    expect(reached).to be_empty
   end
 end

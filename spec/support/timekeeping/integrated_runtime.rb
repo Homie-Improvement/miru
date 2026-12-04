@@ -47,7 +47,7 @@ class IntegratedRuntime
   GROUP_LINE = /\A\d+\z/
   SMALLEST_GROUP = 2
 
-  attr_reader :monolith_url, :timekeeping_url, :credentials
+  attr_reader :monolith_url, :timekeeping_url, :reference_url, :credentials
 
   # Refuses to start while an earlier runtime is still running, refuses
   # databases whose names do not end in _test, prepares and resets the
@@ -325,6 +325,7 @@ class IntegratedRuntime
     @ports = ports
     @monolith_url = "http://#{HOST}:#{ports.fetch(:monolith)}"
     @timekeeping_url = "http://#{HOST}:#{ports.fetch(:timekeeping)}"
+    @reference_url = "http://#{HOST}:#{ports.fetch(:monolith_reference)}"
     @launcher = nil
     @stopped = false
   end

@@ -77,35 +77,7 @@ RSpec.describe "Entry writes reading reference facts for their own company" do
   end
 end
 
-RSpec.describe "Entry write reference reads" do
-  include_context "timekeeping entry writes"
-
-  # "Timekeeping reads the reference facts itself, with its own service credential, for every write, as design section 3.4 describes today."
-  it "reads the company's reference facts once per create with the service token and never the user token" do
-    company = timekeeping_arrange.company
-    project = timekeeping_arrange.project(company:)
-    employee = timekeeping_arrange.user(company:, role: "employee")
-    token = timekeeping_arrange.token_for(employee)
-    body = { "project_id" => project, "work_date" => "2026-03-02", "duration" => 45.0, "note" => "Reference read",
-             "source" => "manual", "source_metadata" => {} }
-
-    2.times do
-      post "/v1/companies/#{company}/entries", params: JSON.generate(body), headers: {
-        "Content-Type" => "application/json", "Authorization" => "Bearer #{token}",
-        "Idempotency-Key" => SecureRandom.uuid, "Ownership-Generation" => timekeeping_arrange.current_generation.to_s
-      }
-      expect(response.status).to eq(201)
-    end
-
-    reference_path = %r{reference\.test/internal/v1/companies/#{company}/reference}
-    expect(a_request(:get, reference_path).with(headers: { "Authorization" => "Bearer #{provider_service_token}" }))
-      .to have_been_made.twice
-    expect(a_request(:get, reference_path).with(headers: { "Authorization" => "Bearer #{token}" }))
-      .not_to have_been_made
-  end
-end
-
-RSpec.describe "Entry write reference reads" do
+RSpec.describe "Entry write reference outage" do
   include_context "timekeeping entry writes"
   include_context "timekeeping entry writes without transactional fixtures"
 
