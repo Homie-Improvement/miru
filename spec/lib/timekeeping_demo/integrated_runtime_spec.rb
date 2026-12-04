@@ -697,3 +697,30 @@ RSpec.describe IndependentRuntime, "process containers" do
     end
   end
 end
+
+RSpec.describe IndependentRuntime, "versions record" do
+  def write_restart_versions_file(root, app, document)
+    path = described_class.versions_path(root, app)
+    FileUtils.mkdir_p(File.dirname(path))
+    File.write(path, JSON.generate(document))
+  end
+
+  it "reads the application's own record from its versions file" do
+    Dir.mktmpdir("independent-runtime-own-version") do |root|
+      record = { "revision" => "r", "image" => "sha256:#{'a' * 64}" }
+      write_restart_versions_file(root, :timekeeping, { "timekeeping" => record })
+
+      expect(described_class.read_version(root, :timekeeping)).to eq(record)
+    end
+  end
+
+  it "raises when the versions file also records the other application" do
+    Dir.mktmpdir("independent-runtime-both-versions") do |root|
+      record = { "revision" => "r", "image" => "sha256:#{'a' * 64}" }
+      write_restart_versions_file(root, :timekeeping, { "monolith" => record, "timekeeping" => record })
+
+      expect { described_class.read_version(root, :timekeeping) }
+        .to raise_error(IndependentRuntime::RestartError, /records monolith besides timekeeping/)
+    end
+  end
+end

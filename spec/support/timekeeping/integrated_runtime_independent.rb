@@ -30,6 +30,23 @@ class IndependentRuntime < IntegratedRuntime
     File.join(root, STATE_DIR, TimekeepingDemo::CLI.versions_file(app))
   end
 
+  # app's own record in versions-<app>.json, or nil when the file is missing
+  # or holds no record for app. Raises when the file records any other
+  # application, because each launcher must record only the application it
+  # deployed; a file naming both would let one deploy claim the other's.
+  def self.read_version(root, app)
+    path = versions_path(root, app)
+    return nil unless File.exist?(path)
+
+    record = JSON.parse(File.read(path))
+    raise RestartError, "#{path} is not a JSON object" unless record.is_a?(Hash)
+
+    others = record.keys - [app.to_s]
+    raise RestartError, "#{path} records #{others.join(', ')} besides #{app}" if others.any?
+
+    record[app.to_s]
+  end
+
   # The containers of app that run until stopped: one per Procfile.timekeeping
   # line. Its db:prepare container is left out, because it removes itself
   # once it has finished.
@@ -156,7 +173,7 @@ class IndependentRuntime < IntegratedRuntime
     def deployment(app)
       RestartVerdict::Deployment.new(launcher: launchers.fetch(app).to_s,
                                      containers: self.class.process_container_ids(@root, app, env: @env),
-                                     version: read_version(app))
+                                     version: self.class.read_version(@root, app))
     end
 
     # The launcher's group and the group of every docker client it started:
@@ -215,14 +232,5 @@ class IndependentRuntime < IntegratedRuntime
       ensure
         ActiveRecord::Base.connection.execute("ALTER DATABASE #{quoted} WITH ALLOW_CONNECTIONS true")
       end
-    end
-
-    # app's own record in versions-<app>.json, or nil when the file is
-    # missing or holds no record for app.
-    def read_version(app)
-      path = self.class.versions_path(@root, app)
-      return nil unless File.exist?(path)
-
-      JSON.parse(File.read(path))[app.to_s]
     end
 end
