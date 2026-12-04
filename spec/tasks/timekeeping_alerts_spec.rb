@@ -274,7 +274,12 @@ RSpec.describe "timekeeping:alerts", "signals gathered from real records" do
   def gathered_signals_reconcile_note_change(company_id, listed_corrections: {})
     source_entry = gathered_signals_entry(company_id, "before")
     loaded_entry = gathered_signals_entry(company_id, "after")
-    money = { company_id => { company_id:, values: { [:invoice, 9, :discount] => BigDecimal("5") } } }
+    # The invoice's printed total equals its expected total, so the money check reports nothing.
+    total_line = "Total Due $5.00"
+    money = { company_id => { company_id:, values: {
+      [:invoice, 9, :discount] => BigDecimal("5"), [:expected_row, 9, :total] => total_line,
+      [:printed_row, 9, :total] => total_line
+    } } }
     result = Timekeeping::Handoff::Reconciliation.run(
       source: gathered_signals_checkpoint([source_entry]),
       checkpoint: gathered_signals_checkpoint([loaded_entry]),

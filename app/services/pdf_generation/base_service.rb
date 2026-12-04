@@ -9,27 +9,36 @@ module PdfGeneration
       @options = default_options.deep_merge(options)
     end
 
+    # Starts one browser for printing several documents, since each browser
+    # launch takes seconds. Browser settings do not depend on the document.
+    def self.with_browser(&)
+      new("").with_browser(&)
+    end
+
     def process
       generate_pdf
+    end
+
+    # Yields a browser started with the settings process uses, and quits it afterwards.
+    def with_browser
+      browser = create_browser
+      yield browser
+    ensure
+      browser&.quit
+    end
+
+    # Prints this document in a browser the caller started and will quit.
+    def print_in(browser)
+      require "base64"
+
+      load_html_in_browser(browser)
+      Base64.decode64(browser.pdf(**pdf_options))
     end
 
     private
 
       def generate_pdf
-        require "base64"
-
-        browser = create_browser
-
-        begin
-          load_html_in_browser(browser)
-
-          pdf_base64 = browser.pdf(**pdf_options)
-
-          # Decode and return the raw PDF binary data
-          Base64.decode64(pdf_base64)
-        ensure
-          browser&.quit
-        end
+        with_browser { |browser| print_in(browser) }
       end
 
       def create_browser
