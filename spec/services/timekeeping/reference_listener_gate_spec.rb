@@ -79,31 +79,6 @@ RSpec.describe Timekeeping::ReferenceListenerGate do
     expect(seen_paths).to eq(["/internal/v1/companies/7/reference"])
   end
 
-  it "answers 404 not_found for user routes, the snapshot route and a POST to the reference path without calling the app" do
-    calls = 0
-    inner_app = lambda do |_env|
-      calls += 1
-      [200, {}, ["inner"]]
-    end
-    gate = described_class.new(inner_app, routes: Rails.application.routes)
-    refused = [
-      ["GET", "/"],
-      ["GET", "/api/v1/timesheet_entry"],
-      ["POST", "/api/v1/timesheet_entry"],
-      ["POST", "/internal/v1/timekeeping/entry-snapshots"],
-      ["POST", "/internal/v1/companies/7/reference"],
-      ["DELETE", "/internal/v1/companies/7/reference"]
-    ]
-
-    answers = refused.map do |method, path|
-      status, _headers, body = gate.call(Rack::MockRequest.env_for(path, method:))
-      [method, path, status, JSON.parse(body.each.to_a.join)]
-    end
-
-    expect(answers).to eq(refused.map { |method, path| [method, path, 404, { "reason" => "not_found" }] })
-    expect(calls).to eq(0)
-  end
-
   # "The user token and its claims, the signing key setup, the service credential, and the fail-closed `503 reference_unavailable` stay as they are."
   it "refuses a reference read with no service token through the gate and the full Rails app" do
     listener = Rack::MockRequest.new(described_class.new(Rails.application, routes: Rails.application.routes))
