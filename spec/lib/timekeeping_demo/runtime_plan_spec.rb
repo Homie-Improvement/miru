@@ -13,7 +13,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
         "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_demo_user@127.0.0.1:5432/timekeeping_demo"
       },
       credentials: TimekeepingDemo::Credentials.generate,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
     ).processes
   end
@@ -57,7 +57,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
           procfile: Rails.root.join("Procfile.timekeeping").read,
           caller_env: { "DB_USER" => "monolith_role", "TIMEKEEPING_DATABASE_URL" => url },
           credentials: TimekeepingDemo::Credentials.generate,
-          ports: { monolith: 3000, timekeeping: 3100 },
+          ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
           images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
         )
       end.to raise_error(TimekeepingDemo::ConfigurationError, /more than one user/)
@@ -71,7 +71,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
         procfile: Rails.root.join("Procfile.timekeeping").read,
         caller_env: { "TIMEKEEPING_DATABASE_URL" => "postgres://127.0.0.1:5432/timekeeping_demo" },
         credentials: TimekeepingDemo::Credentials.generate,
-        ports: { monolith: 3000, timekeeping: 3100 },
+        ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
         images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
       )
     end.to raise_error(TimekeepingDemo::ConfigurationError, /database user/)
@@ -89,7 +89,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
         "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_demo:tk-pw-91bd@127.0.0.1:5432/timekeeping_test"
       },
       credentials:,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
     )
     secrets = [credentials.private_key_pem, credentials.public_key_pem, credentials.service_token,
@@ -116,7 +116,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
       procfile: Rails.root.join("Procfile.timekeeping").read,
       caller_env: { "PATH" => "/usr/bin", "DB_USER" => "monolith_demo", "TIMEKEEPING_DATABASE_URL" => timekeeping_url },
       credentials:,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
     )
     private_key_body = credentials.private_key_pem.lines.map(&:strip).reject { |line| line.start_with?("-----") }.max_by(&:length)
@@ -150,7 +150,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
         "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_demo@127.0.0.1:5432/timekeeping_test"
       },
       credentials: TimekeepingDemo::Credentials.generate,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images:
     )
 
@@ -216,7 +216,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
         "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_container_user@127.0.0.1:5432/timekeeping_demo"
       },
       credentials: TimekeepingDemo::Credentials.generate,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images:
     )
     procfile_names = procfile.each_line.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
@@ -254,7 +254,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
         "TIMEKEEPING_DATABASE_URL" => timekeeping_url
       },
       credentials:,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images: { monolith: "sha256:#{'c' * 64}", timekeeping: "sha256:#{'d' * 64}" }
     )
     secrets = [*credentials.to_env.values, timekeeping_url, "tk_container_secret", "monolith_container_secret"]
@@ -292,7 +292,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
         "TIMEKEEPING_DATABASE_URL" => timekeeping_url
       },
       credentials:,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images: { monolith: "sha256:#{'e' * 64}", timekeeping: "sha256:#{'f' * 64}" }
     )
     private_key = credentials.to_env.fetch("TIMEKEEPING_TOKEN_PRIVATE_KEY")
@@ -354,7 +354,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
         "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_role@127.0.0.1:5432/timekeeping_demo"
       },
       credentials: TimekeepingDemo::Credentials.generate,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images: { monolith: "sha256:monolith-image", timekeeping: "sha256:timekeeping-image" }
     )
     specs = plan.prepares + plan.processes
@@ -396,12 +396,83 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
              "DB_USER" => "monolith_role", "TIMEKEEPING_DATABASE_URL" => timekeeping_url
            )).to be_nil
   end
+
+  context "reference listener" do
+    it "binds the reference listener to loopback and points every Timekeeping process's reference URL at it, with snapshots on the web port and no service token in any argument" do
+      credentials = TimekeepingDemo::Credentials.generate
+      processes = described_class.build(
+        root: Rails.root.to_s,
+        procfile: Rails.root.join("Procfile.timekeeping").read,
+        caller_env: {
+          "PATH" => ENV.fetch("PATH", "/usr/bin"),
+          "DB_USER" => "monolith_demo_user",
+          "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_demo_user@127.0.0.1:5432/timekeeping_demo"
+        },
+        credentials:,
+        ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
+        images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
+      ).processes
+
+      listener = processes.find { |spec| spec.name == "monolith_reference" }
+      expect(listener).not_to be_nil
+      expect(listener.app).to eq(:monolith)
+      expect(listener.argv).to include("tcp://127.0.0.1:3002", "config/timekeeping_reference.ru")
+      expect(listener.argv.join(" ")).not_to include("0.0.0.0")
+
+      timekeeping = processes.select { |spec| spec.app == :timekeeping }
+      expect(timekeeping.map(&:name)).to include("timekeeping_web")
+      timekeeping.each do |spec|
+        expect(spec.env.fetch("MONOLITH_REFERENCE_URL")).to eq("http://127.0.0.1:3002")
+        expect(spec.env.fetch("MONOLITH_SNAPSHOT_URL")).to eq("http://127.0.0.1:3000")
+      end
+
+      processes.each do |spec|
+        expect(spec.argv.join(" ")).not_to include(credentials.service_token)
+      end
+    end
+  end
+
+  context "web capacity keys" do
+    # "At the shipped settings (`WEB_CONCURRENCY=2`, `RAILS_MAX_THREADS=5`), 20 and 32 writers in flight at once, each making 10 creates, all get 2xx answers, and the entries stored equal the 2xx answers."
+    it "passes the caller's WEB_CONCURRENCY and RAILS_MAX_THREADS to every monolith process and to no Timekeeping process" do
+      build_with = lambda do |extra_env|
+        described_class.build(
+          root: Rails.root.to_s,
+          procfile: Rails.root.join("Procfile.timekeeping").read,
+          caller_env: {
+            "PATH" => ENV.fetch("PATH", "/usr/bin"),
+            "DB_USER" => "monolith_demo_user",
+            "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_demo_user@127.0.0.1:5432/timekeeping_demo"
+          }.merge(extra_env),
+          credentials: TimekeepingDemo::Credentials.generate,
+          ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
+          images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
+        ).processes
+      end
+
+      shipped = build_with.call("WEB_CONCURRENCY" => "2", "RAILS_MAX_THREADS" => "5")
+      monolith = shipped.select { |spec| spec.app == :monolith }
+      expect(monolith.map(&:name)).to include("monolith_web", "monolith_reference")
+      monolith.each do |spec|
+        expect(spec.env.fetch_values("WEB_CONCURRENCY", "RAILS_MAX_THREADS")).to eq(%w[2 5])
+      end
+      shipped.select { |spec| spec.app == :timekeeping }.each do |spec|
+        expect(spec.env.keys & %w[WEB_CONCURRENCY RAILS_MAX_THREADS]).to be_empty
+      end
+
+      build_with.call({}).each do |spec|
+        expect(spec.env.keys & %w[WEB_CONCURRENCY RAILS_MAX_THREADS]).to be_empty
+      end
+    end
+  end
 end
 
 RSpec.describe TimekeepingDemo::RuntimePlan do
   # "The runtime therefore starts the monolith web app, the Timekeeping web app, the Timekeeping relay worker,
   # the monolith relay worker and the invoice-operation worker, and nothing else."
-  it "builds exactly the two web apps, both relay workers and the invoice-operation worker from Procfile.timekeeping" do
+  # The monolith's reference listener runs beside them, so Timekeeping's
+  # reference read never waits for a monolith web thread.
+  it "builds exactly the two web apps, the reference listener, both relay workers and the invoice-operation worker from Procfile.timekeeping" do
     root = Rails.root.to_s
     caller_env = {
       "PATH" => ENV.fetch("PATH"),
@@ -415,14 +486,15 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
       procfile: File.read(Rails.root.join("Procfile.timekeeping")),
       caller_env:,
       credentials: TimekeepingDemo::Credentials.generate,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
     ).processes
 
     expect(specs.map(&:name)).to contain_exactly(
-      "monolith_web", "monolith_relay", "monolith_invoice_operations", "timekeeping_web", "timekeeping_relay"
+      "monolith_web", "monolith_reference", "monolith_relay", "monolith_invoice_operations", "timekeeping_web",
+      "timekeeping_relay"
     )
-    expect(specs.map(&:name).uniq.size).to eq(5)
+    expect(specs.map(&:name).uniq.size).to eq(6)
     # "The default worker is not started, because the seeded data already holds queued integration jobs and the default worker would run them."
     specs.each do |spec|
       expect(spec.argv).not_to include("config/solid_queue.yml")
@@ -450,12 +522,13 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
       procfile: File.read(Rails.root.join("Procfile.timekeeping")),
       caller_env:,
       credentials:,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
     ).processes
     monolith, timekeeping = specs.partition { |spec| spec.app == :monolith }
 
-    expect(monolith.map(&:name)).to contain_exactly("monolith_web", "monolith_relay", "monolith_invoice_operations")
+    expect(monolith.map(&:name)).to contain_exactly("monolith_web", "monolith_reference", "monolith_relay",
+                                                    "monolith_invoice_operations")
     expect(timekeeping.map(&:name)).to contain_exactly("timekeeping_web", "timekeeping_relay")
 
     timekeeping.each do |spec|
@@ -502,7 +575,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
     [shared_by_url, shared_by_db_user, shared_by_query_user].each do |caller_env|
       expect do
         described_class.build(root: Rails.root.to_s, procfile:, caller_env:, credentials:,
-                              ports: { monolith: 3000, timekeeping: 3100 },
+                              ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
                               images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" })
       end.to raise_error(TimekeepingDemo::ConfigurationError)
     end
@@ -520,7 +593,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
         "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_demo@127.0.0.1/timekeeping_demo"
       },
       credentials: TimekeepingDemo::Credentials.generate,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
     )
     specs = plan.processes
@@ -538,7 +611,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
     expect(monolith_urls.fetch("TIMEKEEPING_BASE_URL")).to eq("http://127.0.0.1:3100")
     timekeeping_env = specs.find { |spec| spec.name == "timekeeping_relay" }.env
     expect(timekeeping_env.fetch("MONOLITH_SNAPSHOT_URL")).to start_with("http://127.0.0.1:3000")
-    expect(timekeeping_env.fetch("MONOLITH_REFERENCE_URL")).to start_with("http://127.0.0.1:3000")
+    expect(timekeeping_env.fetch("MONOLITH_REFERENCE_URL")).to start_with("http://127.0.0.1:3002")
   end
 
   it "mounts a monolith volume at the storage root of each Rails environment the demo runs in" do
@@ -567,7 +640,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
         "SECRET_X" => "unrelated-caller-secret"
       },
       credentials: TimekeepingDemo::Credentials.generate,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
     ).processes
     expect(specs).not_to be_empty
@@ -601,7 +674,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
           "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_user@127.0.0.1:5432/timekeeping_development"
         }.merge(extra),
         credentials: TimekeepingDemo::Credentials.generate,
-        ports: { monolith: 3000, timekeeping: 3100 },
+        ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
         images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
       ).processes
     end
@@ -633,12 +706,13 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
     }
 
     specs = described_class.build(root: Rails.root.to_s, procfile:, caller_env:, credentials:,
-                                  ports: { monolith: 3000, timekeeping: 3100 },
+                                  ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
                                   images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }).processes
     timekeeping_specs = specs.select { |spec| spec.app == :timekeeping }
     monolith_specs = specs.select { |spec| spec.app == :monolith }
     expect(timekeeping_specs.map(&:name)).to contain_exactly("timekeeping_web", "timekeeping_relay")
-    expect(monolith_specs.map(&:name)).to contain_exactly("monolith_web", "monolith_relay", "monolith_invoice_operations")
+    expect(monolith_specs.map(&:name)).to contain_exactly("monolith_web", "monolith_reference", "monolith_relay",
+                                                          "monolith_invoice_operations")
 
     # "In the local demo each application reads these keys from its own process environment, and the two applications share no database credential."
     timekeeping_specs.each do |spec|
@@ -674,7 +748,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
     [extra_worker, unknown_placeholder].each do |procfile|
       expect do
         described_class.build(root: Rails.root.to_s, procfile:, caller_env:, credentials:,
-                              ports: { monolith: 3000, timekeeping: 3100 },
+                              ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
                               images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" })
       end.to raise_error(TimekeepingDemo::ConfigurationError)
     end
@@ -688,7 +762,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
     # "In the local demo each application reads these keys from its own process environment, and the two applications share no database credential."
     expect do
       described_class.build(root: Rails.root.to_s, procfile:, caller_env:, credentials:,
-                            ports: { monolith: 3000, timekeeping: 3100 },
+                            ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
                             images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" })
     end.to raise_error(TimekeepingDemo::ConfigurationError, /TIMEKEEPING_DATABASE_URL/)
   end
@@ -708,7 +782,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
     )
     specs = described_class.build(root: Rails.root.to_s, procfile: Rails.root.join("Procfile.timekeeping").read,
                                   caller_env:, credentials: TimekeepingDemo::Credentials.generate,
-                                  ports: { monolith: 3000, timekeeping: 3100 },
+                                  ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
                                   images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" })
                            .processes
     private_key, public_key = TimekeepingDemo::Credentials::ENV_KEYS.values_at(:private_key_pem, :public_key_pem)
@@ -731,7 +805,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
       caller_env: { "DB_USER" => "monolith_user",
                     "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_user@127.0.0.1:5432/timekeeping_demo" },
       credentials: TimekeepingDemo::Credentials.generate,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" },
       mounts: [dotenv]
     )
@@ -750,7 +824,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
       caller_env: { "DB_USER" => "monolith_user",
                     "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_user@127.0.0.1:5432/timekeeping_demo" },
       credentials: TimekeepingDemo::Credentials.generate,
-      ports: { monolith: 3000, timekeeping: 3100 },
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
       images: { timekeeping: "sha256:#{'b' * 64}" }
     )
 
@@ -766,7 +840,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
         caller_env: { "DB_USER" => "monolith_user",
                       "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_user@127.0.0.1:5432/timekeeping_demo" },
         credentials: TimekeepingDemo::Credentials.generate,
-        ports: { monolith: 3000, timekeeping: 3100 },
+        ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
         images: { timekeeping: "sha256:#{'b' * 64}" }
       )
     end.to raise_error(TimekeepingDemo::ConfigurationError, /comma/)

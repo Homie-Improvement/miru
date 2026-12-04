@@ -47,7 +47,7 @@ class IntegratedRuntime
   GROUP_LINE = /\A\d+\z/
   SMALLEST_GROUP = 2
 
-  attr_reader :monolith_url, :timekeeping_url, :credentials
+  attr_reader :monolith_url, :timekeeping_url, :reference_url, :credentials
 
   # Refuses to start while an earlier runtime is still running, refuses
   # databases whose names do not end in _test, prepares and resets the
@@ -69,7 +69,7 @@ class IntegratedRuntime
     TestDatabaseGuard.require_test_database_url!(child_monolith_url) unless child_monolith_url.strip.empty?
     TestDatabaseGuard.require_test_database_url!(timekeeping_database_url(env))
     credentials = TimekeepingDemo::Credentials.generate
-    ports = { monolith: free_port, timekeeping: free_port }
+    ports = { monolith: free_port, timekeeping: free_port, monolith_reference: free_port }
     clear_leftovers!(root, env)
     images = build_images!(root:, env:)
     prepare_timekeeping!(root:, env:, credentials:, ports:, image: images.fetch(:timekeeping))
@@ -325,6 +325,7 @@ class IntegratedRuntime
     @ports = ports
     @monolith_url = "http://#{HOST}:#{ports.fetch(:monolith)}"
     @timekeeping_url = "http://#{HOST}:#{ports.fetch(:timekeeping)}"
+    @reference_url = "http://#{HOST}:#{ports.fetch(:monolith_reference)}"
     @launcher = nil
     @stopped = false
   end
@@ -393,7 +394,8 @@ class IntegratedRuntime
           raise BootError, self.class.boot_error_message("launcher", "exited before the runtime was ready")
         end
 
-        waiting = { "monolith" => monolith_ready?, "timekeeping" => timekeeping_ready? }.reject { |_app, ready| ready }.keys
+        waiting = { "monolith" => monolith_ready?, "monolith reference listener" => reference_listener_ready?,
+                    "timekeeping" => timekeeping_ready? }.reject { |_app, ready| ready }.keys
         return if waiting.empty?
         raise BootError, self.class.boot_error_message(waiting.join(" and "), "not ready") if monotonic_now > deadline
 
@@ -427,6 +429,13 @@ class IntegratedRuntime
 
     def monolith_ready?
       get(URI.join(monolith_url, "/health")).is_a?(Net::HTTPSuccess)
+    end
+
+    # Timekeeping refuses every write until the reference read answers. The
+    # listener's controller answers a request with no service token 401, so
+    # that answer shows the listener has booted the app behind its gate.
+    def reference_listener_ready?
+      get(URI.join(reference_url, "/internal/v1/companies/0/reference")).is_a?(Net::HTTPUnauthorized)
     end
 
     # Authenticated, so a server that is not this runtime's Timekeeping, such
