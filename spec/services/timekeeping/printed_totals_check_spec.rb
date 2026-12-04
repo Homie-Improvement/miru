@@ -186,6 +186,15 @@ RSpec.describe Timekeeping::PrintedTotalsCheck do
 
       expect(mismatches.map { |m| [m.field, m.printed, m.expected] }).to eq([[:discount, nil, "$10.00"]])
     end
+
+    it "accepts two taxes that share a name and reports a repeated row" do
+      expected = expected_print.merge(taxes: [["VAT", "$5.00"], ["VAT", "$10.00"]])
+
+      expect(described_class.mismatches(invoice_id: 5, printed: expected, expected:)).to eq([])
+
+      repeated = expected.merge(taxes: [["VAT", "$5.00"], ["VAT", "$5.00"], ["VAT", "$10.00"]])
+      expect(described_class.mismatches(invoice_id: 5, printed: repeated, expected:).map(&:field)).to eq([:taxes])
+    end
   end
 
   context "more tests 20" do

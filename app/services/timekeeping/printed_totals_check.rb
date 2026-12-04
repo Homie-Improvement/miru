@@ -92,7 +92,10 @@ module Timekeeping
     end
 
     # Tax rows are compared as sorted lists, so the order the template prints
-    # them in does not matter, while a changed, missing or extra row does.
+    # them in does not matter, while a changed or missing row does, and so
+    # does a repeated row under an expected label. The PDF text has no row
+    # markup, so only rows under expected labels are read: a tax row printed
+    # under any other label is not seen here. A wrong grand total still fails.
     def tax_mismatches(invoice_id, printed_taxes, expected_taxes)
       printed_rows = sorted_rows(printed_taxes)
       expected_rows = sorted_rows(expected_taxes)

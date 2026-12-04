@@ -45,4 +45,33 @@ RSpec.describe PdfGeneration::PrintedInvoiceText do
       expect(printed[:taxes]).to eq([["Tax", "$52.50"]])
     end
   end
+
+  context "with line item text that starts with a total's label" do
+    it "reads only the totals printed from the sub-total row on" do
+      labels = { sub_total: "Sub total", total: "Total due", discount: "Discount", taxes: ["Tax"] }
+      text = "Discount for early payment 1 $50.00\nSub total of last month 2 $25.00\n" \
+             "Sub total $75.00\nTax $6.56\nTotal due $81.56\n"
+
+      expect(described_class.read(text, labels:)).to eq(
+        sub_total: "$75.00", total: "$81.56", discount: nil, taxes: [["Tax", "$6.56"]]
+      )
+    end
+
+    it "reads no total when the PDF prints no sub-total row" do
+      labels = { sub_total: "Sub total", total: "Total due", discount: "Discount", taxes: ["Tax"] }
+
+      expect(described_class.read("Tax $6.56\nTotal due $81.56\n", labels:)).to eq(
+        sub_total: nil, total: nil, discount: nil, taxes: [["Tax", nil]]
+      )
+    end
+  end
+
+  context "with two taxes that share a name" do
+    it "reads one row for each printed amount" do
+      labels = { sub_total: "Sub total", total: "Total due", discount: "Discount", taxes: ["VAT", "VAT"] }
+      text = "Sub total $100.00\nVAT $5.00\nVAT $2.00\nTotal due $107.00\n"
+
+      expect(described_class.read(text, labels:)[:taxes]).to eq([["VAT", "$5.00"], ["VAT", "$2.00"]])
+    end
+  end
 end
