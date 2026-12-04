@@ -33,6 +33,13 @@ stored_statuses: 2xx
 # because the agent's own deletion holds that lock during the detach. A
 # detach naming another company's agent, or an agent no company has, that
 # detached nothing stores no receipt and leaves no row for either company.
+# A detach_entries receipt also stores the fact_mark its body carries, which
+# the monolith takes after it holds the agent's row lock. It refuses an entry
+# write only when its mark is higher than the write token's fact_mark, so a
+# detach whose agent deletion rolled back does not refuse later writes.
+# Receipts stored before marks existed hold 0 and never refuse; a receipt
+# stored with no mark refuses every write naming the agent, because its
+# order against the write is unknown.
 owned_target_stored_operations: [detach_entries]
 
 key_sources:

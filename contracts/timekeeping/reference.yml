@@ -1,6 +1,8 @@
 # The reference read Timekeeping makes before a background write
 # (docs/architecture/timekeeping-soa.md section 3.4). The monolith serves it;
-# every key list here is exact.
+# every key list here is exact. User-delegated entry writes never read it:
+# they are decided on the facts their signed token carries
+# (entry_api.yml token_claims).
 name: reference
 source: docs/architecture/timekeeping-soa.md section 3.4
 schema_version: 1
@@ -35,7 +37,7 @@ rules:
     Every fact belongs to the company in the path. Users are the company's
     employed users, with their role in that company. Agents are every agent of
     the company, active or not, each with only its id and the user it belongs
-    to, so Timekeeping can check design rule S7 before an entry write.
+    to.
   missing_project: A requested project the company does not own is listed in missing_project_ids exactly like an id that does not exist, with none of its facts.
   owned_agents: >-
     owned_agent_ids lists the requested agent_ids that are agents of the

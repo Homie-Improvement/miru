@@ -49,7 +49,19 @@ headers:
 # or "write"; a token signed for reads is refused on every write route.
 # primary_role is the user's lowest-id role in the company; the locked-entry
 # and billed-change rules decide on it, and on role when a token has none.
-token_claims: [sub, company_id, role, primary_role, purpose]
+# A write is decided only on the facts its token carries, never on a callback
+# to the monolith (docs/architecture/timekeeping-soa.md section 3.4). The
+# monolith reads them for that one write, scoped to the ids it names:
+# edit_days; users, as {id, role}, for the acting user, a user_id the body
+# names and each target entry's owner; projects, as {id, company_id, billable,
+# member}, with an unowned id in missing_project_ids; agents, as {id,
+# user_id}, with an unowned or row-locked id in missing_agent_ids; fact_mark,
+# the monolith mark a detach-entries is ordered against; and body_digest, the
+# RequestFingerprint digest of the body sent, or of {} when none is sent. A
+# write token missing any fact but body_digest, or signed for another company
+# or another body, is refused with 503 reference_unavailable.
+token_claims: [sub, company_id, role, primary_role, purpose, edit_days, users, projects, missing_project_ids, agents,
+               missing_agent_ids, fact_mark, body_digest]
 privileged_roles: [owner, admin]
 
 request:
