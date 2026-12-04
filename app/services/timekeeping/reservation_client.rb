@@ -41,8 +41,11 @@ module Timekeeping
     # own reason, not an error the contract defines.
     CLAIM_LOCK_BUSY_REASON = "claim_lock_busy"
 
+    # admit checks what prepare checks and stores nothing, so the contract
+    # grants it under the prepare operation.
     OPERATIONS = {
       "prepare" => ServiceToken::RESERVATIONS_PREPARE,
+      "admit" => ServiceToken::RESERVATIONS_PREPARE,
       "commit" => ServiceToken::RESERVATIONS_COMMIT,
       "abort" => ServiceToken::RESERVATIONS_ABORT,
       "mark_billed" => ServiceToken::INVOICES_MARK_BILLED
@@ -84,6 +87,15 @@ module Timekeeping
         Row.new(status: 200,
                 matches: ->(body) { OPERATION_STATES.include?(body["state"]) && !entries_in(body).nil? },
                 outcome: ->(body) { { state: body["state"], entries: entries_in(body) } }),
+        CONFLICT_ROW,
+        *RETRYABLE_ROWS
+      ],
+      # An admit stores no operation, so its 200 carries no state: it lists
+      # the admitted entries, each with the company the service holds it
+      # under, and stands for a prepared check.
+      admit: [
+        Row.new(status: 200, matches: ->(body) { !entries_in(body).nil? },
+                outcome: ->(body) { { state: PREPARED, entries: entries_in(body) } }),
         CONFLICT_ROW,
         *RETRYABLE_ROWS
       ],
@@ -176,7 +188,7 @@ module Timekeeping
       return outcome if outcome.state == REFUSED
 
       conflicts = local_conflicts(request, outcome)
-      return Invoices::ReservationOutcome.new(state: REFUSED, conflicts:, counts: {}) if conflicts&.any?
+      return refused(conflicts) if conflicts&.any?
       return retryable(CLAIM_LOCK_BUSY_REASON) if conflicts.nil? && outcome.state == PREPARED
 
       outcome
@@ -212,26 +224,36 @@ module Timekeeping
       outcome_for(:mark_billed, send_route("mark_billed", request))
     end
 
-    # The contract has no admit route. A live sent invoice changes no
-    # reservations, so the local claim check, which writes nothing, answers.
-    # It first takes the per-entry claim lock that a draft's prepare takes, so
-    # a draft and a sent invoice saving the same entry at once cannot both
-    # miss each other's claim. The lock lasts until the invoice transaction
-    # ends.
+    # Checks the entries a live sent invoice gains. A sent invoice changes no
+    # reservations, so this posts the contract's admit route, which applies
+    # prepare's conflict rules and stores nothing. The service, not the
+    # relay-fed projection, says whether each entry is the request's
+    # company's, so an entry the projection has not received yet can be
+    # admitted.
     #
-    # It never waits for a claim lock. A save keeps every claim lock an earlier
-    # prepare or admit took, so two saves over the same entries in opposite
-    # order would otherwise each wait for the other's lock. When another
-    # transaction holds one, admit answers retryable with
-    # CLAIM_LOCK_BUSY_REASON; the boundary raises on it, so the save rolls
-    # back and releases every lock it took. The verdict itself comes from
-    # LegacyReservations#admit, which the claim list read here does not
-    # replace.
+    # The local claim check runs first and takes the per-entry claim lock
+    # that a draft's prepare takes, so a draft and a sent invoice saving the
+    # same entry at once cannot both miss each other's claim. The lock lasts
+    # until the invoice transaction ends. It never waits for a claim lock: a
+    # save keeps every claim lock an earlier prepare or admit took, so two
+    # saves over the same entries in opposite order would otherwise each wait
+    # for the other's lock. When another transaction holds one, admit answers
+    # retryable with CLAIM_LOCK_BUSY_REASON and sends nothing; the boundary
+    # raises on it, so the save rolls back and releases every lock it took.
+    #
+    # The answer is then checked as prepare's is: the company of every
+    # admitted entry, then the claims of other kept invoices, which the
+    # service cannot see.
     def admit(request)
       ApplicationRecord.transaction do
-        next retryable(CLAIM_LOCK_BUSY_REASON) if @claim_check.conflicts(request).nil?
+        claims = @claim_check.conflicts(request)
+        next retryable(CLAIM_LOCK_BUSY_REASON) if claims.nil?
 
-        Invoices::LegacyReservations.new.admit(request)
+        outcome = outcome_for(:admit, send_route("admit", request))
+        next outcome if outcome.state == REFUSED
+
+        conflicts = company_and_claim_conflicts(request, outcome, claims)
+        conflicts.any? ? refused(conflicts) : outcome
       end
     end
 
@@ -248,13 +270,26 @@ module Timekeeping
       # opposite order would otherwise each wait for the other's lock. The
       # company check needs no lock, so its refusal stands when a lock is busy.
       def local_conflicts(request, outcome)
-        accepted = OPERATION_STATES.include?(outcome.state)
-        mismatches = accepted ? self.class.company_mismatches(request, outcome.entries) : []
         claims = @claim_check.conflicts(request)
-        return mismatches.presence if claims.nil?
+        return company_conflicts(request, outcome).presence if claims.nil?
 
+        company_and_claim_conflicts(request, outcome, claims)
+      end
+
+      # The company conflicts, then the claims the company check did not
+      # already refuse, so no entry is reported twice.
+      def company_and_claim_conflicts(request, outcome, claims)
+        mismatches = company_conflicts(request, outcome)
         mismatched_ids = mismatches.pluck(:entry_id)
         mismatches + claims.reject { |conflict| mismatched_ids.include?(conflict[:entry_id]) }
+      end
+
+      # A retryable answer lists no entries, so only an accepted one is
+      # checked.
+      def company_conflicts(request, outcome)
+        return [] unless OPERATION_STATES.include?(outcome.state)
+
+        self.class.company_mismatches(request, outcome.entries)
       end
 
       # The prepare answer as the service gave it, without the company and
@@ -306,6 +341,10 @@ module Timekeeping
         end
         fields = row ? row.outcome.call(body) : { state: RETRYABLE }
         Invoices::ReservationOutcome.new(**{ conflicts: [], counts: {} }.merge(fields))
+      end
+
+      def refused(conflicts)
+        Invoices::ReservationOutcome.new(state: REFUSED, conflicts:, counts: {})
       end
 
       def retryable(reason)
