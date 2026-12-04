@@ -36,7 +36,7 @@ Add a second check that works inside one snapshot, beside the before/after compa
 - The expected side is built from the invoice alone, without printing: `InvoiceTotals#printed_rows`.
 - The snapshot stores both as `[:printed_row, invoice_id, row]` and `[:expected_row, invoice_id, row]`. `FinancialSnapshot.misprints(snapshot)` returns each row where they differ.
 - Read the PDF, not the HTML. Print CSS can hide the correct total and show a wrong one. Chrome applies that CSS before printing, so only the PDF shows what the client sees.
-- Fail closed. A missing line reads as `nil` and counts as a misprint. Two "Total Due" lines anywhere in the document give a `nil` total. An extra line is kept as `unexpected_<n>`. A snapshot with no printed rows at all (an old-format file) still fails, because `:total` is always required. A print failure raises `PrintFailed` naming the invoice; it never skips it.
+- Fail closed. A missing line reads as `nil` and counts as a misprint. Two "Total Due" lines anywhere in the document give a `nil` total. An extra line is kept as `unexpected_<n>`. The one exception is a line that continues a wrapped label: it is joined into that row, and the row keeps its printed value (see `rejoin-wrapped-pdf-labels-by-the-expected-label-and-keep-the-printed-value.md`). A snapshot with no printed rows at all (an old-format file) still fails, because `:total` is always required. A print failure raises `PrintFailed` naming the invoice; it never skips it.
 - Let the expected rows decide which optional rows exist. A zero discount has no expected row, so its absence is not a misprint.
 
 ## Why it matters
