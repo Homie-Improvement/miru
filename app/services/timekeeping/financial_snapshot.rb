@@ -115,7 +115,7 @@ module Timekeeping
       differences.each { |difference| Rails.event.notify(FinancialSnapshotChanged.new(difference)) }
     end
 
-    def initialize(company:, render: PRINT_INVOICE)
+    def initialize(company:, render:)
       @company = company
       @render = render
     end
