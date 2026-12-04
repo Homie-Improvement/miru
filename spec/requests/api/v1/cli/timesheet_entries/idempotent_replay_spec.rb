@@ -194,113 +194,111 @@ RSpec.describe "Api::V1::Cli::TimesheetEntries legacy replay by Idempotency-Key"
   end
 
   context "more tests 3", type: :request do
-require "json"
-require "securerandom"
-require_relative "../../../../../support/timekeeping/fake_timekeeping"
-  let(:cli_resend_base_url) { "http://timekeeping.test" }
-  let(:cli_resend_fake) { TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key) }
+    require_relative "../../../../../support/timekeeping/fake_timekeeping"
+    let(:cli_resend_base_url) { "http://timekeeping.test" }
+    let(:cli_resend_fake) { TimekeepingContract::FakeTimekeeping.new(token_public_key: timekeeping_key_pair.public_key) }
 
-  around do |example|
-    with_timekeeping_env(Timekeeping::EntryApiClient::BASE_URL_ENV, cli_resend_base_url) do
-      with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV, timekeeping_key_pair.to_pem) { example.run }
+    around do |example|
+      with_timekeeping_env(Timekeeping::EntryApiClient::BASE_URL_ENV, cli_resend_base_url) do
+        with_timekeeping_env(Timekeeping::UserToken::PRIVATE_KEY_ENV, timekeeping_key_pair.to_pem) { example.run }
+      end
     end
-  end
 
-  before do
-    cli_resend_fake.register_company(id: company.id, edit_days: company.timesheet_edit_days)
-    cli_resend_fake.register_user(id: user.id, company_id: company.id, role: "employee")
-    cli_resend_fake.register_project(id: project.id, company_id: company.id)
-    route_timekeeping_to_fake(cli_resend_fake, base_url: cli_resend_base_url)
-    TimekeepingOwnership.current.update!(owner: "timekeeping", generation: 2, handoff_step: nil)
-    cli_resend_fake.generation = 2
-  end
+    before do
+      cli_resend_fake.register_company(id: company.id, edit_days: company.timesheet_edit_days)
+      cli_resend_fake.register_user(id: user.id, company_id: company.id, role: "employee")
+      cli_resend_fake.register_project(id: project.id, company_id: company.id)
+      route_timekeeping_to_fake(cli_resend_fake, base_url: cli_resend_base_url)
+      TimekeepingOwnership.current.update!(owner: "timekeeping", generation: 2, handoff_step: nil)
+      cli_resend_fake.generation = 2
+    end
 
-  it "stores one Timekeeping entry when a keyless CLI create that committed but timed out is run again" do
-    note = "keyless-cli-resend-#{SecureRandom.hex(4)}"
-    params = { timesheet_entry: { project_id: project.id, duration_minutes: 45, work_date: Date.current.iso8601, note:,
-                                  bill_status: "unbilled" } }
-    lost_answers = 0
-    # Timekeeping commits the create, then the monolith never reads the answer.
-    stub_request(:post, ->(uri) { uri.host == "timekeeping.test" && uri.path.end_with?("/entries") })
-      .to_return do |request|
-        answer = cli_resend_fake.call("POST", request.uri.request_uri, headers: request.headers,
-                                                                       body: JSON.parse(request.body))
-        if lost_answers.zero?
-          lost_answers += 1
-          raise Net::ReadTimeout
+    it "stores one Timekeeping entry when a keyless CLI create that committed but timed out is run again" do
+      note = "keyless-cli-resend-#{SecureRandom.hex(4)}"
+      params = { timesheet_entry: { project_id: project.id, duration_minutes: 45, work_date: Date.current.iso8601, note:,
+                                    bill_status: "unbilled" } }
+      lost_answers = 0
+      # Timekeeping commits the create, then the monolith never reads the answer.
+      stub_request(:post, ->(uri) { uri.host == "timekeeping.test" && uri.path.end_with?("/entries") })
+        .to_return do |request|
+          answer = cli_resend_fake.call("POST", request.uri.request_uri, headers: request.headers,
+                                                                         body: JSON.parse(request.body))
+          if lost_answers.zero?
+            lost_answers += 1
+            raise Net::ReadTimeout
+          end
+          { status: answer.status, body: JSON.generate(answer.body),
+            headers: { "Content-Type" => "application/json" }.merge(answer.headers.to_h) }
         end
-        { status: answer.status, body: JSON.generate(answer.body),
-          headers: { "Content-Type" => "application/json" }.merge(answer.headers.to_h) }
-      end
 
-    send_request :post, api_v1_cli_timesheet_entries_path, params:, headers: cli_auth_headers(cli_token)
-    expect(response.status).to be >= 500
+      send_request :post, api_v1_cli_timesheet_entries_path, params:, headers: cli_auth_headers(cli_token)
+      expect(response.status).to be >= 500
 
-    send_request :post, api_v1_cli_timesheet_entries_path, params:, headers: cli_auth_headers(cli_token)
-    # The run again is answered with the entry already stored, not as saved.
-    expect(response).to have_http_status(:conflict)
-    expect(json_response["reason"]).to eq("matches_earlier_save")
+      send_request :post, api_v1_cli_timesheet_entries_path, params:, headers: cli_auth_headers(cli_token)
+      # The run again is answered with the entry already stored, not as saved.
+      expect(response).to have_http_status(:conflict)
+      expect(json_response["reason"]).to eq("matches_earlier_save")
 
-    stored = Timekeeping::EntryApiClient.new(base_url: cli_resend_base_url).list_entries(
-      company_id: company.id, user_id: user.id, from: Date.current - 1, to: Date.current + 1
-    ).select { |entry| entry["note"] == note }
-    # "a save that is re-sent after a failed answer stores ONE entry, whichever client sends it: the web form (Save clicked again), the CLI/MCP path, and an API call with no `Idempotency-Key`."
-    expect(stored.size).to eq(1)
-    expect(json_response["stored_entry_id"]).to eq(stored.first["id"])
-  end
+      stored = Timekeeping::EntryApiClient.new(base_url: cli_resend_base_url).list_entries(
+        company_id: company.id, user_id: user.id, from: Date.current - 1, to: Date.current + 1
+      ).select { |entry| entry["note"] == note }
+      # "a save that is re-sent after a failed answer stores ONE entry, whichever client sends it: the web form (Save clicked again), the CLI/MCP path, and an API call with no `Idempotency-Key`."
+      expect(stored.size).to eq(1)
+      expect(json_response["stored_entry_id"]).to eq(stored.first["id"])
+    end
 
-  # Timekeeping commits the first create sent to it, then the monolith never
-  # reads that answer, so the first tool call fails after its write committed.
-  def lose_first_mcp_resend_answer
-    lost_answers = 0
-    stub_request(:post, ->(uri) { uri.host == "timekeeping.test" && uri.path.end_with?("/entries") })
-      .to_return do |request|
-        answer = cli_resend_fake.call("POST", request.uri.request_uri, headers: request.headers,
-                                                                       body: JSON.parse(request.body))
-        if lost_answers.zero?
-          lost_answers += 1
-          raise Net::ReadTimeout
+    # Timekeeping commits the first create sent to it, then the monolith never
+    # reads that answer, so the first tool call fails after its write committed.
+    def lose_first_mcp_resend_answer
+      lost_answers = 0
+      stub_request(:post, ->(uri) { uri.host == "timekeeping.test" && uri.path.end_with?("/entries") })
+        .to_return do |request|
+          answer = cli_resend_fake.call("POST", request.uri.request_uri, headers: request.headers,
+                                                                         body: JSON.parse(request.body))
+          if lost_answers.zero?
+            lost_answers += 1
+            raise Net::ReadTimeout
+          end
+          { status: answer.status, body: JSON.generate(answer.body),
+            headers: { "Content-Type" => "application/json" }.merge(answer.headers.to_h) }
         end
-        { status: answer.status, body: JSON.generate(answer.body),
-          headers: { "Content-Type" => "application/json" }.merge(answer.headers.to_h) }
-      end
-  end
+    end
 
-  def call_mcp_time_create_for_resend(note, idempotency_key: nil)
-    MCP::Miru::Tools::TimeCreateTool.call(
-      project_id: project.id, duration_minutes: 45, work_date: Date.current.iso8601, note:,
-      idempotency_key:, server_context: { authorization: cli_token }
-    )
-  end
+    def call_mcp_time_create_for_resend(note, idempotency_key: nil)
+      MCP::Miru::Tools::TimeCreateTool.call(
+        project_id: project.id, duration_minutes: 45, work_date: Date.current.iso8601, note:,
+        idempotency_key:, server_context: { authorization: cli_token }
+      )
+    end
 
-  def stored_mcp_resend_entries(note)
-    Timekeeping::EntryApiClient.new(base_url: cli_resend_base_url).list_entries(
-      company_id: company.id, user_id: user.id, from: Date.current - 1, to: Date.current + 1
-    ).select { |entry| entry["note"] == note }
-  end
+    def stored_mcp_resend_entries(note)
+      Timekeeping::EntryApiClient.new(base_url: cli_resend_base_url).list_entries(
+        company_id: company.id, user_id: user.id, from: Date.current - 1, to: Date.current + 1
+      ).select { |entry| entry["note"] == note }
+    end
 
-  it "stores one Timekeeping entry when an MCP time_create that committed but failed is called again with the same tool key" do
-    note = "mcp-keyed-resend-#{SecureRandom.hex(4)}"
-    lose_first_mcp_resend_answer
+    it "stores one Timekeeping entry when an MCP time_create that committed but failed is called again with the same tool key" do
+      note = "mcp-keyed-resend-#{SecureRandom.hex(4)}"
+      lose_first_mcp_resend_answer
 
-    expect(call_mcp_time_create_for_resend(note, idempotency_key: "mcp-tool-key-#{note}").error?).to be(true)
-    expect(call_mcp_time_create_for_resend(note, idempotency_key: "mcp-tool-key-#{note}").error?).to be(false)
+      expect(call_mcp_time_create_for_resend(note, idempotency_key: "mcp-tool-key-#{note}").error?).to be(true)
+      expect(call_mcp_time_create_for_resend(note, idempotency_key: "mcp-tool-key-#{note}").error?).to be(false)
 
-    expect(stored_mcp_resend_entries(note).size).to eq(1)
-  end
+      expect(stored_mcp_resend_entries(note).size).to eq(1)
+    end
 
-  it "stores one Timekeeping entry when an MCP time_create that committed but failed is called again with no tool key" do
-    note = "mcp-keyless-resend-#{SecureRandom.hex(4)}"
-    lose_first_mcp_resend_answer
+    it "stores one Timekeeping entry when an MCP time_create that committed but failed is called again with no tool key" do
+      note = "mcp-keyless-resend-#{SecureRandom.hex(4)}"
+      lose_first_mcp_resend_answer
 
-    expect(call_mcp_time_create_for_resend(note).error?).to be(true)
-    resend = JSON.parse(call_mcp_time_create_for_resend(note).content.first.fetch(:text))
+      expect(call_mcp_time_create_for_resend(note).error?).to be(true)
+      resend = JSON.parse(call_mcp_time_create_for_resend(note).content.first.fetch(:text))
 
-    # The call again is answered with the entry already stored, not as saved.
-    expect(resend["status"]).to eq(409)
-    expect(resend.dig("data", "reason")).to eq("matches_earlier_save")
-    expect(stored_mcp_resend_entries(note).size).to eq(1)
-    expect(resend.dig("data", "stored_entry_id")).to eq(stored_mcp_resend_entries(note).first["id"])
-  end
+      # The call again is answered with the entry already stored, not as saved.
+      expect(resend["status"]).to eq(409)
+      expect(resend.dig("data", "reason")).to eq("matches_earlier_save")
+      expect(stored_mcp_resend_entries(note).size).to eq(1)
+      expect(resend.dig("data", "stored_entry_id")).to eq(stored_mcp_resend_entries(note).first["id"])
+    end
   end
 end
