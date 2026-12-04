@@ -33,6 +33,24 @@ module Timekeeping
       end
     end
 
+    MATCHES_EARLIER_SAVE_REASON = "matches_earlier_save"
+
+    # Raised when a create sent without an Idempotency-Key took the key of an
+    # earlier identical create whose answer failed, and that earlier create
+    # turned out to be stored. Without a key the server cannot tell a re-send
+    # from a second save with the same values, so it does not answer success:
+    # a second save would then be reported as recorded while nothing was
+    # stored for it. Rendered as 409 matches_earlier_save with the stored
+    # entry's id; the key is released, so the same save sent again is stored.
+    class EarlierSaveStored < StandardError
+      attr_reader :entry_id
+
+      def initialize(entry_id)
+        @entry_id = entry_id
+        super(MATCHES_EARLIER_SAVE_REASON)
+      end
+    end
+
     # What a bulk move or delete did. entries are the requested entries found
     # inside the scope, in request order. refusal is what the caller's check
     # answered; when it is set nothing was written. written is true once at
@@ -76,20 +94,30 @@ module Timekeeping
     # Fixed namespace for the version 5 UUIDs used as detach operation ids.
     DETACH_OPERATION_NAMESPACE = "3d0f7a52-8c1e-4b6a-9f2d-5e7c1a9b4d60"
 
-    attr_reader :context, :local_owner, :write_client, :read_client, :service_client, :ownership_reader
+    attr_reader :context, :local_owner, :write_client, :read_client, :service_client, :ownership_reader,
+                :pending_create_keys
 
     # local_owner takes Timekeeping::LocalOwner.call's keywords and answers its
-    # Outcome; it writes the prepared monolith's store.
+    # Outcome; it writes the prepared monolith's store. pending_create_keys
+    # answers Timekeeping::PendingCreateKeys.with_key.
     # :reek:LongParameterList
     def initialize(context:, local_owner: LocalOwner, write_client: EntryWriteClient.new,
                    read_client: EntryApiClient.new, service_client: ServiceCommandClient.new,
-                   ownership_reader: LockedOwnership)
+                   ownership_reader: LockedOwnership, pending_create_keys: PendingCreateKeys)
       @context = context
       @local_owner = local_owner
       @write_client = write_client
       @read_client = read_client
       @service_client = service_client
       @ownership_reader = ownership_reader
+      @pending_create_keys = pending_create_keys
+      @wrote_entry = false
+    end
+
+    # True once a create through this gateway wrote a new entry, false while
+    # every create it ran was answered from a stored receipt.
+    def wrote_entry?
+      @wrote_entry
     end
 
     # Pure: the operation id of one detach attempt. The context's request_id
@@ -159,9 +187,18 @@ module Timekeeping
     # write for the user the block resolves. Returns the created
     # TimesheetEntry: saved on the legacy branch, unsaved when another store
     # owns the entries. A legacy retry with the client's own key returns a
-    # read-only copy of the entry the first attempt committed.
+    # read-only copy of the entry the first attempt committed. A create sent
+    # without a key runs under the key PendingCreateKeys gives it; when that
+    # key's earlier create was stored, it raises EarlierSaveStored instead of
+    # returning the earlier entry.
     # :reek:LongParameterList
     def create(project:, attributes:, user: nil, requested_user_id: nil, expected_generation: nil, &resolve_user)
+      slot = context.pending_create_slot
+      unless slot.nil? || context.idempotency_key
+        return create_under_pending_key(slot, project:, attributes:, user:, requested_user_id:,
+                                              expected_generation:, resolve_user:)
+      end
+
       perform(expected_generation) do |ownership, owner|
         case owner
         when :legacy
@@ -351,6 +388,32 @@ module Timekeeping
 
     private
 
+      # Runs a create sent without an Idempotency-Key under the key its slot
+      # gives it, through a gateway whose context carries that key, so every
+      # owner stores and replays the receipt as for a client's own key. The
+      # key is taken outside the write's transaction, so a write that rolls
+      # back still leaves the key for the re-send. Only a success releases it.
+      # Any other outcome, a refusal included, leaves the key for the slot's
+      # next create: another try under the same key may still commit, and a
+      # refused try stores no receipt, so its re-send is evaluated again.
+      # :reek:LongParameterList
+      def create_under_pending_key(slot, project:, attributes:, user:, requested_user_id:, expected_generation:,
+                                   resolve_user:)
+        entry, wrote = pending_create_keys.with_key(company_id: context.company.id, slot:) do |key|
+          keyed = self.class.new(context: context.with(idempotency_key: key, pending_create_slot: nil), local_owner:,
+                                 write_client:, read_client:, service_client:, ownership_reader:, pending_create_keys:)
+          [keyed.create(project:, attributes:, user:, requested_user_id:, expected_generation:, &resolve_user),
+           keyed.wrote_entry?]
+        end
+        # Answered from a receipt: the key came from an earlier identical
+        # create whose answer failed but whose entry was stored. That may be
+        # this save's own re-send or a second save with the same values, so
+        # it is reported as neither saved nor failed (EarlierSaveStored).
+        raise EarlierSaveStored, entry.id unless wrote
+
+        entry
+      end
+
       # One gateway transaction for the whole request, so a refusal at any
       # entry rolls back every write before it and is counted once. The block
       # answers whether anything was written.
@@ -492,7 +555,10 @@ module Timekeeping
       # already did. The event is raised inside the gateway's transaction, as
       # after_create raises it, so a rollback also drops its stored copy.
       def created_entry(entry, replayed:)
-        entry.notify_created(actor: context.actor) unless replayed
+        unless replayed
+          @wrote_entry = true
+          entry.notify_created(actor: context.actor)
+        end
         entry
       end
 
@@ -877,19 +943,14 @@ module Timekeeping
       end
 
       # The key a forwarded write of the same request sends, so a receipt
-      # stored by either owner answers a retry after ownership moves. It is
-      # seeded by the request's own Idempotency-Key, or by the request id when
-      # the request sent none, as EntryWriteClient seeds it.
+      # stored by either owner answers a retry after ownership moves. Both
+      # seed it from WriteContext#key_seed.
       def request_key(operation, entry_id = nil)
-        EntryWriteClient.idempotency_key(request_id: key_seed, operation: operation.to_s, entry_id:)
+        EntryWriteClient.idempotency_key(request_id: context.key_seed, operation: operation.to_s, entry_id:)
       end
 
       def bulk_request_key(operation, entry_ids)
-        EntryWriteClient.bulk_idempotency_key(request_id: key_seed, operation: operation.to_s, entry_ids:)
-      end
-
-      def key_seed
-        context.idempotency_key || context.request_id
+        EntryWriteClient.bulk_idempotency_key(request_id: context.key_seed, operation: operation.to_s, entry_ids:)
       end
 
       # The create body a forwarded and a local create both send. Only the
@@ -1191,6 +1252,7 @@ module Timekeeping
         project.timesheet_entries.new(attributes).tap do |entry|
           entry.user = user
           entry.save!
+          @wrote_entry = true
         end
       end
 

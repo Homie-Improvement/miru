@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, MutableRefObject } from "react";
 
 import { timesheetEntryApi } from "apis/api";
-import { newIdempotencyKey } from "apis/idempotency";
+import { sendWithHeldKey, useSaveKeys } from "apis/saveKeys";
 import { useTimesheetEntries } from "context/TimesheetEntries";
 import { TimeEntryFormContext } from "context/TimesheetEntries/TimeEntryFormContext";
 import { useUserContext } from "context/UserContext";
@@ -13,6 +13,7 @@ import DesktopTimeEntryForm from "./DesktopTimeEntryForm";
 import MobileEntryForm from "./MobileEntryForm";
 
 const AddEntry = () => {
+  const saveKeys = useSaveKeys();
   const {
     editEntryId,
     selectedEmployeeId,
@@ -111,14 +112,12 @@ const AddEntry = () => {
 
   const handleSave = async () => {
     removeLocalStorageItems();
-    const tse = getPayload();
-    const res = await timesheetEntryApi.create(
-      {
-        project_id: projectId,
-        timesheet_entry: tse,
-      },
-      newIdempotencyKey(),
-      selectedEmployeeId
+    const payload = { project_id: projectId, timesheet_entry: getPayload() };
+    const res = await sendWithHeldKey(
+      saveKeys,
+      "create",
+      { payload, userId: selectedEmployeeId },
+      key => timesheetEntryApi.create(payload, key, selectedEmployeeId)
     );
 
     if (res.status === 200) {
@@ -136,14 +135,12 @@ const AddEntry = () => {
   };
 
   const handleEdit = async () => {
-    const tsEntry = getPayload();
-    const updateRes = await timesheetEntryApi.update(
-      editEntryId,
-      {
-        project_id: projectId,
-        timesheet_entry: tsEntry,
-      },
-      newIdempotencyKey()
+    const payload = { project_id: projectId, timesheet_entry: getPayload() };
+    const updateRes = await sendWithHeldKey(
+      saveKeys,
+      `update:${editEntryId}`,
+      payload,
+      key => timesheetEntryApi.update(editEntryId, payload, key)
     );
 
     if (updateRes.status >= 200 && updateRes.status < 300) {

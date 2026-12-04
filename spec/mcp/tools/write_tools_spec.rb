@@ -180,6 +180,23 @@ RSpec.describe "MCP write tools" do
       expect(MCP::Miru::ApiProxy).to have_received(:request).once
     end
 
+    it "passes the tool's idempotency key to the proxy so it reaches the app as Idempotency-Key" do
+      allow(MCP::Miru::ApiProxy).to receive(:request).and_return(result)
+      expect_owner_state!
+
+      MCP::Miru::Tools::TimeCreateTool.call(
+        project_id: 1,
+        duration_minutes: 60,
+        work_date: "2026-04-22",
+        idempotency_key: "k1",
+        server_context:
+      )
+
+      expect(MCP::Miru::ApiProxy).to have_received(:request).with(
+        hash_including(method: :post, path: "/api/v1/cli/timesheet_entries", idempotency_key: "k1")
+      )
+    end
+
     it "skips idempotency store for dry_run writes" do
       allow(MCP::Miru::IdempotencyStore).to receive(:fetch)
       expect_owner_state!

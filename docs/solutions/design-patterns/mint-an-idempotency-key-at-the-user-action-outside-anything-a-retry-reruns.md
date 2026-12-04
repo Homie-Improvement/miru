@@ -31,13 +31,13 @@ The web app resends writes on its own in two places. The 401 session recovery in
 
 ## Solution
 
-- Create the key with `newIdempotencyKey()` from `app/javascript/src/apis/idempotency.ts` at the start of the click or submit handler. Do not create it in a helper that a retry calls again.
+- Get the key at the start of the click or submit handler from the draft's key holder in `app/javascript/src/apis/saveKeys.ts` (`useSaveKeys`, then `keyFor(draftId, saveSignature(values))` or `sendWithHeldKey`). Do not create it in a helper that a retry calls again. The holder makes a new random key with `newIdempotencyKey()` from `app/javascript/src/apis/idempotency.ts` only when the draft has no key held or its values changed. Destroy actions still call `newIdempotencyKey()` per click.
 - Put the header on that call's own axios config, through `idempotencyHeaders(key)`, and not in the request interceptor. The 401 recovery resends the config unchanged, so a header on the config is sent again as it was. An interceptor would make a new key on the resend.
 - For a React Query mutation, build both the body and the key in the handler and pass them to `mutate(...)` as variables. React Query passes the same variables to every attempt. `FloatingTimer.tsx` used to build the body inside `mutationFn`, including `new Date()` for `work_date`. A retry after midnight would then send a new body under the old key, and the server refuses a reused key that comes with a different body. `saveTimerEntry.ts` now receives `{ entry, userId, idempotencyKey }` fully built.
-- When one action sends several writes, give each request its own key. In the copy-last-week action, one key shared by N creates would make the server replay the first create, or refuse the others as a reused key, and those entries would be lost. `createEntriesWithOwnKeys.ts` calls `newIdempotencyKey()` once per entry.
+- When one action sends several writes, give each request its own key. In the copy-last-week action, one key shared by N creates would make the server replay the first create, or refuse the others as a reused key, and those entries would be lost. `createEntriesWithOwnKeys.ts` holds one key per entry, named by the entry's values and how many identical entries come before it, never by its position alone. It keeps every key until the whole batch succeeds, then retires all of them, including entries a refreshed retry left out.
 - Make the key a required parameter with a branded type (`IdempotencyKey`). An old caller that still passes a user id in that position then fails to compile. The Vite build and `pnpm lint` do not check types, so run the TypeScript compiler to catch it.
 
-A user who clicks Save again after an error makes a new action with a new key. This pattern does not merge a double click into one write.
+A user who clicks Save again after an error repeats the same save, because the first try may have committed even though its answer failed. The click therefore sends the key the failed try sent, and the server replays that answer instead of storing a second entry. The holder drops the key once the save succeeds, so the next Save with the same values is a new entry. When the values change after a failure, the click is a different save and gets a new key. Keys live in component memory only, never in local or session storage.
 
 ## Why it matters
 

@@ -9,6 +9,7 @@ import Logger from "js-logger";
 
 import { timesheetEntryApi, timeTrackingApi } from "apis/api";
 import { newIdempotencyKey } from "apis/idempotency";
+import { sendWithHeldKey, useSaveKeys } from "apis/saveKeys";
 import Loader from "common/Loader/index";
 import withLayout from "common/Mobile/HOC/withLayout";
 import SearchTimeEntries from "common/SearchTimeEntries";
@@ -37,6 +38,7 @@ dayjs.Ls.en.weekStart = 1;
 
 const TimesheetEntries = ({ user, isAdminUser }: Iprops) => {
   const isViewTogglerVisible = false;
+  const saveKeys = useSaveKeys();
   const today = dayjs().format("YYYY-MM-DD");
   const [dayInfo, setDayInfo] = useState<any[]>([]);
   const [firstDay, setFirstDay] = useState<number>(
@@ -354,13 +356,12 @@ const TimesheetEntries = ({ user, isAdminUser }: Iprops) => {
         entry.bill_status == "billed" ? "unbilled" : entry.bill_status,
     };
 
-    const res = await timesheetEntryApi.create(
-      {
-        project_id: entry.project_id,
-        timesheet_entry: data,
-      },
-      newIdempotencyKey(),
-      selectedEmployeeId
+    const payload = { project_id: entry.project_id, timesheet_entry: data };
+    const res = await sendWithHeldKey(
+      saveKeys,
+      `duplicate:${id}`,
+      { payload, userId: selectedEmployeeId },
+      key => timesheetEntryApi.create(payload, key, selectedEmployeeId)
     );
     if (res.status === 200) {
       await fetchEntries(selectedFullDate, selectedFullDate);

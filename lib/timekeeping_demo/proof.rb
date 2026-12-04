@@ -80,6 +80,7 @@ module TimekeepingDemo
                 run_of("section 9.3 rows", "spec/integration/timekeeping/section_9_3_spec.rb"),
                 run_of("interrupted handoff", "spec/integration/timekeeping/interrupted_handoff_spec.rb"),
                 run_of("late and replayed delivery", "spec/integration/timekeeping/late_replay_spec.rb"),
+                run_of("re-sent failed saves", "spec/integration/timekeeping/resend_after_failed_save_spec.rb"),
                 *CONTRACT_RUNS
               ]),
       Row.new(id: "AC7", criterion: "tenant isolation and the single-writer guard", runs: [
