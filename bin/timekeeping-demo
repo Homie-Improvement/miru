@@ -33,7 +33,7 @@
 
 root = File.expand_path("..", __dir__)
 
-%w[configuration_error process_spec credentials runtime_plan version_record supervisor regression proof cli].each do |file|
+%w[configuration_error process_spec credentials runtime_plan image_builder version_record supervisor regression proof cli].each do |file|
   require File.join(root, "lib", "timekeeping_demo", file)
 end
 

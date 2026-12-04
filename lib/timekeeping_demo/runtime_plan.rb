@@ -1,20 +1,32 @@
 # frozen_string_literal: true
 
-require "etc"
 require "shellwords"
 require "uri"
 
 module TimekeepingDemo
-  # Turns Procfile.timekeeping into the processes of the local demo runtime:
-  # each one's arguments, absolute working directory and complete environment.
-  # Nothing here starts a process or reads the real environment, so every rule
-  # about which keys reach which application can be tested directly.
+  # Turns Procfile.timekeeping into the containers of the local demo runtime:
+  # one `bin/rails db:prepare` container per application and one container per
+  # Procfile line, each started with `docker run` from that application's
+  # resolved image ID. Nothing here starts a process or reads the real
+  # environment, so every rule about which keys reach which application can be
+  # tested directly.
   module RuntimePlan
     PROCFILE_LINE = /\A(?<name>[a-z][a-z0-9_]*):\s*(?<command>\S.*)\z/
     PLACEHOLDER = /\$\{(?<key>[^}]*)\}/
 
-    # Copied from the caller into every process so Ruby and Bundler still work.
-    TOOLCHAIN_KEYS = %w[PATH HOME LANG GEM_HOME GEM_PATH BUNDLE_PATH BUNDLE_APP_CONFIG].freeze
+    # Every container of the demo is named with this prefix, so the launcher
+    # and the test harnesses can find and remove exactly the demo's own.
+    CONTAINER_PREFIX = "timekeeping-demo-"
+    # Host networking keeps each application on the 127.0.0.1 address it binds
+    # to, so no port is published and the loopback URL rules still hold.
+    DOCKER_RUN = %w[docker run --rm --network host --name].freeze
+    PREPARE_COMMAND = %w[bin/rails db:prepare].freeze
+    PREPARE_SUFFIX = "_prepare"
+    # What the docker client program needs to find and reach the Docker
+    # daemon. They stay in the client's own environment and are never
+    # forwarded, so no host path or Ruby setting reaches a container.
+    DOCKER_CLIENT_KEYS = %w[PATH HOME DOCKER_HOST DOCKER_CONFIG DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+                            XDG_RUNTIME_DIR].freeze
     DEFAULT_RAILS_ENV = "development"
     LOOPBACK = "127.0.0.1"
 
@@ -31,12 +43,12 @@ module TimekeepingDemo
     LIBPQ_BLANKED_KEYS = %w[PGUSER PGPASSWORD PGHOST].freeze
     LIBPQ_SERVICE_FILE_KEYS = %w[PGSERVICEFILE PGSYSCONFDIR].freeze
     # What the monolith's PDF rendering (PdfGeneration::BaseService) reads to
-    # find Chrome and to decide how long Chrome may take to start: CI gives it
-    # the longer startup timeout a CI runner needs, and the FERRUM_ and browser
-    # path keys override the timeout and the binary. Without them the demo
-    # monolith renders with the short local timeout while the caller runs as
-    # CI, and a cold Chrome start fails a send or download with a 500.
-    PDF_BROWSER_KEYS = %w[CI FERRUM_PROCESS_TIMEOUT FERRUM_BROWSER_PATH BROWSER_PATH GOOGLE_CHROME_SHIM CHROME_PATH].freeze
+    # decide how long Chrome may take to start: CI gives it the longer startup
+    # timeout a CI runner needs. Without them the demo monolith renders with
+    # the short local timeout while the caller runs as CI, and a cold Chrome
+    # start fails a send or download with a 500. The browser path keys are not
+    # passed: they name host paths, and the monolith image ships its own Chrome.
+    PDF_BROWSER_KEYS = %w[CI FERRUM_PROCESS_TIMEOUT].freeze
 
     # directory: relative to the checkout root.
     # copied: caller keys passed on only when the caller sets them.
@@ -47,6 +59,14 @@ module TimekeepingDemo
     #   key keeps a local .env from adding a database credential after the
     #   check in this module. Timekeeping loads no .env.
     # required: caller keys the application cannot start without.
+    # mounts: what every container of the application mounts. A bind source
+    #   is relative to the checkout root.
+    #   The monolith keeps uploaded files in named volumes, so stopping or
+    #   rebuilding a container does not delete files its database still
+    #   points at. config/storage.yml keeps them under storage in development
+    #   and under tmp/storage in test, so each of those has its own volume. Timekeeping shares its tmp directory with the host, because
+    #   its test hooks (Timekeeping::TestHooks) pass the relay pause from the
+    #   web container to the relay container through files there.
     APPLICATIONS = {
       monolith: {
         directory: ".",
@@ -54,7 +74,9 @@ module TimekeepingDemo
         always_set: [MONOLITH_DATABASE_URL, MONOLITH_DATABASE_USER, "DB_PASS"],
         blanked: [TIMEKEEPING_DATABASE_URL, *LIBPQ_BLANKED_KEYS],
         no_service_files: LIBPQ_SERVICE_FILE_KEYS,
-        required: []
+        required: [],
+        mounts: [{ type: "volume", source: "timekeeping-demo-monolith-storage", target: "/rails/storage" },
+                 { type: "volume", source: "timekeeping-demo-monolith-test-storage", target: "/rails/tmp/storage" }]
       },
       timekeeping: {
         directory: "timekeeping",
@@ -62,7 +84,8 @@ module TimekeepingDemo
         always_set: [],
         blanked: [],
         no_service_files: [],
-        required: [TIMEKEEPING_DATABASE_URL]
+        required: [TIMEKEEPING_DATABASE_URL],
+        mounts: [{ type: "bind", source: "timekeeping/tmp", target: "/app/timekeeping/tmp" }]
       }
     }.freeze
 
@@ -74,21 +97,77 @@ module TimekeepingDemo
       timekeeping: %i[public_key_pem service_token]
     }.freeze
 
+    # prepares: one db:prepare container per application.
+    # processes: one container per Procfile line.
+    Plan = Data.define(:prepares, :processes)
+
+    # A mount for every container of one application. type is "bind" or
+    # "volume"; a bind source is a host path, a volume source a volume name.
+    Mount = Data.define(:app, :type, :source, :target, :read_only) do
+      def initialize(app:, type:, source:, target:, read_only: false)
+        super
+      end
+
+      # docker splits a --mount value on commas, so a comma in a part would
+      # change what is mounted.
+      def to_argument
+        parts = [type, source, target]
+        raise ConfigurationError, "A container mount path must not contain a comma" if parts.any? { |part| part.include?(",") }
+
+        ["--mount", ["type=#{type}", "source=#{source}", "target=#{target}", *("readonly" if read_only)].join(",")]
+      end
+    end
+
     module_function
 
-    # Answers one ProcessSpec per Procfile line, or raises ConfigurationError.
-    # login_user is the database user libpq picks when a connection names none.
-    def build(root:, procfile:, caller_env:, credentials:, ports:, login_user: default_login_user)
-      ensure_separate_database_users!(caller_env, login_user)
+    # Answers a Plan, or raises ConfigurationError. images maps each
+    # application to start to its resolved image ID; an application with no
+    # image gets no container. mounts adds Mounts to the containers of the
+    # application each one names.
+    def build(root:, procfile:, caller_env:, credentials:, ports:, images:, mounts: [])
+      ensure_separate_database_users!(caller_env)
       placeholders = { "MONOLITH_PORT" => ports.fetch(:monolith).to_s,
                        "TIMEKEEPING_PORT" => ports.fetch(:timekeeping).to_s }
-
-      procfile_entries(procfile).map do |name, command|
-        app = application_of(name)
-        directory = File.expand_path(APPLICATIONS.fetch(app).fetch(:directory), root)
-        ProcessSpec.new(name:, app:, argv: arguments(command, placeholders), chdir: directory,
-                        env: environment(app, directory, caller_env, credentials, ports))
+      commands = procfile_entries(procfile).map do |name, command|
+        [name, application_of(name), arguments(command, placeholders)]
       end
+      client_env = docker_client_env(caller_env)
+      runs = APPLICATIONS.slice(*images.keys).to_h do |app, _settings|
+        [app, { image: images.fetch(app), client_env:,
+                container_env: environment(app, caller_env, credentials, ports),
+                mount_arguments: mount_arguments(app, root, mounts) }]
+      end
+
+      Plan.new(
+        prepares: runs.map { |app, run| container_spec("#{app}#{PREPARE_SUFFIX}", app, PREPARE_COMMAND, run) },
+        processes: commands.filter_map do |name, app, command|
+          container_spec(name, app, command, runs.fetch(app)) if runs.key?(app)
+        end
+      )
+    end
+
+    # The environment every docker client of one launch runs with: build,
+    # inspect, run, stop and remove all reach the same Docker daemon.
+    def docker_client_env(caller_env)
+      caller_env.slice(*DOCKER_CLIENT_KEYS)
+    end
+
+    # The value of every container key travels in the docker client's
+    # environment and only its name is on the command line, where any local
+    # user could read it.
+    def container_spec(name, app, command, run)
+      container = "#{CONTAINER_PREFIX}#{name}"
+      forwarded = run.fetch(:container_env).keys.flat_map { |key| ["-e", key] }
+      argv = [*DOCKER_RUN, container, *forwarded, *run.fetch(:mount_arguments), run.fetch(:image), *command]
+      ProcessSpec.new(name:, app:, container:, argv:, env: run.fetch(:client_env).merge(run.fetch(:container_env)))
+    end
+
+    def mount_arguments(app, root, extra_mounts)
+      built_in = APPLICATIONS.fetch(app).fetch(:mounts).map do |mount|
+        source = mount.fetch(:type) == "bind" ? File.expand_path(mount.fetch(:source), root) : mount.fetch(:source)
+        Mount.new(app:, type: mount.fetch(:type), source:, target: mount.fetch(:target))
+      end
+      (built_in + extra_mounts.select { |mount| mount.app == app }).flat_map(&:to_argument)
     end
 
     def procfile_entries(procfile)
@@ -123,16 +202,18 @@ module TimekeepingDemo
       end
     end
 
-    def environment(app, directory, caller_env, credentials, ports)
+    # The keys forwarded into the application's containers, with their
+    # values. A blanked key is set to "" rather than left out, because docker
+    # forwards nothing for `-e KEY` when KEY is absent, and the image's own
+    # ENV or a dotenv file would then fill it.
+    def environment(app, caller_env, credentials, ports)
       settings = APPLICATIONS.fetch(app)
-      env = caller_env.slice(*TOOLCHAIN_KEYS, *settings.fetch(:copied))
+      env = caller_env.slice(*settings.fetch(:copied))
       settings.fetch(:always_set).each { |key| env[key] = caller_env.fetch(key, "") }
       settings.fetch(:blanked).each { |key| env[key] = "" }
       settings.fetch(:no_service_files).each { |key| env[key] = File::NULL }
-      env.merge(
-        "RAILS_ENV" => caller_env.fetch("RAILS_ENV", DEFAULT_RAILS_ENV),
-        "BUNDLE_GEMFILE" => File.join(directory, "Gemfile")
-      ).merge(own_keys(app, caller_env, credentials, ports))
+      env.merge("RAILS_ENV" => caller_env.fetch("RAILS_ENV", DEFAULT_RAILS_ENV))
+         .merge(own_keys(app, caller_env, credentials, ports))
     end
 
     # The section 11.2 keys each application reads, and nothing the other
@@ -155,23 +236,32 @@ module TimekeepingDemo
       end
     end
 
-    def ensure_separate_database_users!(caller_env, login_user)
+    # Inside a container libpq falls back to the image's own user (rails in
+    # the monolith image, root in the Timekeeping image), not to anything the
+    # host could check, so each application must name its user. Messages name
+    # keys only: a database URL can hold a password. Answers nil.
+    def ensure_separate_database_users!(caller_env)
       APPLICATIONS.each_value do |settings|
         settings.fetch(:required).each do |key|
           raise ConfigurationError, "#{key} must be set: the demo has no other database to give" if blank?(caller_env[key])
         end
       end
 
-      timekeeping_user = url_user(caller_env.fetch(TIMEKEEPING_DATABASE_URL)) || login_user
-      monolith_user = monolith_database_user(caller_env) || login_user
-      return unless timekeeping_user == monolith_user
+      monolith_user = monolith_database_user(caller_env)
+      unless monolith_user
+        raise ConfigurationError,
+              "#{MONOLITH_DATABASE_USER} or a user in #{MONOLITH_DATABASE_URL} must name the monolith's database user"
+      end
+      timekeeping_user = url_user(caller_env.fetch(TIMEKEEPING_DATABASE_URL))
+      raise ConfigurationError, "#{TIMEKEEPING_DATABASE_URL} must name Timekeeping's database user" unless timekeeping_user
+      return if timekeeping_user != monolith_user
 
       raise ConfigurationError,
             "#{TIMEKEEPING_DATABASE_URL} connects as the monolith's database user; give Timekeeping its own user"
     end
 
     # The user config/database.yml connects as: the user in DATABASE_URL when
-    # it names one, otherwise DB_USER; nil leaves it to libpq.
+    # it names one, otherwise DB_USER; nil when neither names one.
     def monolith_database_user(caller_env)
       url = caller_env[MONOLITH_DATABASE_URL]
       from_url = url_user(url) unless blank?(url)
@@ -197,10 +287,6 @@ module TimekeepingDemo
 
     def blank?(value)
       value.nil? || value.strip.empty?
-    end
-
-    def default_login_user
-      Etc.getpwuid(Process.uid)&.name || Etc.getlogin
     end
   end
 end

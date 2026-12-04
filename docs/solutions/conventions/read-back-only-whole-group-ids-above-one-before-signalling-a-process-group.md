@@ -21,7 +21,9 @@ applies_when:
 
 ## Context
 
-`TimekeepingDemo::Supervisor` starts each app with `pgroup: true`, so the app groups keep running if the launcher is killed. With `groups_path:` set, the supervisor appends each group id to `tmp/timekeeping-demo/process_groups` right after each spawn. Teardown in `IntegratedRuntime` reads that file and calls `Process.kill("KILL", -group)`.
+When this was written, `TimekeepingDemo::Supervisor` started each app as a host process with `pgroup: true`, so the app groups kept running if the launcher was killed. With `groups_path:` set, the supervisor appended each group id to `tmp/timekeeping-demo/process_groups` right after each spawn. Teardown in `IntegratedRuntime` reads that file and calls `Process.kill("KILL", -group)`.
+
+The apps now run as containers, and the supervisor records container names in `tmp/timekeeping-demo/containers` instead. The group-id rule still applies where ids are still written: `IntegratedRuntime.record_group` appends the launcher's own group to `process_groups`, and `parse_groups` reads it back before any signal.
 
 The file is written by a process that may be killed at any moment. A negative pid targets a group, and two values are dangerous: `Process.kill(sig, -0)` signals the caller's own group (the test runner), and `-1` signals every process the user owns. A blank line becomes 0 through `"".to_i`. A torn last line such as `424` of `4242` can name a group this harness never started.
 
@@ -57,4 +59,4 @@ A parsing slip here does not fail a test. It kills the test runner or the develo
 - PR #378 adds `record_group` to `lib/timekeeping_demo/supervisor.rb` and calls it after each spawn in `prepare` and `run`.
 - `spec/support/timekeeping/integrated_runtime.rb` adds `parse_groups` with `GROUP_LINE` and `SMALLEST_GROUP`, and `clear_leftovers!`, whose comment explains why old ids are cleared only after `refuse_if_running!`.
 - PR #378's `spec/lib/timekeeping_demo/integrated_runtime_spec.rb` expected `parse_groups("4242\n\n0\n1\n-7\nabc\n12x\n 99\n31337\n5")` to equal `[4242, 31_337]`, skipping the final `5` that has no newline. Its copies are now one example, which expects `parse_groups("4242\n\n0\n1\n-7\n-5\nabc\n12x\n 99\n4243\n4343\n9001\n31337\n5")` to equal `[4242, 4243, 4343, 9001, 31_337]` and `parse_groups("")` to equal `[]`.
-- `spec/lib/timekeeping_demo/supervisor_spec.rb` checks that each id is on disk before the next `Process.spawn` call.
+- PR #378's `spec/lib/timekeeping_demo/supervisor_spec.rb` checked that each id was on disk before the next `Process.spawn` call. That spec now checks the same ordering for container names in the containers file.

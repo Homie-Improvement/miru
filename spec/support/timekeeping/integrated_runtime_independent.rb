@@ -10,18 +10,21 @@ require "tempfile"
 # other keeps running (AC4, docs/architecture/timekeeping-soa.md sections 11.1
 # and 13). Selected by tagging an :integrated_runtime example with
 # :independent_launchers; teardown is IntegratedRuntime's own, over both
-# launchers and every process group they recorded.
+# launchers and every container they recorded.
 class IndependentRuntime < IntegratedRuntime
   class RestartError < StandardError; end
 
   APPLICATIONS = %i[monolith timekeeping].freeze
   STATE_DIR = TimekeepingDemo::CLI::DEFAULT_STATE_DIR
   KILL_WAIT_SECONDS = 15
+  # Answers a container's full ID and whether it is running.
+  CONTAINER_STATE_FORMAT = "{{.Id}} {{.State.Running}}"
 
   # What one restart showed. groups are an application's deployed processes:
-  # its launcher and every process group the launcher started (a queue
-  # supervisor may replace a worker inside its own group, which redeploys
-  # nothing). versions are the parsed versions-<app>.json files.
+  # its launcher's pid and the ID of every long-running container the
+  # launcher started. A container ID is new each time a container is
+  # started, so a restarted application gets all new identifiers while the
+  # other one keeps its own. versions are the parsed versions-<app>.json files.
   Restart = Data.define(:app, :fixed_app, :fixed_groups_before, :fixed_groups_after, :restarted_groups_before,
                         :restarted_groups_after, :versions_before, :versions_after, :restarted_version_rewritten)
 
@@ -32,6 +35,32 @@ class IndependentRuntime < IntegratedRuntime
 
   def self.versions_path(root, app)
     File.join(root, STATE_DIR, TimekeepingDemo::CLI.versions_file(app))
+  end
+
+  # The containers of app that run until stopped: one per Procfile.timekeeping
+  # line. Its db:prepare container is left out, because it removes itself
+  # once it has finished.
+  def self.process_containers(root, app)
+    procfile = File.read(File.join(root, TimekeepingDemo::CLI::PROCFILE))
+    TimekeepingDemo::RuntimePlan.procfile_entries(procfile).filter_map do |name, _command|
+      "#{TimekeepingDemo::RuntimePlan::CONTAINER_PREFIX}#{name}" if TimekeepingDemo::RuntimePlan.application_of(name) == app
+    end
+  end
+
+  # The ID of each of app's process containers, in Procfile order. Raises
+  # when one was never recorded or is not running, so a missing process fails
+  # the restart proof instead of shrinking what it compares.
+  def self.process_container_ids(root, app, env:)
+    names = process_containers(root, app)
+    unrecorded = names - recorded_containers(root)
+    raise RestartError, "#{app} containers were never recorded: #{unrecorded.join(', ')}" if unrecorded.any?
+
+    names.map do |name|
+      id, running = docker(env, "inspect", "--format", CONTAINER_STATE_FORMAT, name).to_s.split
+      raise RestartError, "#{app} container #{name} is not running" unless id && running == "true"
+
+      id
+    end
   end
 
   def process_groups
@@ -59,8 +88,8 @@ class IndependentRuntime < IntegratedRuntime
   # Stops app abruptly while the other application keeps running, then starts
   # it again from the current source and waits until both answer.
   #
-  # Every process of app gets KILL, never TERM, so nothing it was doing can
-  # finish on the way down. For Timekeeping its database goes down with it:
+  # app's launcher and every one of its containers get KILL, never TERM, so
+  # nothing it was doing can finish on the way down. For Timekeeping its database goes down with it:
   # new connections are refused and every open session is ended before the
   # processes are killed, and connections are allowed again only just before
   # the restart. The other application's processes and its recorded version
@@ -72,7 +101,6 @@ class IndependentRuntime < IntegratedRuntime
     versions_before = read_versions
     restarted_at = Time.now
     with_database_down(app) { kill_application!(app) }
-    FileUtils.rm_f(File.join(@root, TIMEKEEPING_PID_FILE)) if app == :timekeeping
     start_launcher(app)
     wait_until_ready
     Restart.new(app:, fixed_app:, fixed_groups_before:, fixed_groups_after: application_groups(fixed_app),
@@ -100,6 +128,7 @@ class IndependentRuntime < IntegratedRuntime
       launcher_logs[app] = Tempfile.new(["timekeeping-demo-#{app}", ".log"])
       spawn_env, argv, options = self.class.launch(root: @root, env: @env, credentials:, ports: @ports, app:)
       launchers[app] = Process.spawn(spawn_env, *argv, **options, out: launcher_logs[app].path, err: [:child, :out])
+      self.class.record_group(@root, launchers[app])
       launcher_reaped[app] = false
     end
 
@@ -125,12 +154,17 @@ class IndependentRuntime < IntegratedRuntime
       launcher_reaped[app] = true
     end
 
-    # The launcher's group and the group of every process it started: the
-    # supervisor makes each of its children a group leader, and their own
-    # workers stay in that group.
+    # The launcher's pid and the ID of each of app's process containers, all
+    # as strings so the two kinds compare and sort together.
     def application_groups(app)
+      [launchers.fetch(app).to_s, *self.class.process_container_ids(@root, app, env: @env)]
+    end
+
+    # The launcher's group and the group of every docker client it started:
+    # the supervisor makes each of its children a group leader.
+    def launcher_groups(app)
       launcher = launchers.fetch(app)
-      [launcher, *process_table.filter_map { |row| row.fetch(:pid) if row.fetch(:ppid) == launcher }].sort
+      [launcher, *process_table.filter_map { |row| row.fetch(:pid) if row.fetch(:ppid) == launcher }]
     end
 
     def process_table
@@ -143,14 +177,21 @@ class IndependentRuntime < IntegratedRuntime
       end
     end
 
+    # A killed docker client leaves its container running, so the containers
+    # are killed by name too. The wait lasts until Docker no longer lists
+    # them at all, because a container still being removed keeps its name and
+    # the next launch could not reuse it.
     def kill_application!(app)
-      groups = application_groups(app)
+      groups = launcher_groups(app)
+      containers = self.class.process_containers(@root, app)
       groups.each { |group| self.class.kill_group(group) }
+      self.class.kill_containers(containers, env: @env)
       deadline = monotonic_now + KILL_WAIT_SECONDS
-      until groups.none? { |group| self.class.group_alive?(group) }
+      until groups.none? { |group| self.class.group_alive?(group) } &&
+            self.class.listed_containers(containers, env: @env, all: true).empty?
         reap_one(app, Process::WNOHANG)
         groups.each { |group| reap_exited_members(group) }
-        raise RestartError, "#{app} processes were still alive after KILL" if monotonic_now > deadline
+        raise RestartError, "#{app} processes or containers were still alive after KILL" if monotonic_now > deadline
 
         sleep POLL_SECONDS
       end

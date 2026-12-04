@@ -6,6 +6,7 @@ require "pg"
 require "socket"
 require "tempfile"
 require "json"
+require Rails.root.join("lib", "timekeeping_demo", "image_builder").to_s
 
 RSpec.describe "Timekeeping demo runtime queues", :two_tenant_seed, committed_data: true do
   dedicated_queues = %w[invoice_operations timekeeping_relay].freeze
@@ -46,6 +47,12 @@ RSpec.describe "Timekeeping demo runtime queues", :two_tenant_seed, committed_da
     adapter.enqueue(SyncStripeSubscriptionCompanyJob.new(fork_and_leaf.id))
     forbidden_ids = SolidQueue::Job.where.not(queue_name: dedicated_queues).pluck(:id)
     expect(SolidQueue::Job.where(id: forbidden_ids).pluck(:queue_name)).to include("default", "billing_sync")
+
+    # `up` builds both application images before it starts anything. A cold
+    # build takes minutes, so the images are built here first and the
+    # launcher's own builds are cache hits that fit inside the waits below.
+    builder = TimekeepingDemo::ImageBuilder.new(root: Rails.root.to_s)
+    TimekeepingDemo::RuntimePlan::APPLICATIONS.each_key { |app| builder.build(app) }
 
     started_at = Time.current
     monolith_port = free_port.call

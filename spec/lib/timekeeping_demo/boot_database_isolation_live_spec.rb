@@ -38,6 +38,26 @@ RSpec.describe TimekeepingDotenvTree, "with own_git: true" do
     expect(Rails.root.glob(".env*").any? { |path| File.read(path).include?(probe) }).to be(false)
   end
 
+  it "a dotenv tree with its own git copies the checkout's files so an image can be built from the tree alone" do
+    Dir.mktmpdir("boot-isolation-copied-tree") do |dir|
+      tree = File.realpath(dir)
+      described_class.build(tree, dotenv: "PGAPPNAME=copied-tree-probe\n", own_git: true)
+
+      # A build context holds only files inside it, so a link out of the
+      # tree would leave the image without that file.
+      %w[Dockerfile .dockerignore timekeeping/Dockerfile Gemfile.lock config/application.rb].each do |path|
+        full = File.join(tree, path)
+        expect(File.symlink?(full)).to be(false), "#{path} must be a real copy"
+        expect(File.read(full)).to eq(Rails.root.join(path).read)
+      end
+      links_out = Dir.glob("**/*", File::FNM_DOTMATCH, base: tree).select do |path|
+        full = File.join(tree, path)
+        File.symlink?(full) && !File.expand_path(File.readlink(full), File.dirname(full)).start_with?("#{tree}/")
+      end
+      expect(links_out).to eq([])
+    end
+  end
+
   it "version capture succeeds in a dotenv tree built with its own git repository and records both applications" do
     checkout_env_files_before = Rails.root.glob(".env*").map(&:to_s).sort
 
@@ -138,28 +158,34 @@ RSpec.describe IntegratedRuntime, "booted from a tree with a conflicting dotenv 
   it "booted through bin/timekeeping-demo with a conflicting dotenv file, each app's live connection runs as its own distinct database user" do
     skip "Set TIMEKEEPING_LIVE=1 to start the real demo runtime" unless ENV["TIMEKEEPING_LIVE"] == "1"
 
-    # start(root: tree) checks only the tree's groups file, but the tree shares
-    # the Timekeeping database and, through its timekeeping symlink, the
-    # checkout's Timekeeping pid file, so a runtime started from the checkout
-    # must not be running.
+    # start(root: tree) checks only the tree's own state files, but the tree
+    # shares the Timekeeping database and the Docker container names with the
+    # checkout, so a runtime started from the checkout must not be running.
     described_class.refuse_if_running!(root: Rails.root.to_s)
     WebMock.disable_net_connect!(allow_localhost: true)
     checkout_env_files_before = Rails.root.glob(".env*").map(&:to_s).sort
     monolith_probe = "boot-isolation-monolith-#{SecureRandom.hex(8)}"
     timekeeping_probe = "boot-isolation-timekeeping-#{SecureRandom.hex(8)}"
-    env = ENV.to_h.merge(
+    caller_env = ENV.to_h.merge(
       "TIMEKEEPING_DATABASE_URL" => boot_isolation_url_with_application_name(ENV.fetch("TIMEKEEPING_DATABASE_URL"), timekeeping_probe)
     )
-    login_user = TimekeepingDemo::RuntimePlan.default_login_user
-    timekeeping_user = TimekeepingDemo::RuntimePlan.url_user(env.fetch("TIMEKEEPING_DATABASE_URL")) || login_user
-    monolith_user = TimekeepingDemo::RuntimePlan.monolith_database_user(env) || login_user
+    # The launcher requires both users to be named: inside a container libpq
+    # would fall back to the image's own user, not to anything on this host.
+    timekeeping_user = TimekeepingDemo::RuntimePlan.url_user(caller_env.fetch("TIMEKEEPING_DATABASE_URL"))
+    monolith_user = TimekeepingDemo::RuntimePlan.monolith_database_user(caller_env)
+    expect([monolith_user, timekeeping_user]).to all(be_present)
     expect(timekeeping_user).not_to eq(monolith_user)
 
     observed = {}
     groups = []
     tree_groups = []
+    tree_containers = []
+    still_running = []
     Dir.mktmpdir("boot-isolation-tree") do |dir|
       tree = File.realpath(dir)
+      # .dockerignore keeps every .env file out of the images, so the launcher
+      # mounts this one, read-only, into the monolith's containers.
+      env = caller_env.merge(TimekeepingDemo::CLI::DOTENV_FILE_KEY => File.join(tree, ".env.test.local"))
       host = ENV["DB_HOST"].presence || "localhost"
       monolith_database = ActiveRecord::Base.connection_db_config.database
       # Every conflicting value names the Timekeeping user, so a leak into the
@@ -186,20 +212,24 @@ RSpec.describe IntegratedRuntime, "booted from a tree with a conflicting dotenv 
         end
         tree_groups = described_class.recorded_groups(tree)
         groups = (runtime.process_groups + tree_groups).uniq
+        tree_containers = described_class.recorded_containers(tree)
       end
+      still_running = described_class.running_containers(tree_containers, env:)
     end
 
-    # A monolith backend carrying the probe proves the tree's dotenv file was
+    # A monolith backend carrying the probe proves the mounted dotenv file was
     # loaded and reached the live connection; an empty list must not pass.
     expect(observed.fetch(:monolith)).to eq([monolith_user])
     expect(observed.fetch(:timekeeping)).to eq([timekeeping_user])
     expect(observed.fetch(:monolith)).not_to eq(observed.fetch(:timekeeping))
     expect(Rails.root.glob(".env*").map(&:to_s).sort).to eq(checkout_env_files_before)
-    # The launcher writes its groups file under its own root, so groups
-    # recorded in the tree's file show the launcher ran with the tree as root.
+    # The launcher writes its containers file under its own root, so
+    # containers recorded in the tree's file show the launcher ran with the
+    # tree as root.
     expect(tree_groups).not_to be_empty
-    expect(groups.size).to be > 1
+    expect(tree_containers).to include("timekeeping-demo-monolith_web", "timekeeping-demo-timekeeping_web")
     expect(groups.select { |group| IntegratedRuntime.group_alive?(group) }).to eq([])
+    expect(still_running).to eq([])
   end
 end
 
@@ -208,8 +238,9 @@ RSpec.describe IntegratedRuntime, "booted from a tree without the empty DATABASE
   it "a tree whose application.rb keeps an empty DATABASE_URL fails to boot through bin/timekeeping-demo" do
     skip "Set TIMEKEEPING_LIVE=1 to start the real demo runtime" unless ENV["TIMEKEEPING_LIVE"] == "1"
 
-    # The tree shares the checkout's Timekeeping database and pid file, so a
-    # runtime started from the checkout must not be running.
+    # The tree shares the checkout's Timekeeping database and the Docker
+    # container names, so a runtime started from the checkout must not be
+    # running.
     described_class.refuse_if_running!(root: Rails.root.to_s)
     WebMock.disable_net_connect!(allow_localhost: true)
     checkout_env_files_before = Rails.root.glob(".env*").map(&:to_s).sort
@@ -229,14 +260,17 @@ RSpec.describe IntegratedRuntime, "booted from a tree without the empty DATABASE
 
       runtime = nil
       begin
-        # Without the deletion, the monolith's db:prepare refuses the empty
-        # URL and the launcher exits; any other boot failure must not pass.
+        # The launcher builds the monolith image from the tree, so the edit is
+        # inside the image. Without the deletion, the monolith's db:prepare
+        # container refuses the empty URL and the launcher exits; any other
+        # boot failure must not pass.
         expect { runtime = described_class.start(root: tree, env:) }
           .to raise_error(IntegratedRuntime::BootError, /launcher exited before the runtime was ready/)
       ensure
         runtime&.stop!
       end
       expect(described_class.recorded_groups(tree).select { |group| described_class.group_alive?(group) }).to eq([])
+      expect(described_class.running_containers(described_class.recorded_containers(tree), env:)).to eq([])
     end
 
     expect(Rails.root.join("config", "application.rb").read).to include('ENV.delete("DATABASE_URL") if ENV["DATABASE_URL"] == ""')

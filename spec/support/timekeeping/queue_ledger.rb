@@ -484,9 +484,7 @@ module TimekeepingQueueLedger
       TimekeepingCollector::DATABASE => -> { TimekeepingCollector.collect(session.env) }
     }
     live = lambda do
-      session.runtime_roots.any? do |root|
-        IntegratedRuntime.recorded_groups(root).any? { |group| IntegratedRuntime.group_alive?(group) }
-      end
+      session.runtime_roots.any? { |root| IntegratedRuntime.runtime_live?(root) }
     end
     session = Session.new(path: ledger_path(env), collectors:, live:)
   end
