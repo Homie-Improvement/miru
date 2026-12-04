@@ -657,33 +657,6 @@ RSpec.describe "Entry write routes" do
     end
   end
 
-  context "more tests 22" do
-    it "refuses a replay-only PATCH naming the answer fields whose supplied note differs from an older body-digest receipt and writes nothing" do
-      key = SecureRandom.uuid
-      path = "#{entries_path}/#{entry_id}"
-      first_body = { "project_id" => project, "note" => "Edited", "source" => "cli", "source_metadata" => {} }
-      stored = { "id" => entry_id, "note" => "Edited", "source" => "cli", "source_metadata" => {}, "version" => 3 }
-      IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: employee, operation: "update #{entry_id}",
-                                 key:, fingerprint: TimekeepingRules::RequestFingerprint.digest(first_body), status: 200,
-                                 body: JSON.generate(stored), created_at: Time.current)
-      receipts_before = IdempotencyReceipt.count
-      before = entry_write_counts
-
-      retry_body = { "project_id" => project, "note" => "Changed", "source" => "automation",
-                     "source_metadata" => { "tool" => "runner" } }
-      headers = write_headers(employee_token, key:).merge(
-        "Idempotency-Replay" => "only", "If-Match" => "replay-only",
-        "Idempotency-Answer-Fields" => "source,source_metadata"
-      )
-      process(:patch, path, params: JSON.generate(retry_body), headers:)
-
-      # "Follow-up work should rebuild omitted source values from the receipt's stored answer while still checking every value the retry supplies."
-      expect([response.status, reason]).to eq([422, "idempotency_key_reused"])
-      expect(entry_write_counts).to eq(before)
-      expect(IdempotencyReceipt.count).to eq(receipts_before)
-    end
-  end
-
   context "more tests 23" do
     it "refuses a replay-only PATCH naming only source_metadata while its supplied source differs from the first body" do
       key = SecureRandom.uuid

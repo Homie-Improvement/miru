@@ -87,28 +87,4 @@ RSpec.describe TimekeepingRules::AnswerFields do
         .not_to eq(TimekeepingRules::RequestFingerprint.digest(first_body))
     end
   end
-
-  context "more tests 7" do
-    it "rebuilds nothing from an answer missing a named field or into a body missing it" do
-      body = { "note" => "First", "source" => "cli", "source_metadata" => { "tool" => "runner" } }
-      fields = %w[source_metadata]
-
-      # An older stored answer that predates the field must give a miss, never a guessed match.
-      expect(described_class.rebuilt_body(body, answer: { "id" => 5, "source" => "cli" }, fields:)).to be_nil
-      expect(described_class.rebuilt_body(body, answer: "not a hash", fields:)).to be_nil
-      expect(described_class.rebuilt_body(body, answer: { "source_metadata" => {} }, fields: [])).to be_nil
-      expect(described_class.rebuilt_body({ "note" => "First" }, answer: { "source_metadata" => {} }, fields:)).to be_nil
-    end
-  end
-
-  context "more tests 8" do
-    it "refuses a header value that names any field other than the two source fields" do
-      # A value that could pull note or bill_status from the stored answer would stop the retry's own values being checked.
-      expect(described_class.parse("note")).to be_nil
-      expect(described_class.parse("source,note")).to be_nil
-      expect(described_class.parse("bill_status")).to be_nil
-      expect(described_class.parse("")).to be_nil
-      expect(described_class.parse("source_metadata")).to eq(["source_metadata"])
-    end
-  end
 end

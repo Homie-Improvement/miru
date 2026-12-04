@@ -101,11 +101,9 @@ module TimekeepingContract
       # Whether the stored receipt was stored for this request: under the
       # named fingerprint, the body, or the body rebuilt from the stored answer.
       def stored_for?(stored, body:, fingerprint:, answer_fields:)
+        rebuilt = TimekeepingRules::AnswerFields.rebuilt_body(body, answer: stored.fetch(:body), fields: answer_fields)
         candidates = [fingerprint, JSON.generate(body)]
-        unless answer_fields.empty?
-          rebuilt = TimekeepingRules::AnswerFields.rebuilt_body(body, answer: stored.fetch(:body), fields: answer_fields)
-          candidates << JSON.generate(rebuilt) unless rebuilt.nil?
-        end
+        candidates << JSON.generate(rebuilt) unless rebuilt.nil?
         candidates.include?(stored.fetch(:fingerprint))
       end
 
