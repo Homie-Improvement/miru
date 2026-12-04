@@ -1432,4 +1432,26 @@ RSpec.describe Timekeeping::LocalOwner, "reservations: admit" do
     expect(timekeeping_row_counts).to eq(baseline)
     expect(entry.reload.version).to eq(1)
   end
+
+  # A new sent invoice admits its entries inside its own save, so the id may
+  # not be held by any company yet; prepare still needs the company to hold it.
+  it "admits for an invoice id no company holds yet, where prepare answers not_found" do
+    generation = prepare_local_ownership!.generation.to_s
+    seeded_invoice_entry => { company:, entry: }
+    unheld_invoice_id = Invoice.maximum(:id).to_i + 1000
+    baseline = timekeeping_row_counts
+
+    admitted = admit_call(company:, generation:, invoice_id: unheld_invoice_id, entry_ids: [entry.id])
+    prepare_actor = described_class::Actor.service(name: "invoices", company_id: company.id,
+                                                   operations: ["reservations.prepare"])
+    prepared = described_class.call(
+      operation: :prepare, company_id: company.id, generation:, actor: prepare_actor, checkpoint: ->(_step) { },
+      params: { "invoice_id" => unheld_invoice_id, "operation_id" => SecureRandom.uuid,
+                "disposition" => "active", "entry_ids" => [entry.id] }
+    )
+
+    expect([admitted.status, admitted.body]).to eq([200, { "entries" => [{ "entry_id" => entry.id, "company_id" => company.id }] }])
+    expect([prepared.status, prepared.body]).to eq([404, { "reason" => "not_found" }])
+    expect(timekeeping_row_counts).to eq(baseline)
+  end
 end

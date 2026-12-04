@@ -36,10 +36,13 @@ module Timekeeping
   #    version + 1, one audit row and, under the outbox lock, one snapshot.
   # 6. Store the operation state, and for commit and abort the receipt.
   #
-  # An admit checks the entries a sent invoice gains and writes nothing. It is
-  # checked against the invoice's owner as a prepare is, skips steps 1 and 3
-  # (it has no operation_id and nothing stored to replay), is refused as
-  # stale_generation while fenced, and stops after step 4.
+  # An admit checks the entries a sent invoice gains and writes nothing.
+  # Before the transaction it answers not_found only for an invoice another
+  # company holds (InvoiceOwnership.not_held_by_another?), because a new
+  # invoice's save admits its entries before the invoice row commits. It
+  # skips steps 1 and 3 (it has no operation_id and nothing stored to
+  # replay), is refused as stale_generation while fenced, and stops after
+  # step 4.
   #
   # checkpoint is called with the name of each step as it finishes, so a spec
   # can hold a transaction at a known point or fail it after a given write.
@@ -85,20 +88,24 @@ module Timekeeping
       abort: { "dropped" => 0 }.freeze
     }.freeze
 
-    # The routes that name an invoice before any operation for it is stored.
-    # Commit and abort act only on an operation the path company prepared.
-    OWNER_CHECKED_ROUTES = %i[prepare admit].freeze
+    # The invoice check each route that names an invoice before any operation
+    # for it is stored runs first, by the name of the check it calls. Commit
+    # and abort act only on an operation the path company prepared.
+    INVOICE_CHECKS = { prepare: :invoice_owned, admit: :invoice_not_held_by_another }.freeze
 
     # invoice_owned answers call(company_id:, invoice_id:) with whether the
-    # invoice is the company's, raising ReferenceClient::Unavailable when that
-    # cannot be read.
-    def initialize(checkpoint: ->(_step) { }, invoice_owned: InvoiceOwnership.method(:owned?))
+    # invoice is the company's; invoice_not_held_by_another, with whether no
+    # other company holds it. Both raise ReferenceClient::Unavailable when
+    # that cannot be read.
+    def initialize(checkpoint: ->(_step) { }, invoice_owned: InvoiceOwnership.method(:owned?),
+                   invoice_not_held_by_another: InvoiceOwnership.method(:not_held_by_another?))
       @checkpoint = checkpoint
       @invoice_owned = invoice_owned
+      @invoice_not_held_by_another = invoice_not_held_by_another
     end
 
     def call(request)
-      return WriteOutcome.refusal(:not_found) unless invoice_owned?(request)
+      return WriteOutcome.refusal(:not_found) unless invoice_allowed?(request)
 
       ApplicationRecord.transaction { run(request) }
     rescue ReferenceClient::Unavailable
@@ -126,11 +133,11 @@ module Timekeeping
 
     private
 
-      attr_reader :checkpoint, :invoice_owned
+      attr_reader :checkpoint, :invoice_owned, :invoice_not_held_by_another
 
-      def invoice_owned?(request)
-        !OWNER_CHECKED_ROUTES.include?(request.route) ||
-          invoice_owned.call(company_id: request.company_id, invoice_id: request.invoice_id)
+      def invoice_allowed?(request)
+        check = INVOICE_CHECKS[request.route]
+        check.nil? || send(check).call(company_id: request.company_id, invoice_id: request.invoice_id)
       end
 
       def run(request)

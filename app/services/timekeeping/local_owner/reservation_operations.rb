@@ -48,7 +48,10 @@ module Timekeeping
     # LocalOwner::STEPS as each step finishes.
     #
     # Admit is prepare's check for the entries a sent invoice gains, and it
-    # writes nothing. It carries no operation_id, so it takes neither step 1's
+    # writes nothing. It answers not_found only for an invoice another company
+    # holds (InvoiceOwnership.not_held_by_another?), because a new invoice's
+    # save admits its entries before the invoice row commits. It carries no
+    # operation_id, so it takes neither step 1's
     # locks nor step 3's replay; it checks the generation, locks and decides as
     # prepare does, and stops before step 6.
     class ReservationOperations
@@ -67,9 +70,10 @@ module Timekeeping
 
       ROUTES = { prepare: :prepare, commit: :commit, abort: :abort_operation, admit: :admit }.freeze
 
-      # The routes that name an invoice before any operation for it is stored.
-      # Commit and abort act only on an operation the path company prepared.
-      OWNER_CHECKED_ROUTES = %i[prepare admit].freeze
+      # The InvoiceOwnership check each route that names an invoice before any
+      # operation for it is stored runs first. Commit and abort act only on an
+      # operation the path company prepared.
+      INVOICE_CHECKS = { prepare: :owned?, admit: :not_held_by_another? }.freeze
 
       # The routes whose body names an entry set.
       ENTRY_SET_ROUTES = %i[prepare admit].freeze
@@ -123,7 +127,7 @@ module Timekeeping
 
         @request = build_request
         return Outcome.refusal(:invalid_request) unless request
-        return Outcome.refusal(:not_found) unless invoice_owned?
+        return Outcome.refusal(:not_found) unless invoice_allowed?
 
         attempt
       rescue ReceiptTaken
@@ -138,8 +142,9 @@ module Timekeeping
 
         attr_reader :route, :company_id, :generation, :actor, :params, :checkpoint, :request
 
-        def invoice_owned?
-          !OWNER_CHECKED_ROUTES.include?(route) || InvoiceOwnership.owned?(company_id:, invoice_id: request.invoice_id)
+        def invoice_allowed?
+          check = INVOICE_CHECKS[route]
+          check.nil? || InvoiceOwnership.public_send(check, company_id:, invoice_id: request.invoice_id)
         end
 
         # Each attempt runs in its own savepoint, so a refusal raised after a

@@ -59,6 +59,10 @@ rules:
   company_mismatch: An entry outside the path company is a not_found conflict; any other foreign id answers not_found.
   stale_generation: A stale generation answers stale_generation and changes nothing.
   admit_writes_nothing: Admit applies prepare's conflict rules to its entries and stores no reservation, operation or receipt.
+  admit_invoice_holder: >-
+    Admit answers not_found for an invoice another company holds, and accepts an
+    id no company holds yet, because a new invoice's own save admits its entries
+    before the invoice row commits.
 
 errors:
   conflict:

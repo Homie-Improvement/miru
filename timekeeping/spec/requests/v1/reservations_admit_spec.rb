@@ -48,6 +48,28 @@ RSpec.describe "Reservation admit route" do
     expect(reservation_row_counts).to eq(before_counts)
   end
 
+  # A new sent invoice admits its entries inside its own save, before its row
+  # commits, so the monolith's reference endpoint holds no record of the id yet.
+  it "admit naming an invoice id no company holds yet admits the entry, where prepare answers not_found" do
+    company = timekeeping_arrange.company
+    employee = timekeeping_arrange.user(company:, role: "employee")
+    project = timekeeping_arrange.project(company:)
+    free_entry = timekeeping_arrange.entry(company:, user: employee, project:)
+    credential = timekeeping_arrange.service_identity(company:, name: "invoice-boundary", operations: ["prepare"])
+    before_counts = reservation_row_counts
+
+    admitted = reservation_post("admit", company:, credential:,
+                                         body: { "invoice_id" => 607, "entries" => [free_entry] })
+    prepared = reservation_post("prepare", company:, credential:,
+                                           body: { "invoice_id" => 607, "operation_id" => SecureRandom.uuid,
+                                                   "disposition" => "active", "entries" => [free_entry] })
+
+    expect(admitted.status).to eq(200)
+    expect(admitted.parsed_body).to eq("entries" => [{ "entry_id" => free_entry, "company_id" => company }])
+    expect([prepared.status, prepared.parsed_body]).to eq([404, { "reason" => "not_found" }])
+    expect(reservation_row_counts).to eq(before_counts)
+  end
+
   it "admit is refused as stale_generation while Timekeeping is fenced, even at the last admitted generation" do
     company = timekeeping_arrange.company
     employee = timekeeping_arrange.user(company:, role: "employee")
