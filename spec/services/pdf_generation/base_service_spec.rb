@@ -202,4 +202,51 @@ RSpec.describe PdfGeneration::BaseService do
       end
     end
   end
+
+  context "more tests 2" do
+    it "prints several documents through one shared browser and returns the block's result" do
+      first = described_class.new("<html><body><p>First document</p></body></html>")
+      second = described_class.new("<html><body><p>Second document</p></body></html>")
+
+      pdfs = described_class.with_browser do |browser|
+        [first.process(browser:), second.process(browser:)]
+      end
+
+      expect(pdfs.size).to eq(2)
+      expect(pdfs).to all(start_with("%PDF"))
+      expect(PdfGeneration::PdfText.extract(pdfs.first)).to include("First document")
+      expect(PdfGeneration::PdfText.extract(pdfs.second)).to include("Second document")
+    end
+  end
+
+  describe ".with_browser browser lifetime" do
+    let(:shared_browser_double) { instance_double(Ferrum::Browser, quit: true) }
+
+    before { allow(Ferrum::Browser).to receive(:new).and_return(shared_browser_double) }
+
+    it "quits the shared browser when the block raises" do
+      expect { described_class.with_browser { raise ArgumentError, "print failed" } }
+        .to raise_error(ArgumentError, "print failed")
+
+      expect(shared_browser_double).to have_received(:quit).once
+    end
+
+    it "leaves a given browser open for its owner after printing" do
+      service = described_class.new("<html></html>")
+      allow(service).to receive(:print_pdf).with(shared_browser_double).and_return("%PDF-given")
+
+      expect(service.process(browser: shared_browser_double)).to eq("%PDF-given")
+      expect(Ferrum::Browser).not_to have_received(:new)
+      expect(shared_browser_double).not_to have_received(:quit)
+    end
+
+    it "opens and quits its own browser when none is given" do
+      service = described_class.new("<html></html>")
+      allow(service).to receive(:print_pdf).with(shared_browser_double).and_return("%PDF-own")
+
+      expect(service.process).to eq("%PDF-own")
+      expect(Ferrum::Browser).to have_received(:new).once
+      expect(shared_browser_double).to have_received(:quit).once
+    end
+  end
 end

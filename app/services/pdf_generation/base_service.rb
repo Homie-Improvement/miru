@@ -9,27 +9,42 @@ module PdfGeneration
       @options = default_options.deep_merge(options)
     end
 
-    def process
+    # Opens one browser for the block and always quits it, so a caller that
+    # prints many documents pays for one Chrome start instead of one each.
+    def self.with_browser
+      browser = new("").send(:create_browser)
+      yield browser
+    ensure
+      browser&.quit
+    end
+
+    # Prints with the given browser and leaves it open for its owner, or opens
+    # and quits a browser of its own when none is given.
+    def process(browser: nil)
+      return print_pdf(browser) if browser
+
       generate_pdf
     end
 
     private
 
       def generate_pdf
-        require "base64"
-
         browser = create_browser
 
         begin
-          load_html_in_browser(browser)
-
-          pdf_base64 = browser.pdf(**pdf_options)
-
-          # Decode and return the raw PDF binary data
-          Base64.decode64(pdf_base64)
+          print_pdf(browser)
         ensure
           browser&.quit
         end
+      end
+
+      def print_pdf(browser)
+        require "base64"
+
+        load_html_in_browser(browser)
+
+        # Decode and return the raw PDF binary data
+        Base64.decode64(browser.pdf(**pdf_options))
       end
 
       def create_browser

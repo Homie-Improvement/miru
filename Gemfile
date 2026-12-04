@@ -141,6 +141,8 @@ gem "rails_event_viewer", "~> 0.2.1"
 
 # PDF generator - using Ferrum PDF for modern Chrome-based PDF generation
 gem "ferrum_pdf", ">= 3.0.0"
+# Reads the text of a generated PDF, so checks can see what a client's PDF prints
+gem "pdf-reader", "~> 2.14"
 
 gem "activerecord-import"
 
