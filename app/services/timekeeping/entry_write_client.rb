@@ -115,13 +115,28 @@ module Timekeeping
     # (docs/architecture/timekeeping-soa.md section 9.4).
     class Locked < Rejected; end
 
+    # An update whose duration is above the bound the legacy model allows,
+    # refused with duration_out_of_range. Rendered as the legacy model's own
+    # 422 duration error.
+    class DurationOutOfRange < Rejected; end
+
+    # An update that leaves an unbilled entry on a non-billable project,
+    # refused with unbilled_non_billable_project. Rendered as the legacy
+    # model's own 422 billable-project error.
+    class UnbilledNonBillableProject < Rejected; end
+
     # Errors raised by a 409 answer, by its reason. Any other 409 reason is a
     # conflict too.
     CONFLICT_ERRORS = { "stale_generation" => Gateway::StaleGeneration }.freeze
 
     # Errors raised by a 422 answer, by its reason. Any other 422 reason is a
     # rejection.
-    REJECTED_ERRORS = { "idempotency_key_reused" => KeyReused, "entry_locked" => Locked }.freeze
+    REJECTED_ERRORS = {
+      "idempotency_key_reused" => KeyReused,
+      "entry_locked" => Locked,
+      "duration_out_of_range" => DurationOutOfRange,
+      "unbilled_non_billable_project" => UnbilledNonBillableProject
+    }.freeze
 
     # Errors raised by every other non-2xx status. Any other 4xx is a
     # rejection, and anything else is an unavailable service.

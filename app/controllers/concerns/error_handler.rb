@@ -18,6 +18,8 @@ module ErrorHandler
     rescue_from Timekeeping::EntryWriteClient::Rejected, with: :render_entry_write_rejected
     rescue_from Timekeeping::EntryWriteClient::KeyReused, with: :render_idempotency_key_reused
     rescue_from Timekeeping::EntryWriteClient::Locked, with: :render_entry_locked
+    rescue_from Timekeeping::EntryWriteClient::DurationOutOfRange, with: :render_entry_duration_out_of_range
+    rescue_from Timekeeping::EntryWriteClient::UnbilledNonBillableProject, with: :render_entry_unbilled_non_billable
     rescue_from Invoices::OperationErrors::Refused, with: :reservation_refused
     rescue_from Invoices::OperationErrors::PrepareRetryable,
                 Invoices::OperationErrors::IntentNotPending,
@@ -179,6 +181,21 @@ module ErrorHandler
     # 422 the legacy model validation answers.
     def render_entry_locked(_exception)
       render json: { errors: TimesheetEntry::LOCKED_EDIT_MESSAGE }, status: 422
+    end
+
+    # The owner refused a duration above the legacy bound: the same 422 text
+    # the legacy model validation answers, built by ActiveModel from the
+    # shared bound so the two cannot drift.
+    def render_entry_duration_out_of_range(_exception)
+      message = ActiveModel::Error.new(TimesheetEntry.new, :duration, :less_than_or_equal_to,
+                                       count: TimekeepingRules::EntryRules::MAX_DURATION).full_message
+      render json: { errors: message }, status: 422
+    end
+
+    # The owner refused an unbilled entry on a non-billable project: the same
+    # 422 text the legacy model validation answers.
+    def render_entry_unbilled_non_billable(_exception)
+      render json: { errors: I18n.t("errors.validate_billable_project") }, status: 422
     end
 
     # The key was already used for a different request, so nothing was written.

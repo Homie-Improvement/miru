@@ -509,12 +509,16 @@ module Timekeeping
         hydrate(row, user_id: entry.user_id)
       end
 
-      # Sends the update to Timekeeping at the version the lookup read.
+      # Sends the update to Timekeeping. As in local_update, the request's own
+      # If-Match wins, so a client editing an older copy is refused rather
+      # than overwriting a newer change; with none, the version the lookup
+      # read is sent.
       def forward_update(ownership:, found:, project:, attributes:, identity:)
         entry = found.entry
         body = normalized_update_attributes(entry, attributes).merge("project_id" => project.id)
         row = write_client.update_entry(context:, generation: ownership.generation, entry_id: entry.id,
-                                        version: found.version, body:, fingerprint: request_fingerprint(identity))
+                                        version: context.if_match || found.version, body:,
+                                        fingerprint: request_fingerprint(identity))
         hydrate(row, user_id: entry.user_id)
       end
 
@@ -914,7 +918,12 @@ module Timekeeping
       end
 
       # The project is resolved only when the update is written, so a replay
-      # never depends on the project still being live.
+      # never depends on the project still being live. The request's If-Match
+      # is compared with the stored version by the rule every owner applies,
+      # so a version the entry does not hold is refused here as it is after
+      # cutover. The legacy version never rises (the first cutover loads
+      # legacy rows from it), so only a mismatching version is caught. A
+      # stored receipt is replayed before this check runs.
       # :reek:LongParameterList
       def legacy_update(ownership:, entry_id:, attributes:, authorize:, authorize_replay:, scope:, project_id:,
                         resolve_project:)
@@ -922,10 +931,16 @@ module Timekeeping
         legacy_entry_write(operation: :update, entry_id:, fingerprint:, authorize_replay:, scope:) do
           project = resolve_project.call
           find_authorized(ownership:, entry_id:, authorize:, scope:).entry.tap do |entry|
+            raise EntryWriteClient::Conflict unless legacy_version_matches?(entry)
+
             entry.project = project
             entry.update!(attributes)
           end
         end
+      end
+
+      def legacy_version_matches?(entry)
+        TimekeepingRules::EntryDecision.version(if_match: context.if_match, current_version: entry.version) == :ok
       end
 
       # Deletes the entry the owner's lookup found, in the store that owns it,
