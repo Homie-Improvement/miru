@@ -332,12 +332,9 @@ RSpec.describe TimekeepingDemo::Supervisor do
   it "records only container names in the containers file, never a value from the spec environment" do
     Dir.mktmpdir("timekeeping-demo-containers") do |dir|
       containers_path = File.join(dir, "containers")
-      secret_env = {
-        "PATH" => ENV.fetch("PATH"),
-        "TIMEKEEPING_TOKEN_PRIVATE_KEY" => "-----BEGIN PRIVATE KEY-----containers-file-secret",
-        "TIMEKEEPING_SERVICE_TOKEN" => "containers-file-service-token",
-        "DB_PASS" => "containers-file-db-password"
-      }
+      # Generated, so no literal secret sits in this file for the committed-secrets scan to find.
+      credentials = TimekeepingDemo::Credentials.generate
+      secret_env = credentials.to_env.merge("PATH" => ENV.fetch("PATH"), "DB_PASS" => SecureRandom.hex(16))
       prepare_spec = TimekeepingDemo::ProcessSpec.new(name: "monolith_prepare", app: :monolith,
                                                       container: "timekeeping-demo-monolith_prepare",
                                                       argv: ["sh", "-c", "exit 0"], env: secret_env)
