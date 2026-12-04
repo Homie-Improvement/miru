@@ -70,9 +70,10 @@ jobs:
       # files keep each kind out of both images.
       - name: Write sentinel config, key and env files
         run: |
-          mkdir -p .bundle config timekeeping/.bundle timekeeping/config timekeeping/credentials
-          for sentinel in .bundle/config config/master.key timekeeping/.bundle/config timekeeping/.env.local \
-            timekeeping/config/master.key timekeeping/master.key timekeeping/credentials/ci.key; do
+          mkdir -p .bundle config/credentials timekeeping/.bundle timekeeping/config timekeeping/credentials
+          for sentinel in .bundle/config .env.local config/master.key config/credentials/ci.key ci.pem \
+            timekeeping/.bundle/config timekeeping/.env.local timekeeping/config/master.key \
+            timekeeping/master.key timekeeping/credentials/ci.key timekeeping/ci.pem; do
             echo "sentinel: must-not-reach-the-image" > "$sentinel"
           done
 

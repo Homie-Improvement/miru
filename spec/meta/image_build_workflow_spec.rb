@@ -18,7 +18,9 @@ module ImageBuildWorkflowRules
   BRANCH_FILTERS = %w[branches branches-ignore].freeze
   READ_ONLY_PERMISSIONS = { "contents" => "read" }.freeze
   BUILD_ACTION = "docker/build-push-action"
-  LOGIN_ACTION = /login-action/
+  # Any action whose name, before the @ref, mentions login: docker/login-action,
+  # aws-actions/amazon-ecr-login, azure/docker-login and the like.
+  LOGIN_ACTION = /\A[^@]*login[^@]*@/i
   SHELL_PUSH = /\bdocker\s+push\b|--push\b/
   SHELL_LOGIN = /\bdocker\s+login\b/
 
