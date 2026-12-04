@@ -311,17 +311,21 @@ RSpec.describe IntegratedRuntime do
   it "waits for the monolith, the reference listener on its own port, and Timekeeping before it reports ready" do
     runtime = integrated_runtime_teardown_fixture(Dir.pwd)
     polled = []
-    allow(runtime).to receive(:reap_launcher).and_return(false)
+    # Not listening yet, then up but not answering, then booted behind its gate.
+    listener_answers = [nil, Net::HTTPServiceUnavailable.new("1.1", "503", "Service Unavailable"),
+                        Net::HTTPUnauthorized.new("1.1", "401", "Unauthorized")]
+    allow(runtime).to receive_messages(reap_launcher: false, sleep: nil)
     allow(runtime).to receive(:get) do |uri|
       polled << uri.to_s
-      uri.port == 40_013 ? Net::HTTPUnauthorized.new("1.1", "401", "Unauthorized") : Net::HTTPOK.new("1.1", "200", "OK")
+      uri.port == 40_013 ? listener_answers.shift : Net::HTTPOK.new("1.1", "200", "OK")
     end
 
     runtime.send(:wait_until_ready)
 
     expect(runtime.reference_url).to eq("http://127.0.0.1:40013")
-    expect(polled).to include("http://127.0.0.1:40013/internal/v1/companies/0/reference",
-                              "http://127.0.0.1:40011/health")
+    expect(polled.count("http://127.0.0.1:40013/internal/v1/companies/0/reference")).to eq(3)
+    expect(polled).to include("http://127.0.0.1:40011/health")
+    expect(runtime).to have_received(:sleep).twice
   end
 
   it "stop! kills a recorded app group whose launcher already exited, and a second stop! does nothing" do

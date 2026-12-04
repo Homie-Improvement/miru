@@ -48,12 +48,13 @@ RSpec.describe "Timekeeping entry writes beyond the monolith's web threads", :in
       load_with_timekeeping_database do |timekeeping|
         load_writer_counts.each do |writers|
           prefix = "load #{writers} #{SecureRandom.hex(4)} "
-          statuses = load_run(writers, prefix:, owner:, project:)
+          statuses, peak_in_flight = load_run(writers, prefix:, owner:, project:)
           answered = statuses.count { |status| load_success?(status) }
           stored = load_settled_count(timekeeping, company, prefix)
 
           # "At the shipped settings (`WEB_CONCURRENCY=2`, `RAILS_MAX_THREADS=5`), 20 and 32 writers in flight at
           # once, each making 10 creates, all get 2xx answers, and the entries stored equal the 2xx answers."
+          expect(peak_in_flight).to eq(writers), "#{writers} writers: at most #{peak_in_flight} creates were in flight"
           expect(answered).to eq(writers * load_creates_per_writer),
                               "#{writers} writers: non-2xx answers #{statuses.reject { |s| load_success?(s) }.tally}"
           expect(stored).to eq(answered), "#{writers} writers: stored #{stored}, answered 2xx #{answered}"
@@ -69,17 +70,45 @@ RSpec.describe "Timekeeping entry writes beyond the monolith's web threads", :in
         .fetch("envVars").to_h { |pair| [pair.fetch("key"), pair["value"]] }
   end
 
-  # Starts every writer at once; each sends its creates one after another.
-  # Returns every answer's status, nil where no answer arrived.
+  # Holds every writer until all of them have started, then releases them
+  # together; each sends its creates one after another. Returns every answer's
+  # status (nil where no answer arrived) and the most creates in flight at one
+  # time. When one writer raises, the others are stopped before its error
+  # leaves, so no writer keeps sending while the example cleans up its data.
   def load_run(writers, prefix:, owner:, project:)
+    ready = Queue.new
+    start = Queue.new
+    lock = Mutex.new
+    in_flight = 0
+    peak_in_flight = 0
     threads = Array.new(writers) do |writer|
       Thread.new do
+        ready << writer
+        start.pop
         Array.new(load_creates_per_writer) do |index|
-          load_create(note: "#{prefix}#{writer} #{index}", owner:, project:)
+          lock.synchronize do
+            in_flight += 1
+            peak_in_flight = [peak_in_flight, in_flight].max
+          end
+          begin
+            load_create(note: "#{prefix}#{writer} #{index}", owner:, project:)
+          ensure
+            lock.synchronize { in_flight -= 1 }
+          end
         end
       end
     end
-    threads.flat_map(&:value)
+    writers.times { ready.pop }
+    writers.times { start << true }
+    [threads.flat_map(&:value), peak_in_flight]
+  ensure
+    threads&.each do |thread|
+      thread.kill
+      thread.join
+    rescue StandardError
+      # Join re-raises the writer's own error; the first one is already leaving load_run.
+      nil
+    end
   end
 
   def load_create(note:, owner:, project:)
