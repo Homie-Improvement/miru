@@ -36,7 +36,7 @@ The fix moves `replay_committed` ahead of `resolve_target.call`. That forces the
 
 A stored key retried with a different project id does not reach the lookup. The receipt is found by company, actor, operation and key, and the fingerprint mismatch refuses it as a reused key. That refusal now stands in for the lookup's company check on retries.
 
-This was seen on the prepared store and on receipts the prepared store kept after a re-cutover. An update Timekeeping committed itself is still replayed inside `forward_update`, after the lookup, so it still needs a kept project.
+This was seen on the prepared store and on receipts the prepared store kept after a re-cutover. An update Timekeeping committed itself now follows the same rule: `timekeeping_update` looks the entry up, then sends a replay-only `PATCH` (`replay_timekeeping_update`) before the project resolves and before the edit policy runs, so its retry replays after the project was archived too.
 
 ## Why it matters
 
@@ -48,4 +48,4 @@ A test that stores and retries with the same id shape passes even without the ca
 - PR #661, `spec/services/timekeeping/gateway_spec.rb`, context "more tests 56": the first update passes `project:` (a record); after `project.discard` the retry passes `requested_project_id: project.id.to_s` and replays with the row unchanged.
 - PR #661, `spec/services/timekeeping/gateway_spec.rb`, context "more tests 49": a stored key retried with another company's project, another same-company project, or `"not-a-project"` raises `Timekeeping::EntryWriteClient::Rejected`, and the resolve block is never called.
 - PR #661, `spec/services/timekeeping/gateway_spec.rb`, context "more tests 72": new-key updates on an archived project or with `"not-a-project"` raise `ActiveRecord::RecordNotFound` from the block. The review notes for this pull request record that these pass on the base code and fail when the block is skipped.
-- PR #661, `app/controllers/api/v1/timesheet_entry_controller.rb`: the `update` comment states that an update Timekeeping committed itself still needs a kept project.
+- `app/controllers/api/v1/timesheet_entry_controller.rb`: the `update` comment states that every owner replays a committed update before the project resolves.

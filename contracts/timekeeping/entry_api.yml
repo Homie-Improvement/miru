@@ -36,7 +36,7 @@ headers:
   # Optional. The monolith request a call was made for, so a forwarded write
   # and the lookup before it can be traced to the same monolith request.
   x_request_id: "X-Request-Id: <monolith request id>"
-  # Optional, DELETE and bulk-delete only. See rules.replay_only.
+  # Optional, PATCH, DELETE and bulk-delete only. See rules.replay_only.
   idempotency_replay: "Idempotency-Replay: only"
   # Optional, every entry write route. See rules.named_fingerprint.
   idempotency_fingerprint: "Idempotency-Fingerprint: <64 lowercase hex characters>"
@@ -133,6 +133,15 @@ rules:
     Ownership-Generation: replay-only, a value that is never a generation: a
     provider that does not read the header still replays a stored receipt or
     refuses with stale_generation, and never discards.
+    A PATCH carrying Idempotency-Replay: only is answered the same way, from
+    the receipt stored for the same company, acting user, entry and
+    Idempotency-Key, and matches it as any retry does, by the named
+    fingerprint or the body (rules.named_fingerprint); a receipt for other
+    request values answers idempotency_key_reused. With no receipt it answers
+    not_found and changes nothing; it never updates an entry. The caller sends
+    If-Match: replay-only, so a provider that does not read the header on
+    PATCH still replays a stored receipt or refuses with version_conflict, and
+    never updates.
     Every other route, and any other header value, ignores the header.
   replayed_answer: >-
     A write answered from a stored receipt carries Idempotency-Replayed: true,

@@ -50,6 +50,11 @@ module Timekeeping
     DELETED_RESULT = "deleted"
     BULK_RESULTS = { bulk_move: MOVED_RESULT, bulk_delete: DELETED_RESULT }.freeze
 
+    # The answers to a replay-only update that confirm Timekeeping holds no
+    # stored answer for it (see replay_timekeeping_update).
+    CONFIRMED_REPLAY_MISSES = [ActiveRecord::RecordNotFound, EntryWriteClient::Conflict,
+                               EntryWriteClient::KeyReused].freeze
+
     # Reads the ownership row under a share lock, or nil when it is missing.
     # Never TimekeepingOwnership.current, whose RecordNotFound would answer a
     # write with 404 instead of refusing it.
@@ -207,17 +212,21 @@ module Timekeeping
     # retry of an update the legacy store committed is answered first from
     # that store's own receipt (see carried_legacy_update).
     #
+    # While Timekeeping owns the entries, a retry with the client's own key is
+    # first sent to Timekeeping as a replay-only update, after the lookup and
+    # before the edit policy (see replay_timekeeping_update). Timekeeping
+    # answers it only from the receipt it stored for the same actor, entry and
+    # key, and never writes on it.
+    #
     # The target project is given one of two ways: project, a record the
     # caller already resolved inside the context's company, or
     # requested_project_id, the request's own value, with a block that
     # resolves it by the caller's rule. A retry with the client's own key that
-    # the legacy store, the prepared store or a receipt the prepared store kept
-    # answers replays before the block is called, so a project archived since
-    # the first attempt does not refuse that committed update. A retry of an
-    # update Timekeeping itself committed is replayed inside forward_update,
-    # after the block, so it is still refused once the project is archived. A
-    # request with no stored answer under its key always resolves the project
-    # before it writes.
+    # the legacy store, the prepared store, a receipt the prepared store kept
+    # or Timekeeping's own receipt answers replays before the block is called,
+    # so a project archived since the first attempt does not refuse that
+    # committed update. A request with no stored answer under its key always
+    # resolves the project before it writes.
     # :reek:LongParameterList
     def update(entry_id:, attributes:, authorize:, project: nil, requested_project_id: nil,
                authorize_replay: authorize, expected_generation: nil, scope: :company, &resolve_project)
@@ -237,12 +246,14 @@ module Timekeeping
                                     forwarded_body_for: update_body_from_answer(project_id:, attributes:))
         next replayed_update(replayed, entry_id:, authorize_replay:, scope:) if replayed
 
+        if owner == :timekeeping
+          next timekeeping_update(ownership:, entry_id:, project_id:, attributes:, identity:, authorize:,
+                                  authorize_replay:, scope:, resolve_target:)
+        end
+
         target = resolve_target.call
         found = find_authorized(ownership:, entry_id:, authorize:, scope:)
-        case owner
-        when :prepared then local_update(ownership:, found:, project: target, attributes:, identity:)
-        when :timekeeping then forward_update(ownership:, found:, project: target, attributes:, identity:)
-        end
+        local_update(ownership:, found:, project: target, attributes:, identity:)
       end
     end
 
@@ -509,17 +520,61 @@ module Timekeeping
         hydrate(row, user_id: entry.user_id)
       end
 
+      # An update while Timekeeping owns the entries. Timekeeping's stored
+      # answer to an identical retry is asked for after the lookup, which the
+      # replay body needs, and before the project is resolved and the edit
+      # policy runs: the first attempt may have made the entry one that policy
+      # refuses to edit, such as billed, or its project may since be archived.
+      # :reek:LongParameterList
+      def timekeeping_update(ownership:, entry_id:, project_id:, attributes:, identity:, authorize:,
+                             authorize_replay:, scope:, resolve_target:)
+        found = EntryLookup.find(ownership:, context:, entry_id:, read_client:, scope:)
+        replayed = replay_timekeeping_update(ownership:, found:, project_id:, attributes:, identity:)
+        return replayed_update(replayed, entry_id:, authorize_replay:, scope:) if replayed
+
+        target = resolve_target.call
+        authorize.call(found.entry)
+        forward_update(ownership:, found:, project: target, attributes:, identity:)
+      end
+
+      # Timekeeping's stored answer to this update, or nil when it confirms
+      # there is none: no receipt (not found), a receipt of another request
+      # under the key (key reused), or an instance that predates replay-only
+      # updates refusing the fixed If-Match (version conflict). The request
+      # then continues as one with no stored answer. Any other failure is
+      # raised, not read as a miss, so a slow Timekeeping never turns a
+      # committed update into an edit-policy refusal. The body is the one
+      # forward_update sends, so a receipt stored under the body's own digest
+      # also matches while the entry's stored source fields are unchanged.
+      # Only a request with the client's own key can be a retry.
+      def replay_timekeeping_update(ownership:, found:, project_id:, attributes:, identity:)
+        return if context.idempotency_key.nil?
+
+        entry = found.entry
+        write_client.replay_update_entry(
+          context:, generation: ownership.generation, entry_id: entry.id,
+          body: forwarded_update_body(entry, attributes, project_id: ENTRY_ID_TYPE.cast(project_id)),
+          fingerprint: request_fingerprint(identity)
+        )
+      rescue *CONFIRMED_REPLAY_MISSES
+        nil
+      end
+
       # Sends the update to Timekeeping. As in local_update, the request's own
       # If-Match wins, so a client editing an older copy is refused rather
       # than overwriting a newer change; with none, the version the lookup
       # read is sent.
       def forward_update(ownership:, found:, project:, attributes:, identity:)
         entry = found.entry
-        body = normalized_update_attributes(entry, attributes).merge("project_id" => project.id)
         row = write_client.update_entry(context:, generation: ownership.generation, entry_id: entry.id,
-                                        version: context.if_match || found.version, body:,
+                                        version: context.if_match || found.version,
+                                        body: forwarded_update_body(entry, attributes, project_id: project.id),
                                         fingerprint: request_fingerprint(identity))
         hydrate(row, user_id: entry.user_id)
+      end
+
+      def forwarded_update_body(entry, attributes, project_id:)
+        normalized_update_attributes(entry, attributes).merge("project_id" => project_id)
       end
 
       # The stored answer to a committed update, held to the lookup's company,

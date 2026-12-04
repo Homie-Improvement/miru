@@ -59,14 +59,14 @@ module Timekeeping
     # not forward its own records a manual entry.
     CREATE_SOURCE = { "source" => "manual", "source_metadata" => {} }.freeze
 
-    # Asks Timekeeping to answer a DELETE or a bulk delete only from its stored receipt
-    # (contracts/timekeeping/entry_api.yml headers.idempotency_replay).
+    # Asks Timekeeping to answer a PATCH, a DELETE or a bulk delete only from
+    # its stored receipt (contracts/timekeeping/entry_api.yml headers.idempotency_replay).
     REPLAY_ONLY_HEADER = "Idempotency-Replay"
     REPLAY_ONLY_VALUE = "only"
 
-    # Sent as If-Match on a replay-only DELETE. It is never a version, so a
-    # Timekeeping instance that predates the replay header refuses the delete
-    # as version_conflict instead of discarding an entry the lookup hid.
+    # Sent as If-Match on a replay-only PATCH or DELETE. It is never a
+    # version, so a Timekeeping instance that predates the replay header on
+    # that route refuses the call as version_conflict instead of writing.
     REPLAY_ONLY_IF_MATCH = "replay-only"
 
     # Sent as Ownership-Generation on a replay-only bulk delete. The bulk
@@ -291,6 +291,22 @@ module Timekeeping
       forward(Net::HTTP::Delete, path, operation: "destroy", context:, generation:,
                                        idempotency_key: request_key(context, "destroy", entry_id),
                                        version: REPLAY_ONLY_IF_MATCH, replay_only: true)
+    end
+
+    # Returns the stored answer of an update this request's key already
+    # committed. The key, fields and fingerprint are the ones update_entry
+    # sends, so only an identical first attempt has a receipt to replay.
+    # Timekeeping never writes on this call: with no stored answer it answers
+    # 404 (RecordNotFound), with another request's receipt under the key 422
+    # (KeyReused), and an instance that predates replay-only updates refuses
+    # the fixed If-Match as a version conflict (Conflict).
+    # :reek:LongParameterList
+    def replay_update_entry(context:, generation:, entry_id:, body:, fingerprint: nil)
+      path = format(ENTRY_PATH, company_id: context.company.id, entry_id:)
+      fields = self.class.forwarded_fields(body, actor_kind: context.actor_kind, operation: :update)
+      forward(Net::HTTP::Patch, path, operation: "update", context:, generation:, fingerprint:,
+                                      idempotency_key: request_key(context, "update", entry_id),
+                                      version: REPLAY_ONLY_IF_MATCH, body: fields, replay_only: true)
     end
 
     # Returns the stored answer of a bulk delete this request's key already
