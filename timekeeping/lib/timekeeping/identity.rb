@@ -30,10 +30,16 @@ module Timekeeping
   # acts for no company and holds no operations, or a signed service token
   # (Timekeeping::ServiceTokenVerifier), whose verified claims give its
   # service_name, its one company_id and the operations it may run.
+  #
+  # user_claims is the whole verified payload of a user token, empty for any
+  # other caller. Entry writes read the write facts the monolith signed into
+  # it (Timekeeping::SignedWriteFacts).
   Identity = Data.define(:kind, :status, :user_id, :company_id, :role, :primary_role, :signed_company_id, :purpose,
-                         :service_name, :operations) do
-    def initialize(primary_role: nil, signed_company_id: nil, purpose: nil, service_name: nil, operations: [], **fields)
-      super(primary_role:, signed_company_id:, purpose:, service_name:, operations: operations.freeze, **fields)
+                         :service_name, :operations, :user_claims) do
+    def initialize(primary_role: nil, signed_company_id: nil, purpose: nil, service_name: nil, operations: [],
+                   user_claims: {}, **fields)
+      super(primary_role:, signed_company_id:, purpose:, service_name:, operations: operations.freeze,
+            user_claims: user_claims.freeze, **fields)
     end
 
     def self.anonymous(status, signed_company_id: nil)
@@ -65,7 +71,8 @@ module Timekeeping
         role: claims.fetch("role"),
         primary_role: claims.fetch("primary_role") { claims.fetch("role") },
         signed_company_id: claims.fetch("company_id"),
-        purpose: claims["purpose"]
+        purpose: claims["purpose"],
+        user_claims: claims
       )
     end
 

@@ -23,8 +23,15 @@ RSpec.describe Timekeeping::ReferenceClient do
     stub_request(:get, reference_url).with(query: { "project_ids" => project_ids }).to_return(status:, body:)
   end
 
+  # The one read every public call makes. Entry writes no longer call the
+  # endpoint, but owned_agent_ids and invoice_holders parse its answer the
+  # same way, so the read is checked here directly.
+  def read_reference_facts(reader = client, company_id: 5, project_ids: [21, 22])
+    reader.send(:read_facts, company_id, project_ids:)
+  end
+
   def fetch_facts(project_ids: [21, 22])
-    client.fetch(company_id: 5, project_ids:)
+    read_reference_facts(project_ids:)
   end
 
   it "keeps every response field reference.yml lists, so none is dropped silently" do
@@ -45,7 +52,6 @@ RSpec.describe Timekeeping::ReferenceClient do
     expect(facts.edit_days).to eq(7)
     expect(facts.users).to eq([described_class::User.new(id: 11, role: "owner"),
                                described_class::User.new(id: 12, role: "employee")])
-    expect(facts.user_ids).to eq([11, 12])
     expect(facts.projects).to eq([described_class::Project.new(id: 21, company_id: 5, billable: true, member_user_ids: [12])])
     expect(facts.missing_project_ids).to eq([22])
     expect(facts.agents).to eq([described_class::Agent.new(id: 31, user_id: 12)])
@@ -90,7 +96,7 @@ RSpec.describe Timekeeping::ReferenceClient do
     stub = stub_reference
     allow(Timekeeping::Environment).to receive_messages(monolith_reference_url: base_url, service_token:)
 
-    described_class.configured.fetch(company_id: 5, project_ids: [21, 22])
+    read_reference_facts(described_class.configured)
 
     expect(stub.with(headers: { "Authorization" => "Bearer #{service_token}" })).to have_been_requested.once
   end
@@ -137,14 +143,14 @@ RSpec.describe Timekeeping::ReferenceClient do
     it "raises Unavailable without a request when the host is not configured" do
       unconfigured = described_class.new(base_url: nil, service_token:)
 
-      expect { unconfigured.fetch(company_id: 5, project_ids: []) }.to raise_error(described_class::Unavailable)
+      expect { read_reference_facts(unconfigured, project_ids: []) }.to raise_error(described_class::Unavailable)
       expect(a_request(:any, /.*/)).not_to have_been_made
     end
 
     it "raises Unavailable without a request when the service token is not configured" do
       tokenless = described_class.new(base_url:, service_token: nil)
 
-      expect { tokenless.fetch(company_id: 5, project_ids: []) }.to raise_error(described_class::Unavailable)
+      expect { read_reference_facts(tokenless, project_ids: []) }.to raise_error(described_class::Unavailable)
       expect(a_request(:any, /.*/)).not_to have_been_made
     end
   end
@@ -158,13 +164,15 @@ RSpec.describe Timekeeping::ReferenceClient do
     arrange.stub_reference
     arranged_client = described_class.new(base_url: TimekeepingProviderArrange::REFERENCE_URL, service_token:)
 
-    expect(arranged_client.fetch(company_id: company, project_ids: []).agent_owners).to eq(agent => owner)
-    expect(arranged_client.fetch(company_id: other_company, project_ids: []).agents).to eq([])
+    expect(read_reference_facts(arranged_client, company_id: company, project_ids: []).agents)
+      .to eq([described_class::Agent.new(id: agent, user_id: owner)])
+    expect(read_reference_facts(arranged_client, company_id: other_company, project_ids: []).agents).to eq([])
   end
 
   it "refuses ids that are not Integers before building a request URL" do
-    expect { client.fetch(company_id: "5/../x", project_ids: []) }.to raise_error(ArgumentError)
-    expect { client.fetch(company_id: 5, project_ids: ["1&x=2"]) }.to raise_error(ArgumentError)
+    expect { client.owned_agent_ids(company_id: "5/../x", agent_ids: []) }.to raise_error(ArgumentError)
+    expect { client.owned_agent_ids(company_id: 5, agent_ids: ["1&x=2"]) }.to raise_error(ArgumentError)
+    expect { client.invoice_holders(company_id: 5, invoice_ids: ["1&x=2"]) }.to raise_error(ArgumentError)
     expect(a_request(:any, /.*/)).not_to have_been_made
   end
 
@@ -305,7 +313,7 @@ RSpec.describe Timekeeping::ReferenceClient, "invoice ownership" do
     stub = stub_request(:get, invoice_reference_url).with(query: { "project_ids" => "" })
       .to_return(status: 200, body: invoice_facts_body.to_json)
 
-    expect(invoice_client.fetch(company_id: 5, project_ids: []).invoices).to be_nil
+    expect(invoice_client.send(:read_facts, 5, project_ids: []).invoices).to be_nil
     expect(stub).to have_been_requested.once
   end
 
@@ -335,10 +343,10 @@ RSpec.describe Timekeeping::ReferenceClient, "agents" do
       "agents" => [{ "id" => 31, "user_id" => 11 }, { "id" => 32, "user_id" => 12 }]
     ))
 
-    facts = agents_client.fetch(company_id: 5, project_ids: [])
+    facts = agents_client.send(:read_facts, 5, project_ids: [])
 
     expect(facts.agents).to eq([described_class::Agent.new(id: 31, user_id: 11), described_class::Agent.new(id: 32, user_id: 12)])
-    expect(facts.agent_owners).to eq({ 31 => 11, 32 => 12 })
+    expect(facts.agents.to_h { |agent| [agent.id, agent.user_id] }).to eq({ 31 => 11, 32 => 12 })
   end
 
   # A lenient parse would let a write skip the agent check and commit an entry the monolith projection refuses,
@@ -359,7 +367,7 @@ RSpec.describe Timekeeping::ReferenceClient, "agents" do
     malformed_bodies.each do |body|
       stub_agents_reference(body)
 
-      expect { agents_client.fetch(company_id: 5, project_ids: []) }
+      expect { agents_client.send(:read_facts, 5, project_ids: []) }
         .to raise_error(described_class::Unavailable), "accepted #{body.inspect}"
     end
   end

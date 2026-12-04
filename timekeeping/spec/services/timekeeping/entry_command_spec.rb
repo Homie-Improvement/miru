@@ -2,21 +2,34 @@
 
 require "rails_helper"
 
-RSpec.describe Timekeeping::EntryCommand do
-  let(:facts) do
-    Timekeeping::ReferenceClient::Facts.new(
-      company_id: 3, edit_days: 30, users: [Timekeeping::ReferenceClient::User.new(id: 7, role: "owner")],
-      projects: [Timekeeping::ReferenceClient::Project.new(id: 11, company_id: 3, billable: true, member_user_ids: [])],
-      missing_project_ids: [], agents: []
-    )
+# The write facts the monolith signs into a write token for company 3, as
+# the verified claims Timekeeping::Identity carries them.
+module EntryCommandSignedFacts
+  def signed_fact_claims(**overrides)
+    {
+      "sub" => 7, "company_id" => 3, "role" => "owner", "purpose" => "write", "edit_days" => 30,
+      "users" => [{ "id" => 7, "role" => "owner" }],
+      "projects" => [{ "id" => 11, "company_id" => 3, "billable" => true, "member" => true }],
+      "missing_project_ids" => [], "agents" => [], "missing_agent_ids" => [], "fact_mark" => 40
+    }.merge(overrides.transform_keys(&:to_s)).compact
   end
-  let(:reference_client) { instance_double(Timekeeping::ReferenceClient, fetch: facts) }
-  let(:identity) { Timekeeping::Identity.new(kind: :user, status: :verified, user_id: 7, company_id: 3, role: "owner") }
+
+  def signed_identity(claims = signed_fact_claims)
+    Timekeeping::Identity.new(kind: :user, status: :verified, user_id: 7, company_id: 3, role: "owner",
+                              user_claims: claims)
+  end
+end
+
+RSpec.describe Timekeeping::EntryCommand do
+  include EntryCommandSignedFacts
+
+  let(:fact_claims) { signed_fact_claims }
+  let(:facts) { Timekeeping::SignedWriteFacts.from_claims(fact_claims, company_id: 3) }
 
   def build(route, body: {}, entry_id: nil, headers: { "Idempotency-Key" => "key-1", "Ownership-Generation" => "1" },
-            raw_body: JSON.generate(body))
-    described_class.build(route:, identity:, bearer: "caller-token", company_id: 3, entry_id:, headers:, raw_body:,
-                          reference_client:, today: Date.new(2026, 3, 3))
+            raw_body: JSON.generate(body), claims: fact_claims)
+    described_class.build(route:, identity: signed_identity(claims), bearer: "caller-token", company_id: 3, entry_id:,
+                          headers:, raw_body:, today: Date.new(2026, 3, 3))
   end
 
   def create_body(**fields)
@@ -28,14 +41,38 @@ RSpec.describe Timekeeping::EntryCommand do
 
     expect(command).to have_attributes(operation: "create ", key: "key-1", actor_id: 7, role: "owner", project_id: 11,
                                        fingerprint: Digest::SHA256.hexdigest(JSON.generate(create_body)), facts:)
-    expect(reference_client).to have_received(:fetch).with(company_id: 3, project_ids: [11])
+    expect(facts.fact_mark).to eq(40)
   end
 
-  it "names the path entry id in an update's operation and fetches no project it does not name" do
+  it "names the path entry id in an update's operation" do
     command = build(:update, entry_id: "42", body: { "note" => "x" })
 
-    expect([command.operation, command.entry_id]).to eq(["update 42", 42])
-    expect(reference_client).to have_received(:fetch).with(company_id: 3, project_ids: [])
+    expect([command.operation, command.entry_id, command.project_id]).to eq(["update 42", 42, nil])
+  end
+
+  it "builds a write whose signed body_digest is the body's, and refuses one signed for another body" do
+    body = create_body
+    signed_for = ->(digest) { signed_fact_claims(body_digest: digest) }
+
+    expect(build(:create, body:, claims: signed_for.call(TimekeepingRules::RequestFingerprint.digest(body))))
+      .to be_a(described_class)
+    expect(build(:create, body:, claims: signed_for.call(TimekeepingRules::RequestFingerprint.digest(create_body(duration: 60.0)))))
+      .to eq(Timekeeping::WriteOutcome.refusal(:reference_unavailable))
+  end
+
+  it "reads a destroy sent with no body as the empty body the monolith signs" do
+    claims = signed_fact_claims(body_digest: TimekeepingRules::RequestFingerprint.digest({}))
+
+    expect(build(:destroy, entry_id: "42", raw_body: "", claims:)).to have_attributes(operation: "destroy 42")
+  end
+
+  it "refuses facts signed for another company, or missing a fact, as reference_unavailable" do
+    refused = Timekeeping::WriteOutcome.refusal(:reference_unavailable)
+
+    expect(build(:create, body: create_body, claims: signed_fact_claims(company_id: 4))).to eq(refused)
+    %w[fact_mark agents missing_agent_ids users edit_days].each do |claim|
+      expect(build(:create, body: create_body, claims: signed_fact_claims(claim => nil))).to eq(refused), claim
+    end
   end
 
   it "counts the same fields in another key order as another body" do
@@ -46,30 +83,31 @@ RSpec.describe Timekeeping::EntryCommand do
   end
 
   it "refuses a missing or blank Idempotency-Key before reading the facts" do
+    # Claims without facts would answer reference_unavailable, so the
+    # key refusal shows the facts were never read.
     [{}, { "Idempotency-Key" => " " }].each do |headers|
-      expect(build(:create, body: create_body, headers:)).to eq(Timekeeping::WriteOutcome.refusal(:idempotency_key_required))
+      expect(build(:create, body: create_body, headers:, claims: {}))
+        .to eq(Timekeeping::WriteOutcome.refusal(:idempotency_key_required))
     end
-    expect(reference_client).not_to have_received(:fetch)
   end
 
   it "refuses the caller's bearer token in the body before reading the facts" do
-    outcome = build(:create, body: create_body(source_metadata: { "token" => "caller-token" }))
+    outcome = build(:create, body: create_body(source_metadata: { "token" => "caller-token" }), claims: {})
 
     expect(outcome).to eq(Timekeeping::WriteOutcome.refusal(:credential_in_body))
-    expect(reference_client).not_to have_received(:fetch)
   end
 
   it "answers a project id that is not an id as not_found before reading the facts" do
-    expect(build(:create, body: create_body(project_id: "11; DROP"))).to eq(Timekeeping::WriteOutcome.refusal(:not_found))
-    expect(reference_client).not_to have_received(:fetch)
+    expect(build(:create, body: create_body(project_id: "11; DROP"), claims: {}))
+      .to eq(Timekeeping::WriteOutcome.refusal(:not_found))
   end
 
   # The writer refuses a project the facts do not hold, after the receipt, so
   # a retry of a committed write still replays.
   it "leaves a project the facts do not hold for the writer to refuse" do
-    allow(reference_client).to receive(:fetch).and_return(facts.with(projects: [], missing_project_ids: [11]))
+    claims = signed_fact_claims(projects: [], missing_project_ids: [11])
 
-    expect(build(:create, body: create_body)).to be_a(described_class)
+    expect(build(:create, body: create_body, claims:)).to be_a(described_class)
   end
 
   it "answers an entry id that is not an id as not_found" do
@@ -77,9 +115,9 @@ RSpec.describe Timekeeping::EntryCommand do
   end
 
   it "answers unreadable facts as reference_unavailable" do
-    allow(reference_client).to receive(:fetch).and_raise(Timekeeping::ReferenceClient::Unavailable)
+    claims = signed_fact_claims(projects: "not a list")
 
-    expect(build(:create, body: create_body)).to eq(Timekeeping::WriteOutcome.refusal(:reference_unavailable))
+    expect(build(:create, body: create_body, claims:)).to eq(Timekeeping::WriteOutcome.refusal(:reference_unavailable))
   end
 
   it "refuses a body that is not a JSON object, or a field of the wrong shape, as a bad request" do
@@ -139,7 +177,7 @@ RSpec.describe Timekeeping::EntryCommand do
     rows = [
       { name: "a destroy with Idempotency-Replay only", route: :destroy, headers: replay_headers, replay_only: true },
       { name: "the same destroy when the facts hold no projects", route: :destroy, headers: replay_headers,
-        facts: facts.with(projects: []), replay_only: true },
+        claims: signed_fact_claims(projects: []), replay_only: true },
       { name: "a plain destroy", route: :destroy, headers: {}, replay_only: false },
       { name: "a destroy whose header value is yes", route: :destroy, headers: { "Idempotency-Replay" => "yes" },
         replay_only: false },
@@ -156,11 +194,10 @@ RSpec.describe Timekeeping::EntryCommand do
     ]
 
     rows.each do |row|
-      allow(reference_client).to receive(:fetch).and_return(row.fetch(:facts, facts))
       body = row.fetch(:body, {})
       command = build(row[:route], entry_id: row.fetch(:entry_id, "42"), body:,
                                    headers: { "Idempotency-Key" => "key-1", "Ownership-Generation" => "1" }
-                                     .merge(row[:headers]))
+                                     .merge(row[:headers]), claims: row.fetch(:claims, fact_claims))
 
       expect(command.replay_only).to be(row[:replay_only]), "#{row[:name]}: replay_only was #{command.replay_only}"
       next unless row[:replay_only]
@@ -175,22 +212,14 @@ RSpec.describe Timekeeping::EntryCommand do
   context "more tests 2" do
     # "A same-values retry of a non-legacy write whose receipt was stored by the other owner (Timekeeping::LocalOwner vs Timekeeping's EntryWriter) returns the stored answer instead of a 422 key-reused refusal, because both compute the same fingerprint."
     it "stores the named request fingerprint and does not match an unrelated value" do
-      fingerprint_facts = Timekeeping::ReferenceClient::Facts.new(
-        company_id: 3, edit_days: 30, users: [Timekeeping::ReferenceClient::User.new(id: 7, role: "owner")],
-        projects: [Timekeeping::ReferenceClient::Project.new(id: 11, company_id: 3, billable: true, member_user_ids: [])],
-        missing_project_ids: [], agents: []
-      )
-      fingerprint_reference = instance_double(Timekeeping::ReferenceClient, fetch: fingerprint_facts)
-      fingerprint_identity = Timekeeping::Identity.new(kind: :user, status: :verified, user_id: 7, company_id: 3,
-                                                       role: "owner")
+      fingerprint_identity = signed_identity
       body = { "project_id" => 11, "work_date" => "2026-03-02", "duration" => 30.0, "bill_status" => "unbilled" }
       named = "a" * 64
       build_with = lambda do |extra_headers|
         described_class.build(route: :create, identity: fingerprint_identity, bearer: "caller-token", company_id: 3,
                               entry_id: nil,
                               headers: { "Idempotency-Key" => "key-1", "Ownership-Generation" => "1" }.merge(extra_headers),
-                              raw_body: JSON.generate(body), reference_client: fingerprint_reference,
-                              today: Date.new(2026, 3, 3))
+                              raw_body: JSON.generate(body), today: Date.new(2026, 3, 3))
       end
 
       command = build_with.call("Idempotency-Fingerprint" => named)
@@ -213,10 +242,10 @@ RSpec.describe Timekeeping::EntryCommand do
       ["ABC", "a" * 63, "A" * 64, "g" * 64].each do |malformed|
         headers = { "Idempotency-Key" => "key-1", "Ownership-Generation" => "1", "Idempotency-Fingerprint" => malformed }
 
-        expect { build(:create, body: create_body, headers:) }
+        # Built without facts, so only the header check can refuse it.
+        expect { build(:create, body: create_body, headers:, claims: {}) }
           .to raise_error(ActionController::BadRequest), "#{malformed.inspect} was accepted"
       end
-      expect(reference_client).not_to have_received(:fetch)
     end
   end
 
@@ -288,22 +317,14 @@ end
 
 # Generated by Descant: acceptance tests below.
 RSpec.describe Timekeeping::EntryCommand, "replay-only header" do
-  let(:replay_facts) do
-    Timekeeping::ReferenceClient::Facts.new(
-      company_id: 3, edit_days: 30, users: [Timekeeping::ReferenceClient::User.new(id: 7, role: "owner")],
-      projects: [Timekeeping::ReferenceClient::Project.new(id: 11, company_id: 3, billable: true, member_user_ids: [])],
-      missing_project_ids: [], agents: []
-    )
-  end
-  let(:replay_reference_client) { instance_double(Timekeeping::ReferenceClient, fetch: replay_facts) }
-  let(:replay_identity) do
-    Timekeeping::Identity.new(kind: :user, status: :verified, user_id: 7, company_id: 3, role: "owner")
-  end
+  include EntryCommandSignedFacts
+
+  let(:replay_identity) { signed_identity }
 
   def build_replay(route, headers, raw_body: "", entry_id: "42")
     described_class.build(route:, identity: replay_identity, bearer: "caller-token", company_id: 3, entry_id:,
                           headers: { "Idempotency-Key" => "key-1", "Ownership-Generation" => "1" }.merge(headers),
-                          raw_body:, reference_client: replay_reference_client, today: Date.new(2026, 3, 3))
+                          raw_body:, today: Date.new(2026, 3, 3))
   end
 
   # "Address this in follow-up design work with an authenticated replay path; do not treat every missing entry as a successful delete."
@@ -345,21 +366,15 @@ RSpec.describe Timekeeping::EntryCommand, "replay-only header" do
 end
 
 RSpec.describe Timekeeping::EntryCommand do
-  let(:facts) do
-    Timekeeping::ReferenceClient::Facts.new(
-      company_id: 3, edit_days: 30, users: [Timekeeping::ReferenceClient::User.new(id: 7, role: "owner")],
-      projects: [Timekeeping::ReferenceClient::Project.new(id: 11, company_id: 3, billable: true, member_user_ids: [])],
-      missing_project_ids: [], agents: []
-    )
-  end
-  let(:reference_client) { instance_double(Timekeeping::ReferenceClient, fetch: facts) }
-  let(:identity) { Timekeeping::Identity.new(kind: :user, status: :verified, user_id: 7, company_id: 3, role: "owner") }
+  include EntryCommandSignedFacts
+
+  let(:identity) { signed_identity }
 
   def build_agent_run_create(fields)
     body = { "project_id" => 11, "work_date" => "2026-03-02", "duration" => 30.0 }.merge(fields)
     described_class.build(route: :create, identity:, bearer: "caller-token", company_id: 3, entry_id: nil,
                           headers: { "Idempotency-Key" => "key-run", "Ownership-Generation" => "1" },
-                          raw_body: JSON.generate(body), reference_client:, today: Date.new(2026, 3, 3))
+                          raw_body: JSON.generate(body), today: Date.new(2026, 3, 3))
   end
 
   # "Add them to `WRITABLE_FIELDS` and `FIELD_SHAPES` (each nil or a String) in `timekeeping/app/services/timekeeping/entry_command.rb`, and to the presenter in `timekeeping/app/presenters/timekeeping/entry_presenter.rb`."

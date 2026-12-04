@@ -12,6 +12,9 @@ class TimekeepingProviderArrange
   REFERENCE_PATH = %r{/internal/v1/companies/(?<company_id>\d+)/reference\z}
   EDIT_DAYS = 30
   TOKEN_LIFETIME = 5.minutes
+  # Write tokens' fact marks start well above the small marks examples give
+  # detach commands, so a token minted after such a detach reads as newer.
+  FIRST_FACT_MARK = 1_000_000
 
   def self.signing_key
     @signing_key ||= OpenSSL::PKey::RSA.generate(2048)
@@ -48,11 +51,86 @@ class TimekeepingProviderArrange
     user_id
   end
 
-  def token_for(user)
+  # A user token that is signed when it is read as a string, and signed again
+  # once the catalogue has changed since, so the write facts it carries are
+  # the catalogue as it stands when an example sends it, the way the monolith
+  # reads them for each write it forwards. An example usually takes the token
+  # before it arranges the project its body names, as in
+  # send_write(:post, path, token, body). While the catalogue stays the same,
+  # every read gives the same string, so an example can quote it in a body.
+  class ArrangedToken
+    def initialize(catalogue_version:, &mint)
+      @catalogue_version = catalogue_version
+      @mint = mint
+    end
+
+    def to_s
+      version = @catalogue_version.call
+      @to_s = nil unless @signed_at_version == version
+      @signed_at_version = version
+      @to_s ||= @mint.call
+    end
+    alias to_str to_s
+
+    def ==(other)
+      to_s == other.to_s
+    end
+
+    def as_json(*)
+      to_s
+    end
+
+    def to_json(*)
+      to_s.to_json(*)
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      to_s.respond_to?(name, include_private) || super
+    end
+
+    def method_missing(name, ...)
+      to_s.respond_to?(name) ? to_s.public_send(name, ...) : super
+    end
+  end
+
+  # A write token carrying the write facts the monolith signs (see
+  # ArrangedToken for when they are read): the company's users, projects and
+  # agents, and every arranged project and agent of other companies as
+  # missing, so an id any example names is covered as the monolith covers the
+  # ids a body names. It carries no body_digest, so it is bound to no one
+  # body. fact_mark rises with each token; facts overrides single claims, and
+  # a nil value removes one.
+  def token_for(user, **facts)
     claims = @users.fetch(user)
-    now = Time.now.to_i
-    JWT.encode({ sub: user, company_id: claims[:company_id], role: claims[:role], iat: now,
-                 exp: now + TOKEN_LIFETIME.to_i, jti: SecureRandom.uuid }, @signing_key, "RS256")
+    ArrangedToken.new(catalogue_version: -> { @last_id }) do
+      now = Time.now.to_i
+      payload = { sub: user, company_id: claims[:company_id], role: claims[:role], iat: now,
+                  exp: now + TOKEN_LIFETIME.to_i, jti: SecureRandom.uuid }
+      payload.merge!(write_facts(claims[:company_id]), facts)
+      JWT.encode(payload.compact, @signing_key, "RS256")
+    end
+  end
+
+  # The next mark of the monolith's fact-mark sequence, which write tokens
+  # and detach-entries commands both take, so the order they took them in
+  # decides which detach refuses which write.
+  def next_fact_mark
+    @last_fact_mark = (@last_fact_mark || FIRST_FACT_MARK) + 1
+  end
+
+  def write_facts(company_id)
+    company_agents = @company_agents.fetch(company_id, [])
+    {
+      edit_days: EDIT_DAYS,
+      users: @company_users.fetch(company_id, []).map { |id| { id:, role: @users.fetch(id)[:role] } },
+      projects: @company_projects.fetch(company_id, []).map do |id|
+        { id:, company_id:, billable: @billable_projects.fetch(id), member: false }
+      end,
+      missing_project_ids: @company_projects.except(company_id).values.flatten,
+      agents: company_agents,
+      missing_agent_ids: @company_agents.except(company_id).values.flatten.pluck(:id),
+      fact_mark: next_fact_mark
+    }
   end
 
   # A service caller's credential. For a company it is a signed service token
@@ -175,6 +253,7 @@ class TimekeepingProviderArrange
     def next_id
       @last_id += 1
     end
+
 
     def authorized?(request)
       request.headers["Authorization"] == "Bearer #{@service_token}"

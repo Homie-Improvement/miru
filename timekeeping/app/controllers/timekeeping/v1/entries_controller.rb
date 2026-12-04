@@ -51,8 +51,7 @@ class Timekeeping::V1::EntriesController < ApplicationController
     def write(route)
       command = Timekeeping::EntryCommand.build(
         route:, identity:, company_id: identity.company_id, entry_id: params[:entry_id], headers: request.headers,
-        raw_body: request.raw_post, bearer: Timekeeping::Identity.bearer(request.authorization),
-        reference_client: Timekeeping::ReferenceClient.configured
+        raw_body: request.raw_post, bearer: Timekeeping::Identity.bearer(request.authorization)
       )
       outcome = command.is_a?(Timekeeping::WriteOutcome) ? command : Timekeeping::EntryWriter.new.call(command)
       response.set_header(REPLAYED_HEADER, REPLAYED_VALUE) if outcome.replayed

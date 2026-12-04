@@ -13,7 +13,7 @@ module Timekeeping
   #    detach of the agent has committed.
   # 2. Read the admitted generation FOR SHARE; a header that is not that
   #    generation, or any header while fenced, is stale_generation. A project
-  #    the reference facts do not hold for the company is not_found. Both come
+  #    the signed write facts do not hold for the company is not_found. Both come
   #    after the receipt, so a retry of a committed write replays even if they
   #    have changed, or Timekeeping has been fenced since.
   # 3. Lock the target entries FOR UPDATE, by company (and the A1 scope on
@@ -124,21 +124,22 @@ module Timekeeping
         WriteSteps.lock_key(command.company_id, EntryCommand::ACTOR_TYPE, command.actor_id, command.operation, command.key)
       end
 
-      # The agent facts were read before this transaction, and a monolith
-      # caller that timed out no longer holds its agent lock, so a detach of
-      # the agent may already have run. The write takes the lock the detach
-      # takes, before the admission read as the detach does, so a fence cannot
-      # leave the two waiting on each other. A detach that committed after the
-      # write's facts were read refuses the write; one that starts later waits
-      # for this write and then detaches its entry. A detach whose agent
-      # deletion rolled back is older than any facts that list the agent
-      # again, so it no longer refuses the agent's writes.
+      # The monolith read the agent facts before it forwarded the write, and a
+      # monolith caller that timed out no longer holds its agent lock, so a
+      # detach of the agent may already have run. The write takes the lock the
+      # detach takes, before the admission read as the detach does, so a fence
+      # cannot leave the two waiting on each other. A detach whose monolith
+      # mark is above the write's fact_mark began after the facts were read
+      # and refuses the write; one that starts later waits for this write and
+      # then detaches its entry. A detach whose agent deletion rolled back has
+      # a lower mark than any facts that list the agent again, so it no longer
+      # refuses the agent's writes.
       def names_detached_agent?(command)
         agent_id = command.body["agent_id"]
         return false if agent_id.nil?
 
         ServiceCommands.lock_agent(command.company_id, agent_id)
-        ServiceCommands.agent_detached?(command.company_id, agent_id, after: command.detach_fence)
+        ServiceCommands.agent_detached?(command.company_id, agent_id, after_mark: command.facts.fact_mark)
       end
 
       def find_receipt(command)
@@ -199,6 +200,7 @@ module Timekeeping
           fields["user_id"] = user_id
         end
         committed = stored_values(entry).merge(fields)
+        return WriteOutcome.refusal(:version_conflict) unless stored_agent_covered?(command, committed["agent_id"])
         return WriteOutcome.refusal(:not_found) unless agent_owned?(command, committed["agent_id"], committed["user_id"])
 
         refusal = value_refusal(command, committed)
@@ -295,8 +297,9 @@ module Timekeeping
           locked: entry.reserved }
       end
 
-      # The body's user_id resolved against the company's users from the
-      # reference facts: the acting user when it is missing or names them.
+      # The body's user_id resolved against the users the signed facts list as
+      # employed in the company: the acting user when it is missing or names
+      # them.
       def target_user_id(command)
         requested = command.body["user_id"]
         decision = EntryDecision.target_user(acting_user_id: command.actor_id, role: command.role,
@@ -306,6 +309,16 @@ module Timekeeping
         when :requested then Integer(requested.to_s, 10)
         else WriteOutcome.refusal(decision)
         end
+      end
+
+      # The monolith reads the agent an update leaves in place from its own
+      # copy of the entry. When the locked row holds an agent those facts never
+      # asked about, the row changed after they were read; guessing its owner
+      # could refuse a valid update, so the write answers version_conflict and
+      # the retry is signed with fresh facts. An agent the body names is always
+      # asked about, so its absence stays not_found.
+      def stored_agent_covered?(command, agent_id)
+        agent_id.nil? || command.body.key?("agent_id") || command.facts.agent_covered?(agent_id)
       end
 
       # S7: the agent and user the write commits must be an agent of this

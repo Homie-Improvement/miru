@@ -233,25 +233,26 @@ RSpec.describe Timekeeping::ServiceCommands do
       expect(asked).to eq([[company, 91]])
       expect(Entry.find(foreign_entry).agent_id).to eq(91)
       expect(ServiceIdempotencyReceipt.where(company_id: [company, other_company]).count).to eq(0)
-      expect(described_class.agent_detached?(company, 91, after: 0)).to be(false)
+      expect(described_class.agent_detached?(company, 91, after_mark: 0)).to be(false)
     end
   end
 
   context "more tests 3" do
     # "That receipt is also the marker that blocks a later entry write naming an agent that is being deleted."
     it "stores the detach marker for an owned agent with no entries so agent_detached? is true after the earlier fence" do
-      fence = described_class.detach_fence
+      earlier_fact_mark = 91
       request = described_class::Request.new(route: :detach_entries, company_id: company, actor_name: "agent-destroy",
                                              target_id: 92, operation_id: SecureRandom.uuid,
-                                             generation: timekeeping_arrange.current_generation)
+                                             generation: timekeeping_arrange.current_generation,
+                                             fact_mark: earlier_fact_mark + 1)
 
       outcome = described_class.new(agent_owned: ->(_company_id, _agent_id) { true }).call(request)
 
       expect([outcome.status, JSON.parse(outcome.body)]).to eq([200, { "detached" => 0 }])
       expect(ServiceIdempotencyReceipt.where(company_id: company).count).to eq(1)
       expect(ServiceIdempotencyReceipt.where(company_id: other_company).count).to eq(0)
-      expect(described_class.agent_detached?(company, 92, after: fence)).to be(true)
-      expect(described_class.agent_detached?(other_company, 92, after: fence)).to be(false)
+      expect(described_class.agent_detached?(company, 92, after_mark: earlier_fact_mark)).to be(true)
+      expect(described_class.agent_detached?(other_company, 92, after_mark: earlier_fact_mark)).to be(false)
     end
   end
 

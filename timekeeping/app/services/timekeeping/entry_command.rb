@@ -3,14 +3,15 @@
 module Timekeeping
   # One entry write, checked and ready for Timekeeping::EntryWriter. Building
   # it checks the input, refuses a body that holds a credential and reads the
-  # reference facts, all before any transaction opens. It makes no
-  # authorization decision: who may change what is decided by the writer on
-  # the locked rows.
+  # write facts the monolith signed into the caller's token, all before any
+  # transaction opens. It makes no authorization decision: who may change what
+  # is decided by the writer on the locked rows.
   #
   # route is one of :create, :update, :destroy, :bulk_move, :bulk_delete.
+  # facts is a Timekeeping::SignedWriteFacts.
   class EntryCommand < Data.define(:route, :company_id, :actor_id, :role, :primary_role, :entry_id, :operation, :key,
                                    :fingerprint, :body_fingerprint, :body, :project_id, :generation, :if_match,
-                                   :facts, :today, :replay_only, :detach_fence, :answer_fields)
+                                   :facts, :today, :replay_only, :answer_fields)
     ID = /\A[0-9]{1,19}\z/
     ACTOR_TYPE = "user"
     UNBILLED = "unbilled"
@@ -72,8 +73,7 @@ module Timekeeping
     # Returns an EntryCommand, or the Timekeeping::WriteOutcome that refuses
     # the request. Raises ActionController::BadRequest for a body that is not
     # a JSON object or holds a value of the wrong shape.
-    def self.build(route:, identity:, bearer:, company_id:, entry_id:, headers:, raw_body:, reference_client:,
-                   today: Date.current)
+    def self.build(route:, identity:, bearer:, company_id:, entry_id:, headers:, raw_body:, today: Date.current)
       key = headers["Idempotency-Key"].to_s
       # Every committed change carries its receipt, so a write without a key,
       # whose retry could not be recognised, is never evaluated.
@@ -94,21 +94,18 @@ module Timekeeping
       return WriteOutcome.refusal(:not_found) if project_id == :invalid
 
       check_fields!(route, body)
-      project_ids = [project_id, stored_project_id(route, company_id, target_id)].compact.uniq
-      # Read before the facts, so a detach that commits after them has a
-      # higher receipt id (Timekeeping::ServiceCommands.agent_detached?).
-      detach_fence = ServiceCommands.detach_fence
-      facts = reference_client.fetch(company_id:, project_ids:)
-
       body_fingerprint = RequestFingerprint.digest(body)
+      # Facts missing from the token, or signed for another body, are never
+      # guessed at: the write is refused and nothing is fetched instead.
+      facts = SignedWriteFacts.from_claims(identity.user_claims, company_id:)
+      return WriteOutcome.refusal(:reference_unavailable) unless facts&.signed_for?(body_fingerprint)
+
       new(
         route:, company_id:, actor_id: identity.user_id, role: identity.role, primary_role: identity.primary_role,
         entry_id: target_id, operation: "#{route} #{target_id}", key:,
         fingerprint: named_fingerprint || body_fingerprint, body_fingerprint:, body:, project_id:, generation: headers["Ownership-Generation"], if_match: headers["If-Match"], facts:, today:,
-        replay_only: replay_only?(route, headers), detach_fence:, answer_fields:
+        replay_only: replay_only?(route, headers), answer_fields:
       )
-    rescue ReferenceClient::Unavailable
-      WriteOutcome.refusal(:reference_unavailable)
     end
 
     # The body's writable fields, with project_id as the checked Integer.
@@ -205,17 +202,6 @@ module Timekeeping
       :invalid
     end
 
-    # The project the update's entry holds now, read without a lock, so the
-    # facts also cover the project an update leaves unchanged and the writer
-    # can apply S3 to it. nil for any other route or a missing entry. The
-    # writer refuses the update when the locked row names a project these
-    # facts did not ask for.
-    def self.stored_project_id(route, company_id, entry_id)
-      return unless route == :update && entry_id
-
-      Entry.where(company_id:, id: entry_id, discarded_at: nil).pick(:project_id)
-    end
-
     def self.replay_only?(route, headers)
       REPLAY_ROUTES.include?(route) && headers[REPLAY_HEADER].to_s == REPLAY_ONLY_VALUE
     end
@@ -233,7 +219,7 @@ module Timekeeping
     end
 
     private_class_method :parse_named_fingerprint, :parse_answer_fields, :parse_entry_id, :parse_project_id,
-                         :stored_project_id, :replay_only?, :check_fields!
+                         :replay_only?, :check_fields!
 
     private
 

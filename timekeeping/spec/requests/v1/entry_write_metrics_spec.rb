@@ -78,8 +78,8 @@ RSpec.describe "Entry write routes: write metrics" do
   it "counts two writes and one reference_unavailable refusal for company A and nothing for company B" do
     other_company
     2.times { expect(send_metric_write(:post, entries_path, owner_token, metric_entry_body).status).to eq(201) }
-    WebMock.stub_request(:get, /reference\.test/).to_return(status: 500, body: "")
-    expect(send_metric_write(:post, entries_path, owner_token, metric_entry_body).status).to eq(503)
+    facts_free_token = timekeeping_arrange.token_for(owner, fact_mark: nil)
+    expect(send_metric_write(:post, entries_path, facts_free_token, metric_entry_body).status).to eq(503)
 
     expect(metric_counts).to eq(company => [2, 1])
     row = WriteMetricWindow.find_by!(company_id: company)

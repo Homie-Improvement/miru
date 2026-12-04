@@ -115,41 +115,25 @@ module Timekeeping
       WriteSteps.lock_key(company_id, COMMANDS.fetch(:detach_entries).fetch(:lock), agent_id)
     end
 
-    # The highest service receipt id allocated so far, read before an entry
-    # write fetches its reference facts. A receipt id is taken when the
-    # command inserts it, so a later detach always gets a higher id. Ids are
-    # never reused and are allocated outside any transaction.
-    def self.detach_fence
-      ApplicationRecord.connection.select_value(
-        "SELECT COALESCE(pg_sequence_last_value('service_idempotency_receipts_id_seq'::regclass), 0)"
-      ).to_i
-    end
-
-    # Whether a detach-entries command of this agent committed after the
-    # write's fence was read, so the write's facts may still list an agent the
-    # monolith has since deleted. The monolith leaves an agent out of its
-    # facts while it is being deleted, so facts that list the agent were read
-    # either before the deletion began, and so before any such detach, or
-    # after a deletion rolled back. An older detach is therefore one whose
-    # deletion failed, and it does not refuse writes for the agent that
-    # survived it. Every detach of an agent the company owns stores its
+    # Whether a detach-entries command of this agent began after the write's
+    # facts were read, so those facts may still list an agent the monolith
+    # has since deleted. after_mark is the write's signed fact_mark; each
+    # detach carries the monolith mark it took after it held the agent's row
+    # lock, so a detach with a higher mark began after the facts were read.
+    # The monolith leaves an agent out of its facts while it is being
+    # deleted, so facts that list the agent were read either before the
+    # deletion began or after a deletion rolled back. A detach with a lower
+    # mark is therefore one whose deletion failed, and it does not refuse
+    # writes for the agent that survived it.
+    #
+    # A receipt with no mark was stored by older code during a rollout, so its
+    # order is unknown and it refuses; receipts from before marks existed hold
+    # 0 and never refuse. Every detach of an agent the company owns stores its
     # receipt, a zero-entry one included (COMMANDS owned_target_stored), so
     # this marker is never missing for the company's own agent.
-    #
-    # after_mark compares the monolith's fact marks instead: the write's
-    # signed fact_mark against the mark each detach took after it held the
-    # agent's row lock. A detach with a higher mark began after the write's
-    # facts were read. A receipt with no mark was stored by older code during
-    # a rollout, so its order is unknown and it refuses; receipts from before
-    # marks existed hold 0 and never refuse. Exactly one of after and
-    # after_mark is given.
-    def self.agent_detached?(company_id, agent_id, after: nil, after_mark: nil)
-      receipts = ServiceIdempotencyReceipt.where(company_id:, operation: operation_name(:detach_entries, agent_id))
-      if after_mark.nil?
-        receipts.where("id > ?", after).exists?
-      else
-        receipts.where("monolith_fact_mark IS NULL OR monolith_fact_mark > ?", after_mark).exists?
-      end
+    def self.agent_detached?(company_id, agent_id, after_mark:)
+      ServiceIdempotencyReceipt.where(company_id:, operation: operation_name(:detach_entries, agent_id))
+        .where("monolith_fact_mark IS NULL OR monolith_fact_mark > ?", after_mark).exists?
     end
 
     # The target is part of the receipt's operation, so one operation id

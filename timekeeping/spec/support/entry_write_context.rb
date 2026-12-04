@@ -35,8 +35,7 @@ RSpec.shared_context "timekeeping entry writes" do
     headers = { "Idempotency-Key" => key, "Ownership-Generation" => generation.to_s, "If-Match" => if_match,
                 TimekeepingRules::RequestFingerprint::HEADER => fingerprint }.compact
     Timekeeping::EntryCommand.build(route:, identity:, bearer: token, company_id: identity.company_id,
-                                    entry_id: entry_id&.to_s, headers:, raw_body: JSON.generate(body),
-                                    reference_client: Timekeeping::ReferenceClient.configured)
+                                    entry_id: entry_id&.to_s, headers:, raw_body: JSON.generate(body))
   end
 end
 

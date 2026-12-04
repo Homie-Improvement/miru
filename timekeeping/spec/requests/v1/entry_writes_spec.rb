@@ -51,34 +51,75 @@ RSpec.describe "Entry write routes" do
     response.parsed_body.fetch("reason")
   end
 
-  describe "when the reference facts cannot be read" do
+  describe "when the signed write facts cannot be read" do
     {
-      "the endpoint answers 500" => ->(stub) { stub.to_return(status: 500, body: "") },
-      "the endpoint times out" => ->(stub) { stub.to_timeout },
-      "the endpoint answers malformed JSON" => ->(stub) { stub.to_return(status: 200, body: "{not json") }
-    }.each do |failure, respond|
+      "the token carries no fact_mark" => { fact_mark: nil },
+      "the token carries no agents" => { agents: nil },
+      "the token's projects are malformed" => { projects: "not a list" }
+    }.each do |failure, claims|
       it "answers every write route with 503 reference_unavailable and writes nothing when #{failure}" do
         entry_id
-        respond.call(WebMock.stub_request(:get, /reference\.test/))
         before = entry_write_counts
 
         every_route.each do |method, path, body|
-          send_write(method, path, employee_token, body)
+          send_write(method, path, timekeeping_arrange.token_for(employee, **claims), body)
 
           expect([method, path, response.status, reason]).to eq([method, path, 503, "reference_unavailable"])
         end
         expect(entry_write_counts).to eq(before)
+        expect(WebMock).not_to have_requested(:get, /reference\.test/)
       end
     end
 
-    it "evaluates a retry with the same key again once the facts can be read" do
+    it "evaluates a retry with the same key again once the token carries the facts" do
       key = SecureRandom.uuid
-      outage = WebMock.stub_request(:get, /reference\.test/).to_return(status: 503, body: "")
-      expect(send_write(:post, entries_path, employee_token, entry_body, key:).status).to eq(503)
+      facts_free = timekeeping_arrange.token_for(employee, fact_mark: nil)
+      expect(send_write(:post, entries_path, facts_free, entry_body, key:).status).to eq(503)
 
-      WebMock.remove_request_stub(outage)
       expect(send_write(:post, entries_path, employee_token, entry_body, key:).status).to eq(201)
     end
+  end
+
+  # With every outbound request refused, each write route still answers from
+  # the facts signed into its token: Timekeeping never calls the monolith back
+  # while the monolith waits for the write's answer.
+  it "answers every write route without any request to the monolith" do
+    WebMock.reset!
+    WebMock.disable_net_connect!
+    entry_id
+    owner_token_now = timekeeping_arrange.token_for(owner)
+
+    every_route.each do |method, path, body|
+      send_write(method, path, owner_token_now, body)
+
+      expect([method, path, response.status]).to eq([method, path, method == :post && body.key?("work_date") ? 201 : 200])
+    end
+    expect(WebMock).not_to have_requested(:get, /reference\.test/)
+  end
+
+  it "deletes an entry sent with no body, and answers its replay-only resend from the stored receipt" do
+    entry_id
+    key = SecureRandom.uuid
+
+    process(:delete, "#{entries_path}/#{entry_id}", headers: write_headers(owner_token, key:))
+    first_status = response.status
+    first_body = response.body
+    process(:delete, "#{entries_path}/#{entry_id}",
+            headers: write_headers(timekeeping_arrange.token_for(owner), key:).merge("Idempotency-Replay" => "only"))
+
+    expect(first_status).to eq(200)
+    expect([response.status, response.body]).to eq([200, first_body])
+    expect(Entry.find(entry_id).discarded_at).not_to be_nil
+  end
+
+  it "deletes an entry sent with no body under a token signed for the empty body" do
+    entry_id
+    token = timekeeping_arrange.token_for(owner, body_digest: TimekeepingRules::RequestFingerprint.digest({}))
+
+    process(:delete, "#{entries_path}/#{entry_id}", headers: write_headers(token))
+
+    expect(response.status).to eq(200)
+    expect(Entry.find(entry_id).discarded_at).not_to be_nil
   end
 
   it "answers a validly signed but expired token with 503 on every write route, without reading the facts" do
@@ -242,20 +283,16 @@ RSpec.describe "Entry write routes" do
     expect(entry_write_counts).to eq(before)
   end
 
-  it "replays a committed create on retry even after its project is no longer in the reference facts" do
+  it "replays a committed create on retry even after its project is no longer in the signed facts" do
     key = SecureRandom.uuid
     first = send_write(:post, entries_path, employee_token, entry_body, key:)
     first_body = first.body
-    WebMock.stub_request(:get, %r{reference\.test/internal/v1/companies/#{company}/reference}).to_return(
-      status: 200, headers: { "Content-Type" => "application/json" },
-      body: JSON.generate(company_id: company, edit_days: 30, users: [{ id: employee, role: "employee" }],
-                          projects: [], missing_project_ids: [project], agents: [])
-    )
+    project_gone = { projects: [], missing_project_ids: [project] }
 
-    replay = send_write(:post, entries_path, employee_token, entry_body, key:)
+    replay = send_write(:post, entries_path, timekeeping_arrange.token_for(employee, **project_gone), entry_body, key:)
     expect([replay.status, replay.body]).to eq([201, first_body])
 
-    send_write(:post, entries_path, employee_token, entry_body)
+    send_write(:post, entries_path, timekeeping_arrange.token_for(employee, **project_gone), entry_body)
     expect([response.status, reason]).to eq([404, "not_found"])
     expect(Entry.count).to eq(1)
   end
@@ -456,6 +493,7 @@ RSpec.describe "Entry write routes" do
     it "replays a create retried under the same Idempotency-Fingerprint after its built body changed and writes nothing" do
       key = SecureRandom.uuid
       fingerprint = Digest::SHA256.hexdigest("same request values")
+      project # arranged before the token signs its facts
       headers = write_headers(employee_token, key:).merge("Idempotency-Fingerprint" => fingerprint)
       process(:post, entries_path, params: JSON.generate(entry_body(bill_status: "unbilled")), headers:)
       first_status = response.status
@@ -728,6 +766,76 @@ RSpec.describe "Entry write routes" do
       expect([response.status, response.parsed_body.fetch("reason")]).to eq([422, "idempotency_key_reused"])
       expect(entry_write_counts).to eq(before)
     end
+  end
+
+  context "more tests 3" do
+  it "refuses a create whose write token carries no signed write facts with 503 reference_unavailable, without calling the monolith" do
+    now = Time.now.to_i
+    # A correctly signed write token in the shape minted before signed write
+    # facts existed: no users, agents, fact_mark or body_digest claims. The
+    # write must fail closed rather than fetch or guess the missing facts.
+    facts_free_token = JWT.encode(
+      { sub: employee, company_id: company, role: "employee", primary_role: "employee", purpose: "write",
+        iat: now, exp: now + 60, jti: SecureRandom.uuid },
+      TimekeepingProviderArrange.signing_key, "RS256"
+    )
+    before = entry_write_counts
+
+    send_write(:post, entries_path, facts_free_token, entry_body)
+
+    expect([response.status, reason]).to eq([503, "reference_unavailable"])
+    expect(WebMock).not_to have_requested(:get, /reference\.test/)
+    expect(entry_write_counts).to eq(before)
+  end
+  end
+
+  context "more tests 4" do
+  it "refuses a create whose signed body_digest names a different body, so a captured token cannot authorize another write" do
+    now = Time.now.to_i
+    signed_body = entry_body(duration: 15.0)
+    sent_body = entry_body(duration: 480.0)
+    token_for_other_body = JWT.encode(
+      { sub: employee, company_id: company, role: "employee", primary_role: "employee", purpose: "write",
+        edit_days: 30,
+        projects: [{ id: project, company_id: company, billable: false, member: true }],
+        users: [{ id: employee, role: "employee" }],
+        missing_project_ids: [], agents: [], missing_agent_ids: [], fact_mark: 1,
+        body_digest: TimekeepingRules::RequestFingerprint.digest(signed_body),
+        iat: now, exp: now + 60, jti: SecureRandom.uuid },
+      TimekeepingProviderArrange.signing_key, "RS256"
+    )
+    before = entry_write_counts
+
+    send_write(:post, entries_path, token_for_other_body, sent_body)
+
+    expect([response.status, reason]).to eq([503, "reference_unavailable"])
+    expect(entry_write_counts).to eq(before)
+  end
+  end
+
+  context "more tests 5" do
+  it "refuses a create whose signed project facts belong to another company" do
+    now = Time.now.to_i
+    body = entry_body
+    crossed_company_token = JWT.encode(
+      { sub: employee, company_id: company, role: "employee", primary_role: "employee", purpose: "write",
+        edit_days: 30,
+        projects: [{ id: project, company_id: company + 1000, billable: false, member: true }],
+        users: [{ id: employee, role: "employee" }],
+        missing_project_ids: [], agents: [], missing_agent_ids: [], fact_mark: 1,
+        body_digest: TimekeepingRules::RequestFingerprint.digest(body),
+        iat: now, exp: now + 60, jti: SecureRandom.uuid },
+      TimekeepingProviderArrange.signing_key, "RS256"
+    )
+    before = entry_write_counts
+
+    send_write(:post, entries_path, crossed_company_token, body)
+
+    expect(response.status).not_to eq(201)
+    expect(response.status).to eq(503)
+    expect(reason).to eq("reference_unavailable")
+    expect(entry_write_counts).to eq(before)
+  end
   end
 end
 

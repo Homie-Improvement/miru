@@ -224,7 +224,8 @@ RSpec.describe Timekeeping::EntryWriter, "agent create against a detach of the s
   def detach_request
     Timekeeping::ServiceCommands::Request.new(
       route: :detach_entries, company_id: company, actor_name: "agent-boundary", target_id: agent,
-      operation_id: SecureRandom.uuid, generation: timekeeping_arrange.current_generation
+      operation_id: SecureRandom.uuid, generation: timekeeping_arrange.current_generation,
+      fact_mark: timekeeping_arrange.next_fact_mark
     )
   end
 
@@ -363,8 +364,8 @@ RSpec.describe Timekeeping::EntryWriter, "agent create against a detach of the s
 
   # A detach whose monolith deletion rolled back leaves the agent alive. The
   # monolith lists the agent in its facts again only once that deletion has
-  # ended, so a write built afterwards reads its fence after the detach's
-  # receipt and must be accepted, while a write built before the detach stays
+  # ended, so a write built afterwards carries a fact mark above the detach's
+  # and must be accepted, while a write built before the detach stays
   # refused.
   it "accepts a create built after a committed detach whose agent still exists, and still refuses one built before it" do
     built_before = agent_create

@@ -148,7 +148,8 @@ RSpec.describe Timekeeping::EntryWriter do
     def raised_admin_token(primary_role:)
       now = Time.now.to_i
       JWT.encode({ sub: raised_admin, company_id: company, role: "admin", primary_role:, purpose: "write", iat: now,
-                   exp: now + 300, jti: SecureRandom.uuid }, TimekeepingProviderArrange.signing_key, "RS256")
+                   exp: now + 300, jti: SecureRandom.uuid, **timekeeping_arrange.write_facts(company) },
+                 TimekeepingProviderArrange.signing_key, "RS256")
     end
 
     def colleague_entry(reserved:)
@@ -227,8 +228,7 @@ RSpec.describe Timekeeping::EntryWriter do
         headers = { "Idempotency-Key" => "carried-key-1", "Ownership-Generation" => timekeeping_arrange.current_generation.to_s,
                     "Idempotency-Fingerprint" => fingerprint }
         Timekeeping::EntryCommand.build(route: :create, identity:, bearer: owner_token, company_id: identity.company_id,
-                                        entry_id: nil, headers:, raw_body: JSON.generate(body),
-                                        reference_client: Timekeeping::ReferenceClient.configured)
+                                        entry_id: nil, headers:, raw_body: JSON.generate(body))
       end
       # Stands for the receipt the monolith's local owner stored over the request values, carried in by a re-cutover.
       IdempotencyReceipt.create!(company_id: company, actor_type: "user", actor_id: owner, operation: "create ",
@@ -594,8 +594,10 @@ RSpec.describe Timekeeping::EntryWriter do
     end
 
     it "answers version_conflict, never 422, when the row moved to a project the facts did not ask about" do
+      # Signed before the project exists, so its facts never asked about it.
+      facts_read_first = timekeeping_arrange.token_for(owner).to_s
       moved_to = timekeeping_arrange.project(company:)
-      patch = write_update(entry_id, { "note" => "Edited" })
+      patch = build_entry_command(:update, token: facts_read_first, entry_id:, body: { "note" => "Edited" })
       Entry.find(entry_id).update_column(:project_id, moved_to)
       before = entry_write_counts
 

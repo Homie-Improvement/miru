@@ -5,12 +5,14 @@ require "net/http"
 require "openssl"
 
 module Timekeeping
-  # Reads the facts an entry write is decided on (edit_days, the company's
-  # users and agents, and the requested projects) from the monolith's
-  # reference endpoint, whose shape is contracts/timekeeping/reference.yml. Every call makes a
-  # fresh request: there is no cache, so a write never acts on an older copy.
-  # Any failure to read the facts raises Unavailable, so callers refuse the
-  # write rather than guess.
+  # Reads the facts a service command is decided on (which agents and
+  # invoices a company owns) from the monolith's reference endpoint, whose
+  # shape is contracts/timekeeping/reference.yml. User-delegated entry writes
+  # never call it: they decide on the facts signed into their token
+  # (Timekeeping::SignedWriteFacts). Every call makes a fresh request: there
+  # is no cache, so a command never acts on an older copy. Any failure to
+  # read the facts raises Unavailable, so callers refuse the command rather
+  # than guess.
   class ReferenceClient
     class Unavailable < StandardError; end
 
@@ -22,22 +24,12 @@ module Timekeeping
     # another company holds, read from one reference answer.
     InvoiceHolders = Data.define(:owned_ids, :foreign_ids)
     # owned_agent_ids, invoices and foreign_invoice_ids are nil when the
-    # monolith did not send them, which an older monolith does not. Entry
-    # writes never read them, so they keep working beside such a monolith;
-    # owned_agent_ids and invoice_holders below refuse instead.
+    # monolith did not send them, which an older monolith does not;
+    # owned_agent_ids and invoice_holders below refuse then.
     Facts = Data.define(:company_id, :edit_days, :users, :projects, :missing_project_ids, :agents,
                         :owned_agent_ids, :invoices, :foreign_invoice_ids) do
       def initialize(owned_agent_ids: nil, invoices: nil, foreign_invoice_ids: nil, **fields)
         super(owned_agent_ids:, invoices:, foreign_invoice_ids:, **fields)
-      end
-
-      def user_ids
-        users.map(&:id)
-      end
-
-      # Each of the company's agent ids mapped to the user it belongs to.
-      def agent_owners
-        agents.to_h { |agent| [agent.id, agent.user_id] }
       end
     end
 
@@ -64,13 +56,7 @@ module Timekeeping
 
     # Callers pass ids they have already checked as Integers; anything else is
     # a programming error, because it would be written into the request URL.
-    def fetch(company_id:, project_ids:)
-      raise ArgumentError, "company_id must be an Integer" unless company_id.is_a?(Integer)
-      raise ArgumentError, "project_ids must be Integers" unless project_ids.all?(Integer)
-
-      read_facts(company_id, project_ids:)
-    end
-
+    #
     # The requested agent ids that are agents of the company, counting one
     # whose deletion holds its row lock. A response without owned_agent_ids
     # raises Unavailable: reading it as "owns none" would let a detach of the
@@ -113,8 +99,8 @@ module Timekeeping
         parse(response.body, company_id)
       end
 
-      # agent_ids and invoice_ids are sent only when asked for, so an entry
-      # write's request stays exactly as it was.
+      # agent_ids and invoice_ids are sent only when asked for. project_ids is
+      # always sent, empty, as the endpoint has always been asked.
       def reference_uri(company_id, project_ids, agent_ids, invoice_ids)
         raise Unavailable, "MONOLITH_REFERENCE_URL is not set" if base_url.to_s.strip.empty?
 
