@@ -63,8 +63,8 @@ module PdfGeneration
     end
 
     # Returns [printed row, number of lines it used]. A line that already
-    # equals the expected row is never extended, so a whole row is never
-    # joined into the row before it.
+    # equals the expected row is complete, so it is never extended with the
+    # lines after it.
     def logical_row(lines, expected)
       first, *after = lines
       return [first, first ? 1 : 0] if first.nil? || first == expected
