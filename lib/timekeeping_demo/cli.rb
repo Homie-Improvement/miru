@@ -79,9 +79,10 @@ module TimekeepingDemo
     def start(root:, supervisor:, image_builder:, state_dir:, caller_env:, app:)
       state_dir = File.expand_path(state_dir, root)
       apps = app ? [app] : APPLICATIONS.values
+      docker_env = RuntimePlan.docker_client_env(caller_env)
       with_application_locks(state_dir, apps) do
-        supervisor ||= default_supervisor(state_dir)
-        image_builder ||= ImageBuilder.new(root:)
+        supervisor ||= default_supervisor(state_dir, docker_env)
+        image_builder ||= ImageBuilder.new(root:, docker_env:)
         up(root:, supervisor:, image_builder:, state_dir:, caller_env:, app:)
       end
     rescue ConfigurationError, Supervisor::ProcessFailed, VersionRecord::GitError, ImageBuilder::BuildFailed => e
@@ -242,9 +243,9 @@ module TimekeepingDemo
       defined?(Bundler) ? Bundler.with_unbundled_env(&) : yield
     end
 
-    def default_supervisor(state_dir)
+    def default_supervisor(state_dir, docker_env)
       FileUtils.mkdir_p(state_dir)
-      Supervisor.new(containers_path: File.join(state_dir, CONTAINERS_FILE))
+      Supervisor.new(containers_path: File.join(state_dir, CONTAINERS_FILE), docker: Supervisor.docker_client(docker_env))
     end
 
     def ports(caller_env)

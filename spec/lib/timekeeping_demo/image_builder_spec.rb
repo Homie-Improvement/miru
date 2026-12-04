@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "rails_helper"
+require "tmpdir"
 require Rails.root.join("lib", "timekeeping_demo", "image_builder").to_s
 
 RSpec.describe TimekeepingDemo::ImageBuilder do
@@ -58,6 +59,32 @@ RSpec.describe TimekeepingDemo::ImageBuilder do
       expect { described_class.new(root: "/checkout", runner:).build(:timekeeping) }
         .to raise_error(described_class::BuildFailed, /timekeeping/)
       expect(calls.map { |call| call[:argv][1] }).to eq(["build"])
+    end
+
+    it "runs docker with exactly docker_env when no runner is given, not the launcher's own environment" do
+      Dir.mktmpdir("image-builder-docker-env") do |dir|
+        log = File.join(dir, "calls")
+        File.write(File.join(dir, "docker"), <<~SH)
+          #!/bin/sh
+          echo "$1 ${DOCKER_HOST:-unset} ${IMAGE_BUILDER_AMBIENT:-unset}" >> #{log}
+          if [ "$1" = image ]; then echo sha256:selected; fi
+        SH
+        File.chmod(0o755, File.join(dir, "docker"))
+        docker_env = { "PATH" => "#{dir}:/usr/bin:/bin", "DOCKER_HOST" => "unix:///selected.sock" }
+
+        ambient = { "DOCKER_HOST" => "unix:///ambient.sock", "IMAGE_BUILDER_AMBIENT" => "leaked" }
+        saved = ENV.to_h.slice(*ambient.keys)
+        begin
+          ENV.update(ambient)
+          image_id = described_class.new(root: dir, docker_env:).build(:timekeeping)
+        ensure
+          ambient.each_key { |key| saved.key?(key) ? ENV[key] = saved[key] : ENV.delete(key) }
+        end
+
+        expect(image_id).to eq("sha256:selected")
+        expect(File.readlines(log, chomp: true))
+          .to eq(["build unix:///selected.sock unset", "image unix:///selected.sock unset"])
+      end
     end
 
     it "raises BuildFailed when the inspect fails or answers no ID" do

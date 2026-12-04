@@ -27,10 +27,12 @@ module TimekeepingDemo
 
     # runner: called with a docker argv and chdir:, answers the command's
     # standard output, or nil when the command failed. The default runs docker
-    # through Open3.
-    def initialize(root:, runner: method(:run_docker).to_proc)
+    # through Open3 with exactly docker_env, so a launcher passes the same
+    # Docker client settings it gives its containers' clients, and the image
+    # is built on the daemon that later runs it.
+    def initialize(root:, docker_env: ENV.to_h, runner: nil)
       @root = root
-      @runner = runner
+      @runner = runner || ->(*argv, chdir:) { run_docker(docker_env, argv, chdir:) }
     end
 
     # Answers the image ID, such as "sha256:...". Raises BuildFailed when the
@@ -59,8 +61,8 @@ module TimekeepingDemo
 
       # Build progress goes to the launcher's own stderr, so a developer sees
       # it; only standard output is captured.
-      def run_docker(*argv, chdir:)
-        output, status = Open3.capture2(*argv, chdir:)
+      def run_docker(env, argv, chdir:)
+        output, status = Open3.capture2(env, *argv, chdir:, unsetenv_others: true)
         status.success? ? output : nil
       rescue SystemCallError
         nil

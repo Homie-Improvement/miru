@@ -11,11 +11,16 @@ module TimekeepingDemo
     STOP_GRACE_SECONDS = 10
     POLL_SECONDS = 0.25
 
-    # Runs one docker subcommand, such as `rm -f <name>`, and answers whether
-    # it succeeded. Its output is dropped: it can name a container but never
-    # needs to reach the launcher's terminal.
-    DEFAULT_DOCKER = lambda do |*args|
-      system("docker", *args, out: File::NULL, err: File::NULL)
+    # Answers a callable that runs one docker subcommand, such as
+    # `rm -f <name>`, with exactly env, and answers whether it succeeded. A
+    # launcher passes the Docker client settings its containers' clients get,
+    # so removing and stopping by name reach the daemon the containers run on.
+    # Its output is dropped: it can name a container but never needs to reach
+    # the launcher's terminal.
+    def self.docker_client(env)
+      lambda do |*args|
+        system(env, "docker", *args, unsetenv_others: true, out: File::NULL, err: File::NULL)
+      end
     end
 
     # containers_path: a file that receives every container name, one per
@@ -23,7 +28,7 @@ module TimekeepingDemo
     # before it can stop them leaves its containers running; the file lets
     # whoever started the launcher find and stop them. nil records nothing.
     # docker: called with the arguments of one docker subcommand.
-    def initialize(output: $stderr, containers_path: nil, docker: DEFAULT_DOCKER)
+    def initialize(output: $stderr, containers_path: nil, docker: Supervisor.docker_client(ENV.to_h))
       @output = output
       @containers_path = containers_path
       @docker = docker

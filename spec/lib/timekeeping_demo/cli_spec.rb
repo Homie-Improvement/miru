@@ -373,6 +373,28 @@ RSpec.describe TimekeepingDemo::CLI do
     expect(built_with.first[:containers_path]).to eq(File.join(root, "tmp", "timekeeping-demo", "containers"))
     expect(status).to eq(described_class::EX_FAILURE)
   end
+
+  it "up gives the default image builder and supervisor the Docker client settings from caller_env, not its own" do
+    root = Rails.root.to_s
+    docker_env = { "PATH" => ENV.fetch("PATH", ""), "DOCKER_HOST" => "unix:///selected.sock" }
+    caller_env = docker_env.merge(
+      "DB_USER" => "cli_docker_env_monolith_user",
+      "TIMEKEEPING_DATABASE_URL" => "postgres://cli_docker_env_timekeeping_user@127.0.0.1:5432/timekeeping_cli_docker_test"
+    )
+    supervisor = instance_double(TimekeepingDemo::Supervisor)
+    allow(supervisor).to receive(:prepare).and_raise(TimekeepingDemo::Supervisor::ProcessFailed, "stopped by the test")
+    docker_client = ->(*) { true }
+    allow(TimekeepingDemo::Supervisor).to receive(:docker_client).and_return(docker_client)
+    allow(TimekeepingDemo::Supervisor).to receive(:new).and_return(supervisor)
+
+    Dir.mktmpdir("cli-docker-env") do |state_dir|
+      expect { described_class.run(["up"], root:, state_dir:, caller_env:) }.to output.to_stderr
+    end
+
+    expect(TimekeepingDemo::ImageBuilder).to have_received(:new).with(root:, docker_env:)
+    expect(TimekeepingDemo::Supervisor).to have_received(:docker_client).with(docker_env)
+    expect(TimekeepingDemo::Supervisor).to have_received(:new).with(hash_including(docker: docker_client))
+  end
 end
 
 RSpec.describe TimekeepingDemo::CLI do

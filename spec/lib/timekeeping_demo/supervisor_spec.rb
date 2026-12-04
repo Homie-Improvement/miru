@@ -142,6 +142,81 @@ RSpec.describe TimekeepingDemo::Supervisor do
     end
   end
 
+  it "prepare with trapped stop signals stops the running container on TERM, raises ProcessFailed and starts no later prepare" do
+    Dir.mktmpdir("timekeeping-demo-supervisor") do |dir|
+      prepare_pid_file = File.join(dir, "prepare.pid")
+      calls_file = File.join(dir, "docker_calls")
+      outcome_file = File.join(dir, "outcome")
+      later_prepare_file = File.join(dir, "later_prepare_started")
+      code = <<~RUBY
+        script, calls, outcome, later = ARGV
+        specs = [
+          TimekeepingDemo::ProcessSpec.new(name: "monolith_prepare", app: :monolith,
+                                           container: "timekeeping-demo-monolith_prepare",
+                                           argv: ["sh", "-c", script], env: { "PATH" => ENV.fetch("PATH") }),
+          TimekeepingDemo::ProcessSpec.new(name: "timekeeping_prepare", app: :timekeeping,
+                                           container: "timekeeping-demo-timekeeping_prepare",
+                                           argv: ["sh", "-c", "touch \#{later}"], env: { "PATH" => ENV.fetch("PATH") })
+        ]
+        docker = ->(*args) { File.open(calls, "a") { |file| file.puts(args.join(" ")) } }
+        begin
+          TimekeepingDemo::Supervisor.new(output: StringIO.new, docker:).prepare(specs, stop_signals: %w[TERM])
+          File.write(outcome, "finished")
+        rescue TimekeepingDemo::Supervisor::ProcessFailed => e
+          File.write(outcome, e.message)
+        end
+      RUBY
+      prepare_script = "echo $$ > #{prepare_pid_file}; while :; do sleep 1; done"
+      launcher = spawn_demo_supervisor_launcher(code, prepare_script, calls_file, outcome_file, later_prepare_file)
+      begin
+        prepare_pid = wait_for_demo_supervisor_file(prepare_pid_file)
+        Process.kill("TERM", launcher)
+        _, status = Process.wait2(launcher)
+
+        expect(status).to be_success
+        expect(File.read(outcome_file)).to eq("stopped before monolith_prepare finished")
+        expect(demo_supervisor_process_ended?(prepare_pid)).to be(true)
+        expect(File.read(calls_file).lines.map(&:chomp)).to eq(
+          [
+            "rm -f timekeeping-demo-monolith_prepare",
+            "stop -t #{described_class::STOP_GRACE_SECONDS} timekeeping-demo-monolith_prepare",
+            "rm -f timekeeping-demo-monolith_prepare"
+          ]
+        )
+        expect(File.exist?(later_prepare_file)).to be(false)
+      ensure
+        kill_demo_supervisor_leftover(launcher)
+        kill_demo_supervisor_leftover(prepare_pid)
+      end
+    end
+  end
+
+  it "docker_client runs docker with exactly the env it was given and answers whether it succeeded" do
+    Dir.mktmpdir("supervisor-docker-env") do |dir|
+      log = File.join(dir, "calls")
+      File.write(File.join(dir, "docker"), <<~SH)
+        #!/bin/sh
+        echo "$* ${DOCKER_HOST:-unset} ${SUPERVISOR_AMBIENT:-unset}" >> #{log}
+        [ "$1" != fail ]
+      SH
+      File.chmod(0o755, File.join(dir, "docker"))
+      docker = described_class.docker_client({ "PATH" => "#{dir}:/usr/bin:/bin", "DOCKER_HOST" => "unix:///selected.sock" })
+
+      ambient = { "DOCKER_HOST" => "unix:///ambient.sock", "SUPERVISOR_AMBIENT" => "leaked" }
+      saved = ENV.to_h.slice(*ambient.keys)
+      begin
+        ENV.update(ambient)
+        answers = [docker.call("rm", "-f", "timekeeping-demo-monolith_web"), docker.call("fail")]
+      ensure
+        ambient.each_key { |key| saved.key?(key) ? ENV[key] = saved[key] : ENV.delete(key) }
+      end
+
+      expect(answers).to eq([true, false])
+      expect(File.readlines(log, chomp: true))
+        .to eq(["rm -f timekeeping-demo-monolith_web unix:///selected.sock unset", "fail unix:///selected.sock unset"])
+    end
+  end
+
   it "run appends and flushes each container name to containers_path before the next spawn" do
     Dir.mktmpdir("timekeeping-demo-containers") do |dir|
       containers_path = File.join(dir, "containers")

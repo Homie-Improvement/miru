@@ -524,12 +524,13 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
       images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
     )
     specs = plan.processes
-    storage = "type=volume,source=timekeeping-demo-monolith-storage,target=/rails/storage"
+    storage = ["type=volume,source=timekeeping-demo-monolith-storage,target=/rails/storage",
+               "type=volume,source=timekeeping-demo-monolith-test-storage,target=/rails/tmp/storage"]
     hooks = "type=bind,source=#{File.join(root, 'timekeeping', 'tmp')},target=/app/timekeeping/tmp"
 
     (plan.prepares + specs).each do |spec|
       mounts = spec.argv.each_cons(2).filter_map { |flag, value| value if flag == "--mount" }
-      expect(mounts).to eq(spec.app == :monolith ? [storage] : [hooks])
+      expect(mounts).to eq(spec.app == :monolith ? storage : [hooks])
       expect(spec.argv.join(" ")).not_to include("0.0.0.0")
     end
 
@@ -538,6 +539,20 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
     timekeeping_env = specs.find { |spec| spec.name == "timekeeping_relay" }.env
     expect(timekeeping_env.fetch("MONOLITH_SNAPSHOT_URL")).to start_with("http://127.0.0.1:3000")
     expect(timekeeping_env.fetch("MONOLITH_REFERENCE_URL")).to start_with("http://127.0.0.1:3000")
+  end
+
+  it "mounts a monolith volume at the storage root of each Rails environment the demo runs in" do
+    image_root = Pathname("/rails")
+    services = ActiveSupport::ConfigurationFile.parse(Rails.root.join("config/storage.yml"))
+    # config/environments/development.rb selects :local, test.rb selects :test.
+    roots = %w[local test].map do |service|
+      image_root.join(Pathname(services.fetch(service).fetch("root")).relative_path_from(Rails.root)).to_s
+    end
+    volume_targets = described_class::APPLICATIONS.fetch(:monolith).fetch(:mounts).filter_map do |mount|
+      mount.fetch(:target) if mount.fetch(:type) == "volume"
+    end
+
+    expect(volume_targets).to match_array(roots)
   end
 
   it "passes no test hooks or unrelated caller secrets and binds every process to loopback" do

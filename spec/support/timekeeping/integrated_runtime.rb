@@ -59,7 +59,9 @@ class IntegratedRuntime
   # any job a non-dedicated worker ran. Tests that boot a fake launcher pass a ledger of
   # their own, so the suite's shared ledger stays inactive.
   def self.start(root:, env:, owner_state: TimekeepingOwnerState::SELECTED, ledger: TimekeepingQueueLedger.session)
-    refuse_if_running!(root:)
+    # The same env as clear_leftovers!, so the check asks the Docker daemon
+    # whose containers that cleanup would remove.
+    refuse_if_running!(root:, env:)
     TestDatabaseGuard.require_test_database!(monolith_database_name)
     # The launcher's monolith prefers a caller DATABASE_URL over the test
     # process's own database, so that target is checked as well.
@@ -161,8 +163,8 @@ class IntegratedRuntime
   # answers its standard output, or nil when it failed or could not start.
   # Standard error is dropped: it can echo what a container printed.
   def self.docker(env, *args)
-    output, status = Open3.capture2(env.slice(*TimekeepingDemo::RuntimePlan::DOCKER_CLIENT_KEYS), "docker", *args,
-                                    err: File::NULL)
+    output, status = Open3.capture2(TimekeepingDemo::RuntimePlan.docker_client_env(env), "docker", *args,
+                                    unsetenv_others: true, err: File::NULL)
     status.success? ? output : nil
   rescue SystemCallError
     nil
@@ -202,23 +204,11 @@ class IntegratedRuntime
   # own builds of the same source are cache hits that finish inside
   # BOOT_TIMEOUT_SECONDS. Answers each application's image ID.
   def self.build_images!(root:, env:)
-    builder = TimekeepingDemo::ImageBuilder.new(root:, runner: image_build_runner(env))
+    builder = TimekeepingDemo::ImageBuilder.new(root:, docker_env: TimekeepingDemo::RuntimePlan.docker_client_env(env))
     TimekeepingDemo::RuntimePlan::APPLICATIONS.keys.index_with do |app|
       builder.build(app)
     rescue TimekeepingDemo::ImageBuilder::BuildFailed
       raise BootError, boot_error_message(app.to_s, "image did not build"), cause: nil
-    end
-  end
-
-  # The build's own progress is left on standard error, where a failed build
-  # can be read: a build is given no credential, only the checkout's files.
-  def self.image_build_runner(env)
-    client_env = env.slice(*TimekeepingDemo::RuntimePlan::DOCKER_CLIENT_KEYS)
-    lambda do |*argv, chdir:|
-      output, status = Open3.capture2(client_env, *argv, chdir:)
-      status.success? ? output : nil
-    rescue SystemCallError
-      nil
     end
   end
 
@@ -275,9 +265,14 @@ class IntegratedRuntime
       Process.spawn(spec.env, *spec.argv,
                     chdir: root, unsetenv_others: true, pgroup: true, out: File::NULL, err: File::NULL)
     end
-    status = wait_for_prepare(pid)
-    # Killing the docker client leaves its container running.
-    remove_containers([spec.container], env:) unless status
+    status = nil
+    begin
+      status = wait_for_prepare(pid)
+    ensure
+      # Killing the docker client, on a timeout or an interrupted wait, leaves
+      # its container running.
+      remove_containers([spec.container], env:) unless status
+    end
     raise BootError, boot_error_message("timekeeping", "db:prepare did not finish") unless status
     raise BootError, boot_error_message("timekeeping", "db:prepare failed") unless status.success?
   end
@@ -320,7 +315,7 @@ class IntegratedRuntime
     nil
   end
   private_class_method :monolith_database_name, :timekeeping_database_url, :free_port, :clear_leftovers!,
-                       :build_images!, :image_build_runner, :prepare_timekeeping!, :wait_for_prepare, :reset_timekeeping!
+                       :build_images!, :prepare_timekeeping!, :wait_for_prepare, :reset_timekeeping!
 
   def initialize(root:, env:, credentials:, ports:, ledger: TimekeepingQueueLedger.session)
     @root = root

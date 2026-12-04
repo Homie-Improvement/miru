@@ -61,9 +61,10 @@ module TimekeepingDemo
     # required: caller keys the application cannot start without.
     # mounts: what every container of the application mounts. A bind source
     #   is relative to the checkout root.
-    #   The monolith keeps uploaded files in a named volume, so stopping or
+    #   The monolith keeps uploaded files in named volumes, so stopping or
     #   rebuilding a container does not delete files its database still
-    #   points at. Timekeeping shares its tmp directory with the host, because
+    #   points at. config/storage.yml keeps them under storage in development
+    #   and under tmp/storage in test, so each of those has its own volume. Timekeeping shares its tmp directory with the host, because
     #   its test hooks (Timekeeping::TestHooks) pass the relay pause from the
     #   web container to the relay container through files there.
     APPLICATIONS = {
@@ -74,7 +75,8 @@ module TimekeepingDemo
         blanked: [TIMEKEEPING_DATABASE_URL, *LIBPQ_BLANKED_KEYS],
         no_service_files: LIBPQ_SERVICE_FILE_KEYS,
         required: [],
-        mounts: [{ type: "volume", source: "timekeeping-demo-monolith-storage", target: "/rails/storage" }]
+        mounts: [{ type: "volume", source: "timekeeping-demo-monolith-storage", target: "/rails/storage" },
+                 { type: "volume", source: "timekeeping-demo-monolith-test-storage", target: "/rails/tmp/storage" }]
       },
       timekeeping: {
         directory: "timekeeping",
@@ -129,7 +131,7 @@ module TimekeepingDemo
       commands = procfile_entries(procfile).map do |name, command|
         [name, application_of(name), arguments(command, placeholders)]
       end
-      client_env = caller_env.slice(*DOCKER_CLIENT_KEYS)
+      client_env = docker_client_env(caller_env)
       runs = APPLICATIONS.slice(*images.keys).to_h do |app, _settings|
         [app, { image: images.fetch(app), client_env:,
                 container_env: environment(app, caller_env, credentials, ports),
@@ -142,6 +144,12 @@ module TimekeepingDemo
           container_spec(name, app, command, runs.fetch(app)) if runs.key?(app)
         end
       )
+    end
+
+    # The environment every docker client of one launch runs with: build,
+    # inspect, run, stop and remove all reach the same Docker daemon.
+    def docker_client_env(caller_env)
+      caller_env.slice(*DOCKER_CLIENT_KEYS)
     end
 
     # The value of every container key travels in the docker client's

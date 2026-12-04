@@ -501,6 +501,40 @@ RSpec.describe IntegratedRuntime do
     end
   end
 
+  it "start removes the Timekeeping db:prepare container when the wait for it is interrupted, then lets the interrupt through" do
+    Dir.mktmpdir("integrated-runtime-prepare-interrupt") do |root|
+      FileUtils.cp(Rails.root.join("Procfile.timekeeping"), root)
+      fake_docker_dir = File.join(root, "fake-docker")
+      FileUtils.mkdir_p(fake_docker_dir)
+      fake_path = IntegratedRuntimeSpecFakeDocker.install(fake_docker_dir, run: "exec sleep 60")
+      allow(TimekeepingDatabaseReset).to receive(:reset!)
+      steps = []
+      allow(described_class).to receive(:remove_containers).and_wrap_original do |original, names, **options|
+        steps << [:remove, names]
+        original.call(names, **options)
+      end
+      # Ends the docker client as the real wait does on an interrupt, then
+      # raises the interrupt a Ctrl-C would.
+      allow(described_class).to receive(:wait_for_prepare) do |pid|
+        steps << :wait
+        described_class.kill_group(pid)
+        Process.wait(pid)
+        raise Interrupt
+      end
+      env = ENV.to_h.except("DATABASE_URL").merge(
+        "PATH" => fake_path,
+        "DB_USER" => "harness_interrupt_monolith_user",
+        "TIMEKEEPING_DATABASE_URL" => "postgres://harness_interrupt_timekeeping_user@127.0.0.1:5432/timekeeping_interrupt_test"
+      )
+
+      expect { described_class.start(root:, env:) }.to raise_error(Interrupt)
+
+      prepare = ["timekeeping-demo-timekeeping_prepare"]
+      expect(steps.drop_while { |step| step != [:remove, prepare] }).to eq([[:remove, prepare], :wait, [:remove, prepare]])
+      expect(TimekeepingDatabaseReset).not_to have_received(:reset!)
+    end
+  end
+
   it "start refuses a Timekeeping URL whose path names a non-test database behind a _test dbname parameter" do
     allow(TimekeepingDatabaseReset).to receive(:reset!)
     allow(Process).to receive(:spawn).and_call_original
