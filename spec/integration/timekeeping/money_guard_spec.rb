@@ -12,14 +12,18 @@ require "rails_helper"
 # runs it on every pull request.
 RSpec.describe "Timekeeping money guard", :integrated_runtime, :two_tenant_seed, committed_data: true,
                                           owner_state: "legacy" do
-  # Prints the invoice from its rendered HTML after the given change, so a
-  # template defect can be shown without editing app/views/pdfs/invoices.html.erb.
-  def money_guard_print_altered(invoice)
-    service = PdfGeneration::InvoiceService.new(invoice)
-    # HTML5 parsing keeps the template's own doctype, so Chrome lays the page out as it does for clients.
-    document = Nokogiri::HTML5(service.html_content)
-    yield document
-    PdfGeneration::PdfText.extract(PdfGeneration::BaseService.new(document.to_html, service.options).process)
+  # Makes every InvoiceService render its HTML with the given change, so a
+  # template defect reaches the snapshot's own printing path without editing
+  # app/views/pdfs/invoices.html.erb.
+  def money_guard_alter_invoice_html
+    allow(PdfGeneration::InvoiceService).to receive(:new).and_wrap_original do |original, *arguments|
+      service = original.call(*arguments)
+      # HTML5 parsing keeps the template's own doctype, so Chrome lays the page out as it does for clients.
+      document = Nokogiri::HTML5(service.html_content)
+      yield document
+      allow(service).to receive(:html_content).and_return(document.to_html)
+      service
+    end
   end
 
   # The template prints the sub-total where the grand total belongs.
@@ -81,11 +85,11 @@ RSpec.describe "Timekeeping money guard", :integrated_runtime, :two_tenant_seed,
       printed: "#{total_due} #{totals.fetch(:sub_total)}", expected: "#{total_due} #{totals.fetch(:total)}"
     )
 
+    # Each control takes the snapshot without its own render, so it goes
+    # through the same printing path as the snapshots above.
     %i[money_guard_sub_total_as_grand_total money_guard_grand_total_replaced_in_print].each do |defect|
-      render = ->(printed_invoice) { money_guard_print_altered(printed_invoice) { |document| send(defect, document) } }
-      misprints = Timekeeping::FinancialSnapshot.misprints(
-        Timekeeping::FinancialSnapshot.take(company_id: fork_and_leaf.id, render:)
-      )
+      money_guard_alter_invoice_html { |document| send(defect, document) }
+      misprints = Timekeeping::FinancialSnapshot.misprints(Timekeeping::FinancialSnapshot.take(company_id: fork_and_leaf.id))
 
       expect(misprints).to include(expected_misprint), defect.to_s
       expect(misprints.map(&:row).uniq).to eq([:total]), defect.to_s
