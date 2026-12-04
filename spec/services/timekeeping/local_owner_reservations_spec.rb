@@ -1367,3 +1367,69 @@ RSpec.describe Timekeeping::LocalOwner, "reservation prepare beside another kept
     expect(timekeeping_row_counts).to eq(baseline)
   end
 end
+
+RSpec.describe Timekeeping::LocalOwner, "reservations: admit" do
+  # Admit carries no operation_id or disposition, so it is called directly
+  # instead of through reservation_call.
+  def admit_call(company:, generation:, invoice_id:, entry_ids:, checkpoint: ->(_step) { })
+    actor = described_class::Actor.service(name: "invoices", company_id: company.id, operations: ["reservations.prepare"])
+    described_class.call(operation: :admit, company_id: company.id, generation:, actor:,
+                         params: { "invoice_id" => invoice_id, "entry_ids" => entry_ids }, checkpoint:)
+  end
+
+  it "answers an admit while a handoff step is set as stale_generation and writes nothing" do
+    ownership = prepare_local_ownership!
+    generation = ownership.generation.to_s
+    seeded_invoice_entry => { company:, invoice:, entry: }
+    ownership.update_column(:handoff_step, "close_admission")
+    baseline = timekeeping_row_counts
+
+    outcome = admit_call(company:, generation:, invoice_id: invoice.id, entry_ids: [entry.id])
+
+    expect([outcome.status, outcome.body]).to eq([409, { "reason" => "stale_generation" }])
+    expect(timekeeping_row_counts).to eq(baseline)
+    expect(entry.reload.version).to eq(1)
+  end
+
+  it "answers another company's entry as a not_found conflict and writes nothing" do
+    generation = prepare_local_ownership!.generation.to_s
+    seeded_invoice_entry => { company:, invoice:, entry: }
+    seeded_invoice_entry => { entry: foreign_entry }
+    baseline = timekeeping_row_counts
+
+    outcome = admit_call(company:, generation:, invoice_id: invoice.id, entry_ids: [entry.id, foreign_entry.id])
+
+    expect(outcome.status).to eq(409)
+    expect(outcome.body).to eq("reason" => "conflict",
+                               "conflicts" => [{ "entry_id" => foreign_entry.id, "reason" => "not_found" }])
+    expect(timekeeping_row_counts).to eq(baseline)
+    expect([entry.reload.version, foreign_entry.reload.version]).to eq([1, 1])
+  end
+
+  it "answers an invoice another company owns as not_found before any lock and writes nothing" do
+    generation = prepare_local_ownership!.generation.to_s
+    seeded_invoice_entry => { company:, entry: }
+    seeded_invoice_entry => { invoice: foreign_invoice }
+    baseline = timekeeping_row_counts
+    steps = []
+
+    outcome = admit_call(company:, generation:, invoice_id: foreign_invoice.id, entry_ids: [entry.id],
+                         checkpoint: ->(step) { steps << step })
+
+    expect([outcome.status, outcome.body]).to eq([404, { "reason" => "not_found" }])
+    expect(steps).to be_empty
+    expect(timekeeping_row_counts).to eq(baseline)
+  end
+
+  it "admits the company's free entry, naming the company for it, and stores no operation, receipt or reservation" do
+    generation = prepare_local_ownership!.generation.to_s
+    seeded_invoice_entry => { company:, invoice:, entry: }
+    baseline = timekeeping_row_counts
+
+    outcome = admit_call(company:, generation:, invoice_id: invoice.id, entry_ids: [entry.id])
+
+    expect([outcome.status, outcome.body]).to eq([200, { "entries" => [{ "entry_id" => entry.id, "company_id" => company.id }] }])
+    expect(timekeeping_row_counts).to eq(baseline)
+    expect(entry.reload.version).to eq(1)
+  end
+end
