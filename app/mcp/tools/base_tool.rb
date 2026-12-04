@@ -7,13 +7,15 @@ module MCP
         class << self
           private
 
-            def proxy_request(method:, path:, server_context:, params: nil, body: nil)
+            # :reek:LongParameterList
+            def proxy_request(method:, path:, server_context:, params: nil, body: nil, idempotency_key: nil)
               MCP::Miru::ApiProxy.request(
                 method: method,
                 path: path,
                 params: params,
                 body: body,
-                authorization: authorization_from(server_context)
+                authorization: authorization_from(server_context),
+                idempotency_key: idempotency_key
               )
             end
 
@@ -25,7 +27,7 @@ module MCP
                 idempotency_key: idempotency_key,
                 authorization: authorization_from(server_context)
               ) do
-                proxy_request(method:, path:, server_context:, body:)
+                proxy_request(method:, path:, server_context:, body:, idempotency_key:)
               end
 
               response_from_result(result)

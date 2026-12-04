@@ -227,5 +227,55 @@ require_relative "../../../../../support/timekeeping/fake_timekeeping"
     # "a save that is re-sent after a failed answer stores ONE entry, whichever client sends it: the web form (Save clicked again), the CLI/MCP path, and an API call with no `Idempotency-Key`."
     expect(stored.size).to eq(1)
   end
+
+  # Timekeeping commits the first create sent to it, then the monolith never
+  # reads that answer, so the first tool call fails after its write committed.
+  def lose_first_mcp_resend_answer
+    lost_answers = 0
+    stub_request(:post, ->(uri) { uri.host == "timekeeping.test" && uri.path.end_with?("/entries") })
+      .to_return do |request|
+        answer = cli_resend_fake.call("POST", request.uri.request_uri, headers: request.headers,
+                                                                       body: JSON.parse(request.body))
+        if lost_answers.zero?
+          lost_answers += 1
+          raise Net::ReadTimeout
+        end
+        { status: answer.status, body: JSON.generate(answer.body),
+          headers: { "Content-Type" => "application/json" }.merge(answer.headers.to_h) }
+      end
+  end
+
+  def call_mcp_time_create_for_resend(note, idempotency_key: nil)
+    MCP::Miru::Tools::TimeCreateTool.call(
+      project_id: project.id, duration_minutes: 45, work_date: Date.current.iso8601, note:,
+      idempotency_key:, server_context: { authorization: cli_token }
+    )
+  end
+
+  def stored_mcp_resend_entries(note)
+    Timekeeping::EntryApiClient.new(base_url: cli_resend_base_url).list_entries(
+      company_id: company.id, user_id: user.id, from: Date.current - 1, to: Date.current + 1
+    ).select { |entry| entry["note"] == note }
+  end
+
+  it "stores one Timekeeping entry when an MCP time_create that committed but failed is called again with the same tool key" do
+    note = "mcp-keyed-resend-#{SecureRandom.hex(4)}"
+    lose_first_mcp_resend_answer
+
+    expect(call_mcp_time_create_for_resend(note, idempotency_key: "mcp-tool-key-#{note}").error?).to be(true)
+    expect(call_mcp_time_create_for_resend(note, idempotency_key: "mcp-tool-key-#{note}").error?).to be(false)
+
+    expect(stored_mcp_resend_entries(note).size).to eq(1)
+  end
+
+  it "stores one Timekeeping entry when an MCP time_create that committed but failed is called again with no tool key" do
+    note = "mcp-keyless-resend-#{SecureRandom.hex(4)}"
+    lose_first_mcp_resend_answer
+
+    expect(call_mcp_time_create_for_resend(note).error?).to be(true)
+    expect(call_mcp_time_create_for_resend(note).error?).to be(false)
+
+    expect(stored_mcp_resend_entries(note).size).to eq(1)
+  end
   end
 end
