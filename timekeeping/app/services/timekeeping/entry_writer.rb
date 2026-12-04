@@ -147,7 +147,10 @@ module Timekeeping
       end
 
       def answer_from(receipt, command)
-        return WriteOutcome.refusal(:idempotency_key_reused) unless command.matches_fingerprint?(receipt.fingerprint)
+        stored = receipt.fingerprint
+        unless command.matches_fingerprint?(stored) || command.matches_answer?(stored, receipt.body)
+          return WriteOutcome.refusal(:idempotency_key_reused)
+        end
 
         WriteOutcome.new(status: receipt.status, body: receipt.body, replayed: true)
       end

@@ -10,7 +10,7 @@ module Timekeeping
   # route is one of :create, :update, :destroy, :bulk_move, :bulk_delete.
   class EntryCommand < Data.define(:route, :company_id, :actor_id, :role, :primary_role, :entry_id, :operation, :key,
                                    :fingerprint, :body_fingerprint, :body, :project_id, :generation, :if_match,
-                                   :facts, :today, :replay_only, :detach_fence)
+                                   :facts, :today, :replay_only, :detach_fence, :answer_fields)
     ID = /\A[0-9]{1,19}\z/
     ACTOR_TYPE = "user"
     UNBILLED = "unbilled"
@@ -61,6 +61,14 @@ module Timekeeping
     # local owner, which fingerprints the same values, after a handoff.
     RequestFingerprint = TimekeepingRules::RequestFingerprint
 
+    # The rule a replay-only update is also matched by: the body rebuilt with
+    # the source fields the gateway names taken from the receipt's stored
+    # answer (contracts/timekeeping/entry_api.yml rules.named_fingerprint).
+    # The gateway fills a source field the request left out from the entry as
+    # it is now, so once that entry changes, the body no longer digests to
+    # what a receipt stored before the fingerprint header holds.
+    AnswerFields = TimekeepingRules::AnswerFields
+
     # Returns an EntryCommand, or the Timekeeping::WriteOutcome that refuses
     # the request. Raises ActionController::BadRequest for a body that is not
     # a JSON object or holds a value of the wrong shape.
@@ -72,6 +80,7 @@ module Timekeeping
       return WriteOutcome.refusal(:idempotency_key_required) if key.strip.empty?
 
       named_fingerprint = parse_named_fingerprint(headers)
+      answer_fields = parse_answer_fields(route, headers)
       body = parse_body(raw_body)
       if CredentialScan.found?(body, bearer:, held: Timekeeping.config.service_credentials,
                                      public_key: Environment.token_public_key)
@@ -96,7 +105,7 @@ module Timekeeping
         route:, company_id:, actor_id: identity.user_id, role: identity.role, primary_role: identity.primary_role,
         entry_id: target_id, operation: "#{route} #{target_id}", key:,
         fingerprint: named_fingerprint || body_fingerprint, body_fingerprint:, body:, project_id:, generation: headers["Ownership-Generation"], if_match: headers["If-Match"], facts:, today:,
-        replay_only: replay_only?(route, headers), detach_fence:
+        replay_only: replay_only?(route, headers), detach_fence:, answer_fields:
       )
     rescue ReferenceClient::Unavailable
       WriteOutcome.refusal(:reference_unavailable)
@@ -125,6 +134,19 @@ module Timekeeping
       [fingerprint, body_fingerprint].include?(stored)
     end
 
+    # Whether a stored receipt was stored for the body this request rebuilds
+    # from answer_body, the receipt's stored answer: the body with only the
+    # answer_fields taken from the answer, every other value as sent. False
+    # when the request names no answer fields, or when the stored answer is
+    # not a JSON object holding them, so such a receipt gives the ordinary
+    # refusal rather than a server error.
+    def matches_answer?(stored, answer_body)
+      return false if answer_fields.empty?
+
+      rebuilt = AnswerFields.rebuilt_body(body, answer: parse_stored_answer(answer_body), fields: answer_fields)
+      !rebuilt.nil? && RequestFingerprint.digest(rebuilt) == stored
+    end
+
     # The fingerprint the request names, or nil when it names none. A value
     # that is not a digest is refused rather than stored, since a receipt
     # stored under it could never match a later retry of the same request.
@@ -135,6 +157,19 @@ module Timekeeping
         RequestFingerprint::FORMAT.match?(named)
 
       named
+    end
+
+    # The source fields a replay-only update names in the AnswerFields
+    # header, or none. Every other route and any ordinary write ignores the
+    # header, so it can never loosen the match of a write that may commit. A
+    # value naming anything else is refused rather than ignored, since the
+    # caller meant the retry to be matched in a way the provider will not do.
+    def self.parse_answer_fields(route, headers)
+      value = headers[AnswerFields::HEADER]
+      return [] if value.nil? || route != :update || !replay_only?(route, headers)
+
+      AnswerFields.parse(value) ||
+        raise(ActionController::BadRequest, "#{AnswerFields::HEADER} may name only #{AnswerFields::FIELDS.join(", ")}")
     end
 
     # The body as a Hash. Timekeeping::ReservationRequest reads its bodies
@@ -197,7 +232,16 @@ module Timekeeping
       raise ActionController::BadRequest, "invalid #{invalid.join(", ")}" unless invalid.empty?
     end
 
-    private_class_method :parse_named_fingerprint, :parse_entry_id, :parse_project_id, :stored_project_id,
-                         :replay_only?, :check_fields!
+    private_class_method :parse_named_fingerprint, :parse_answer_fields, :parse_entry_id, :parse_project_id,
+                         :stored_project_id, :replay_only?, :check_fields!
+
+    private
+
+      # The stored answer as JSON, or nil when it does not parse.
+      def parse_stored_answer(answer_body)
+        JSON.parse(answer_body.to_s)
+      rescue JSON::ParserError
+        nil
+      end
   end
 end
