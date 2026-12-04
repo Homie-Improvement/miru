@@ -41,10 +41,6 @@ class IntegratedRuntime
   # Only the demo's own container names are read back, so teardown can never
   # kill or remove an unrelated container on the same Docker daemon.
   CONTAINER_LINE = /\A#{Regexp.escape(TimekeepingDemo::RuntimePlan::CONTAINER_PREFIX)}[a-z][a-z0-9_]*\z/
-  # Procfile.timekeeping starts the Timekeeping server with this fixed pid file,
-  # in the tmp directory the Timekeeping containers share with the host. A
-  # server killed with KILL leaves it, and the next server refuses to boot.
-  TIMEKEEPING_PID_FILE = File.join("timekeeping", "tmp", "pids", "timekeeping-demo.pid")
   TIMEKEEPING_DATABASE_URL = TimekeepingDatabaseReset::DATABASE_URL_KEY
   # A group id of 0 or 1 would make Process.kill signal the caller's own group
   # or every process the user owns, so only larger whole numbers are read.
@@ -263,7 +259,6 @@ class IntegratedRuntime
       FileUtils.mkdir_p(File.dirname(path))
       File.write(path, "")
     end
-    FileUtils.rm_f(File.join(root, TIMEKEEPING_PID_FILE))
   end
 
   # Runs Timekeeping's db:prepare container from image with exactly the

@@ -13,8 +13,13 @@ module TimekeepingDemo
 
     # dockerfile: relative to the checkout root, which is the build context of
     # both images.
+    # target: the Dockerfile stage to build; without one, the final stage.
+    # The monolith's final stage leaves out the development and test gems,
+    # but the demo runs it in development or test, whose settings need them
+    # (development mail goes through letter_opener), so it builds the
+    # development stage, which installs every gem group.
     IMAGES = {
-      monolith: { tag: "miru-monolith:demo", dockerfile: "Dockerfile" },
+      monolith: { tag: "miru-monolith:demo", dockerfile: "Dockerfile", target: "development" },
       timekeeping: { tag: "miru-timekeeping:demo", dockerfile: "timekeeping/Dockerfile" }
     }.freeze
     BUILD_CONTEXT = "."
@@ -35,7 +40,10 @@ module TimekeepingDemo
     def build(app)
       image = IMAGES.fetch(app)
       tag = image.fetch(:tag)
-      raise BuildFailed, "docker build failed for #{app}" unless run("build", "-f", image.fetch(:dockerfile), "-t", tag, BUILD_CONTEXT)
+      target = image.key?(:target) ? ["--target", image.fetch(:target)] : []
+      unless run("build", "-f", image.fetch(:dockerfile), *target, "-t", tag, BUILD_CONTEXT)
+        raise BuildFailed, "docker build failed for #{app}"
+      end
 
       image_id = run("image", "inspect", "--format", IMAGE_ID_FORMAT, tag)&.strip
       raise BuildFailed, "docker image inspect found no image ID for #{app}" if image_id.nil? || image_id.empty?

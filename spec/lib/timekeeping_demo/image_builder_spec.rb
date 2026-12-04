@@ -35,7 +35,7 @@ RSpec.describe TimekeepingDemo::ImageBuilder do
       end
     end
 
-    it "builds miru-monolith:demo from Dockerfile with the checkout as context, then inspects that tag" do
+    it "builds miru-monolith:demo from the development stage of Dockerfile with the checkout as context, then inspects that tag" do
       calls = []
       runner = image_builder_recording_runner(calls, "build" => -> { "" }, "image" => -> { "sha256:monolith\n" })
 
@@ -44,7 +44,7 @@ RSpec.describe TimekeepingDemo::ImageBuilder do
       expect(image_id).to eq("sha256:monolith")
       expect(calls.pluck(:argv)).to eq(
         [
-          %w[docker build -f Dockerfile -t miru-monolith:demo .],
+          %w[docker build -f Dockerfile --target development -t miru-monolith:demo .],
           ["docker", "image", "inspect", "--format", "{{.Id}}", "miru-monolith:demo"]
         ]
       )

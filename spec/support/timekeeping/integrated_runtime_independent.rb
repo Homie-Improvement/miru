@@ -101,7 +101,6 @@ class IndependentRuntime < IntegratedRuntime
     versions_before = read_versions
     restarted_at = Time.now
     with_database_down(app) { kill_application!(app) }
-    FileUtils.rm_f(File.join(@root, TIMEKEEPING_PID_FILE)) if app == :timekeeping
     start_launcher(app)
     wait_until_ready
     Restart.new(app:, fixed_app:, fixed_groups_before:, fixed_groups_after: application_groups(fixed_app),

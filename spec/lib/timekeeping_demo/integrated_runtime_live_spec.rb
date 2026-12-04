@@ -166,13 +166,8 @@ RSpec.describe "IntegratedRuntime live teardown and secrecy" do
     WebMock.disable_net_connect!(allow_localhost: true)
   end
 
-  # The supervisor records each db:prepare container before any app
-  # container, so a recorded name without the prepare suffix means at least
-  # one app container was started.
-  def live_runtime_app_container_recorded?
-    live_runtime_app_containers.any?
-  end
-
+  # Every recorded name except the db:prepare containers, which --rm has
+  # removed by the time the app containers start.
   def live_runtime_app_containers
     IntegratedRuntime.recorded_containers(live_runtime_root)
                      .reject { |name| name.end_with?(TimekeepingDemo::RuntimePlan::PREPARE_SUFFIX) }
@@ -202,22 +197,33 @@ RSpec.describe "IntegratedRuntime live teardown and secrecy" do
     # waits only for containers recorded by this start.
     runtime = nil
     killer = Thread.new do
+      # A recorded name alone does not mean its container started: the
+      # supervisor records each name before it runs the container. So the
+      # killer waits until one app container is actually running, and kills
+      # nothing if none runs before the deadline.
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + IntegratedRuntime::BOOT_TIMEOUT_SECONDS
-      sleep 0.05 until live_runtime_app_container_recorded? || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      running = []
+      until running.any? || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        running = live_runtime_containers_running(live_runtime_app_containers)
+        sleep 0.05 if running.empty?
+      end
+      next nil if running.empty?
+
       # The harness records the launcher's group as soon as it starts it.
       launcher = IntegratedRuntime.parse_groups(File.read(live_runtime_groups_file)).last
       Process.kill("KILL", -launcher)
-      launcher
+      { launcher:, running: }
     end
 
     expect { runtime = IntegratedRuntime.start(root: live_runtime_root, env: ENV.to_h) }
       .to raise_error(IntegratedRuntime::BootError, /launcher exited before the runtime was ready/)
-    launcher = killer.value
+    killed = killer.value
 
-    # Proves an app container, not only the launcher, existed when the launcher died.
-    app_containers = live_runtime_app_containers
-    expect(app_containers).not_to be_empty
-    expect(live_runtime_group_gone?(launcher)).to be(true)
+    # Proves an app container was running when the launcher died, and that it is gone afterwards.
+    expect(killed).not_to be_nil, "no app container was running before the boot deadline"
+    expect(killed.fetch(:running)).not_to be_empty
+    expect(live_runtime_group_gone?(killed.fetch(:launcher))).to be(true)
+    expect(live_runtime_containers_running(killed.fetch(:running))).to eq([])
     expect(live_runtime_containers_running(IntegratedRuntime.recorded_containers(live_runtime_root))).to eq([])
   ensure
     killer&.kill

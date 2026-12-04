@@ -14,8 +14,11 @@
 # Each line runs inside its application's container after `docker run ...
 # <image id>`, so long option names are used where a short one (-p, -P) would
 # read like a docker port-publishing flag on the same command line.
+# The Timekeeping server keeps its pid file in the container's own /tmp, not in
+# the tmp directory it shares with the host, so the file goes with a killed
+# container and never stops the next server from booting.
 monolith_web: bundle exec puma -C config/puma_timekeeping_demo.rb -b tcp://127.0.0.1:${MONOLITH_PORT} config.ru
 monolith_relay: bin/timekeeping-demo-queue config/solid_queue_timekeeping_demo_relay.yml
 monolith_invoice_operations: bin/timekeeping-demo-queue config/solid_queue_timekeeping_demo_invoice_operations.yml
-timekeeping_web: bin/rails server --binding 127.0.0.1 --port ${TIMEKEEPING_PORT} --pid tmp/pids/timekeeping-demo.pid
+timekeeping_web: bin/rails server --binding 127.0.0.1 --port ${TIMEKEEPING_PORT} --pid /tmp/timekeeping-demo.pid
 timekeeping_relay: bundle exec rake solid_queue:start

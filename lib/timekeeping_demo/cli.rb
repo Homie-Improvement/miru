@@ -37,11 +37,11 @@ module TimekeepingDemo
     # conflicting local .env changes nothing. Unset, nothing is mounted.
     DOTENV_FILE_KEY = "TIMEKEEPING_DEMO_DOTENV_FILE"
     MONOLITH_DOTENV_TARGET = "/rails/.env.test.local"
-    # Directories under a bind-mounted host directory that a container would
-    # otherwise create as root (Rails writes its pid file to tmp/pids). Made
-    # first, they stay owned by the host user, who can then delete what the
-    # container leaves there, such as the pid file of a killed server.
-    HOST_DIRECTORIES = { timekeeping: ["timekeeping/tmp/pids"] }.freeze
+    # Host directories bind-mounted into an application's containers. A bind
+    # mount needs its source to exist, and made by the launcher it stays owned
+    # by the host user, who can then delete what a container leaves there,
+    # such as the relay pause file.
+    HOST_DIRECTORIES = { timekeeping: ["timekeeping/tmp"] }.freeze
     DEFAULT_PORTS = { monolith: 3000, timekeeping: 3100 }.freeze
     PORT_KEYS = { monolith: "MONOLITH_PORT", timekeeping: "TIMEKEEPING_PORT" }.freeze
     USAGE = "usage: bin/timekeeping-demo up [monolith|timekeeping]|regression|proof"
