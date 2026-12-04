@@ -44,6 +44,8 @@ The mapping used here, for invoice `i`, line item `l` and invoice tax `t`:
 - invoice tax `value`: stored value only
 - `amount_paid` or `amount_due`: printed value only, because neither is a stored value the snapshot compares
 
+The snapshot now also records each invoice's totals lines, read from the printed PDF (`:printed_row`) and computed from the invoice (`:expected_row`). A change that moves a printed line moves both keys for that row: `tax` and `discount` move the `total` row (`discount` also its own row), line item `rate` and `quantity` move `sub_total` and `total`, and an invoice tax `amount` moves its `tax_<n>` row. The spec adds these with its `totals_lines` helper.
+
 Move each value by enough (10 here) that the formatted string changes too. A tiny change can round away in the printed string, and the expected set would then be wrong.
 
 ## Why it matters
