@@ -1,13 +1,31 @@
 # frozen_string_literal: true
 
 module GenerateInvoice
+  # The entries a user may put on a new invoice for one client. Choosing them
+  # decides money, so they are read from the store that owns entries now
+  # (docs/architecture/timekeeping-soa.md section 3.3), never from the
+  # timesheet_entries projection once it lags behind: an entry logged while
+  # snapshot delivery is paused can be invoiced at once.
   class NewLineItemsService < ApplicationService
-    attr_reader :client, :projects, :params
+    # How one where-hash value matches an entry's attribute, read in memory as
+    # ActiveRecord would read it in SQL. cast turns a value into the
+    # attribute's type, so "5" matches user 5 and a time range covers dates.
+    VALUE_MATCHERS = {
+      Array => ->(actual, expected, cast) { expected.map(&cast).include?(actual) },
+      Range => ->(actual, expected, cast) {
+        Range.new(cast.call(expected.begin), cast.call(expected.end), expected.exclude_end?).cover?(actual)
+      },
+      NilClass => ->(actual, _expected, _cast) { actual.nil? }
+    }.freeze
+    SCALAR_MATCHER = ->(actual, expected, cast) { cast.call(expected) == actual }
+
+    attr_reader :client, :projects, :params, :acting_user
     attr_accessor :total_count
 
-    def initialize(client, params)
+    def initialize(client, params, acting_user:)
       @client = client
       @params = params
+      @acting_user = acting_user
       @projects = client.projects.includes(:project_members).kept
     end
 
@@ -23,28 +41,35 @@ module GenerateInvoice
 
     private
 
-      # Sending team members list for filter dropdown options
-      def team_members_of_projects
-        @team_members_of_projects ||= User.where(
-          id: TimesheetEntry.kept.where(project_id: @projects, company_id: client.company_id).pluck(:user_id)
+      # Every kept entry of the client's projects in its company, from the
+      # owner. Read once per request and never cached beyond it.
+      def owned_entries
+        @owned_entries ||= Timekeeping::EntryReader.list_for_projects(
+          company_id: client.company_id, project_ids: projects.ids, acting_user_id: acting_user.id
         )
       end
 
-      # merging selected_entries from params with ids already present in this company's invoice line items
-      def filtered_ids
-        company_kept_invoice_ids = Invoice.kept.where(company_id: client.company_id).select(:id)
-        company_unbilled_entries = { company_id: client.company_id, bill_status: "unbilled", discarded_at: nil }
-        direct_entry_ids = InvoiceLineItem.joins(:timesheet_entry)
-          .where(invoice_id: company_kept_invoice_ids)
-          .where(timesheet_entries: company_unbilled_entries)
-          .pluck(:timesheet_entry_id)
-        linked_entry_ids = InvoiceLineItemTimeEntry
-          .joins(:timesheet_entry, :invoice_line_item)
-          .where(invoice_line_items: { invoice_id: company_kept_invoice_ids })
-          .where(timesheet_entries: company_unbilled_entries)
-          .pluck(:timesheet_entry_id)
+      # Sending team members list for filter dropdown options
+      def team_members_of_projects
+        @team_members_of_projects ||= User.where(id: owned_entries.map(&:user_id).uniq)
+      end
 
-        @filtered_ids ||= params[:selected_entries].to_a | direct_entry_ids | linked_entry_ids
+      # The entries already on one of this company's kept invoices, directly or
+      # through a project line's links, plus the ones the user has selected.
+      # It reads invoice rows only: an entry the owner holds but the projection
+      # does not yet must still count as taken, or it would be offered twice.
+      def filtered_ids
+        @filtered_ids ||= begin
+          company_kept_invoice_ids = Invoice.kept.where(company_id: client.company_id).select(:id)
+          direct_entry_ids = InvoiceLineItem.where(invoice_id: company_kept_invoice_ids)
+            .where.not(timesheet_entry_id: nil)
+            .pluck(:timesheet_entry_id)
+          linked_entry_ids = InvoiceLineItemTimeEntry.joins(:invoice_line_item)
+            .where(invoice_line_items: { invoice_id: company_kept_invoice_ids })
+            .pluck(:timesheet_entry_id)
+
+          params[:selected_entries].to_a | direct_entry_ids | linked_entry_ids
+        end
       end
 
       def where_clause
@@ -68,26 +93,48 @@ module GenerateInvoice
       def new_line_item_entries
         timesheet_entries = search_timesheet_entries(search_term, where_clause)
 
-        @total_count = timesheet_entries.count
+        @total_count = timesheet_entries.size
         format_timesheet_entries(timesheet_entries)
       end
 
       def search_timesheet_entries(search_term, where_clause)
-        entries = TimesheetEntry.includes(:user, project: :client)
+        entries = owned_entries.select { |entry| matches_conditions?(entry, where_clause) }
+        return entries if search_term.blank? || search_term == "*"
 
-        where_clause.each do |key, value|
-          entries = if value.is_a?(Hash) && value.key?(:not)
-            entries.where.not(key => value[:not])
+        matching_ids = note_search_ids(entries, search_term).to_set
+        entries.select { |entry| matching_ids.include?(entry.id) }
+      end
+
+      def matches_conditions?(entry, conditions)
+        conditions.all? do |attribute, expected|
+          if expected.is_a?(Hash) && expected.key?(:not)
+            !value_matches?(entry, attribute, expected[:not])
           else
-            entries.where(key => value)
+            value_matches?(entry, attribute, expected)
           end
         end
+      end
 
-        if search_term.present? && search_term != "*"
-          entries = entries.pg_search(search_term) if entries.respond_to?(:pg_search)
+      def value_matches?(entry, attribute, expected)
+        type = TimesheetEntry.type_for_attribute(attribute.to_s)
+        cast = ->(value) { type.cast(value) }
+        matcher = VALUE_MATCHERS.find { |klass, _matcher| expected.is_a?(klass) }&.last || SCALAR_MATCHER
+        matcher.call(entry.public_send(attribute), expected, cast)
+      end
+
+      # Runs the existing TimesheetEntry.pg_search scope, so the note search
+      # keeps its English stemming and prefix matching for every store. The
+      # owner's entries may have no timesheet_entries row yet, so the scope
+      # reads a common table expression of the candidates' ids and notes that
+      # takes the table's name, and never the table itself.
+      def note_search_ids(entries, term)
+        return [] if entries.empty?
+
+        rows = entries.map do |entry|
+          ApplicationRecord.sanitize_sql_array(["(?::bigint, ?::text)", entry.id, entry.note.to_s])
         end
-
-        entries
+        candidates = Arel.sql("SELECT * FROM (VALUES #{rows.join(', ')}) AS candidates (id, note)")
+        TimesheetEntry.unscoped.with(timesheet_entries: candidates).pg_search(term).pluck(:id)
       end
 
       def format_timesheet_entries(timesheet_entries)

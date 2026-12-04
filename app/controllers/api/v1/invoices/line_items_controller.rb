@@ -9,7 +9,7 @@ class Api::V1::Invoices::LineItemsController < Api::V1::ApplicationController
 
     authorize client, policy_class: InvoiceLineItemPolicy
     render "api/v1/invoices/line_items/index",
-      locals: GenerateInvoice::NewLineItemsService.process(client, params),
+      locals: GenerateInvoice::NewLineItemsService.process(client, params, acting_user: current_user),
       status: 200
   end
 

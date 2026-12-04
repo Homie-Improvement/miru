@@ -18,7 +18,7 @@ RSpec.describe GenerateInvoice::NewLineItemsService do
   end
 
   def company_scope_offered_ids(workspace)
-    described_class.new(workspace[:client], {}).process[:new_line_item_entries].pluck(:timesheet_entry_id)
+    described_class.new(workspace[:client], {}, acting_user: workspace[:user]).process[:new_line_item_entries].pluck(:timesheet_entry_id)
   end
 
   it "keeps offering entries that another company's kept invoice references directly or through a link" do
@@ -44,7 +44,7 @@ RSpec.describe GenerateInvoice::NewLineItemsService do
                                             created_at: Time.current, updated_at: Time.current }])
 
     # "Another company's kept invoices do not change this company's candidate entries from GenerateInvoice::NewLineItemsService"
-    result = described_class.new(workspace[:client], {}).process
+    result = described_class.new(workspace[:client], {}, acting_user: workspace[:user]).process
     expect(result[:new_line_item_entries].pluck(:timesheet_entry_id)).to contain_exactly(direct_target.id, linked_target.id)
     expect(result[:total_new_line_items]).to eq(2)
   end
@@ -58,7 +58,7 @@ RSpec.describe GenerateInvoice::NewLineItemsService do
     expect(unscoped_entry.reload.company_id).to be_nil
 
     # "Read only kept invoices of the client's company, and only that company's entries."
-    result = described_class.new(workspace[:client], {}).process
+    result = described_class.new(workspace[:client], {}, acting_user: workspace[:user]).process
 
     expect(result[:new_line_item_entries].pluck(:timesheet_entry_id)).to eq([scoped_entry.id])
     expect(result[:total_new_line_items]).to eq(1)
@@ -92,8 +92,120 @@ RSpec.describe GenerateInvoice::NewLineItemsService do
     # update_column skips the callback that fills company_id from the project on save.
     unscoped_entry.update_column(:company_id, nil)
 
-    team_members = described_class.new(workspace[:client], {}).process[:filter_options][:team_members]
+    team_members = described_class.new(workspace[:client], {}, acting_user: workspace[:user]).process[:filter_options][:team_members]
 
     expect(team_members).to contain_exactly(workspace[:user])
+  end
+
+  context "more tests 2" do
+  it "offers entries on the first, a middle and the last day of the current week for date_range week and not the next week" do
+    company = create(:company)
+    client = create(:client, company:)
+    project = create(:project, client:, billable: true)
+    member = create(:user, current_workspace_id: company.id)
+    acting_admin = create(:user, current_workspace_id: company.id)
+    create(:employment, company:, user: acting_admin)
+    acting_admin.add_role :admin, company
+    week_start = Date.current.beginning_of_week
+    dated_entry = ->(date) { create(:timesheet_entry, user: member, project:, bill_status: "unbilled", work_date: date) }
+    first_day = dated_entry.call(week_start)
+    middle_day = dated_entry.call(week_start + 3.days)
+    last_day = dated_entry.call(week_start.end_of_week)
+    next_week = dated_entry.call(week_start.end_of_week + 1.day)
+
+    result = described_class.new(client, ActionController::Parameters.new(date_range: "week"), acting_user: acting_admin).process
+
+    offered_ids = result[:new_line_item_entries].pluck(:timesheet_entry_id)
+    expect(offered_ids).to contain_exactly(first_day.id, middle_day.id, last_day.id)
+    expect(offered_ids).not_to include(next_week.id)
+    expect(result[:total_new_line_items]).to eq(3)
+  end
+  end
+
+  context "more tests 3" do
+  it "keeps the stemmed note search so meetings matches a note about a meeting" do
+    company = create(:company)
+    client = create(:client, company:)
+    project = create(:project, client:, billable: true)
+    member = create(:user, current_workspace_id: company.id)
+    acting_admin = create(:user, current_workspace_id: company.id)
+    create(:employment, company:, user: acting_admin)
+    acting_admin.add_role :admin, company
+    meeting = create(:timesheet_entry, user: member, project:, bill_status: "unbilled", note: "Client meeting")
+    review = create(:timesheet_entry, user: member, project:, bill_status: "unbilled", note: "Code review")
+
+    result = described_class.new(client, ActionController::Parameters.new(search_term: "meetings"),
+                                 acting_user: acting_admin).process
+
+    offered_ids = result[:new_line_item_entries].pluck(:timesheet_entry_id)
+    expect(offered_ids).to eq([meeting.id])
+    expect(offered_ids).not_to include(review.id)
+  end
+  end
+
+  describe "request filters read in memory" do
+    def owner_filter_offered_ids(workspace, params)
+      described_class.new(workspace[:client], ActionController::Parameters.new(params), acting_user: workspace[:user])
+        .process[:new_line_item_entries].pluck(:timesheet_entry_id)
+    end
+
+    it "offers a free billed entry and hides a billed entry on a kept invoice for status billed" do
+      workspace = company_scope_workspace
+      free_billed, invoiced_billed = Array.new(2) do
+        company_scope_entry(workspace).tap { |entry| entry.update_column(:bill_status, "billed") }
+      end
+      invoice = create(:invoice, company: workspace[:company], client: workspace[:client])
+      InvoiceLineItem.insert_all!([{ invoice_id: invoice.id, name: "Billed", date: Date.current, rate: 100,
+                                     quantity: 60, timesheet_entry_id: invoiced_billed.id,
+                                     created_at: Time.current, updated_at: Time.current }])
+
+      expect(owner_filter_offered_ids(workspace, status: "billed")).to eq([free_billed.id])
+    end
+
+    it "filters by a team member given as a string" do
+      workspace = company_scope_workspace
+      own_entry = company_scope_entry(workspace)
+      company_scope_entry(workspace, user: create(:user, current_workspace_id: workspace[:company].id))
+
+      expect(owner_filter_offered_ids(workspace, team_member: workspace[:user].id.to_s)).to eq([own_entry.id])
+    end
+
+    it "leaves out selected entries given as strings" do
+      workspace = company_scope_workspace
+      selected = company_scope_entry(workspace)
+      free = company_scope_entry(workspace)
+
+      expect(owner_filter_offered_ids(workspace, selected_entries: [selected.id.to_s])).to eq([free.id])
+    end
+  end
+
+  describe "when Timekeeping owns entries and the relay is paused" do
+    include_context "timekeeping contract fakes"
+
+    it "keeps the stemmed note search for entries that only the owner holds" do
+      workspace = company_scope_workspace
+      create(:employment, company: workspace[:company], user: workspace[:user])
+      workspace[:user].add_role :admin, workspace[:company]
+      allow(Timekeeping::EntryApiClient).to receive(:new)
+        .and_return(TimekeepingContract::FakeEntryApiClient.new(timekeeping: fake_timekeeping))
+      TimekeepingOwnership.current.update!(owner: "timekeeping", generation: 2, handoff_step: nil)
+      meeting_id, review_id = ["Client meeting", "Code review"].map do |note|
+        id = ActiveRecord::Base.connection.select_value("SELECT nextval(pg_get_serial_sequence('timesheet_entries', 'id'))")
+        fake_timekeeping.add_entry(company_id: workspace[:company].id, user_id: workspace[:user].id,
+                                   project_id: workspace[:project].id, work_date: Date.current.iso8601,
+                                   duration: 30.0, note:, bill_status: "unbilled", id:).fetch("id")
+      end
+
+      offered_ids = owner_search_offered_ids(workspace, "meetings")
+
+      expect(offered_ids).to eq([meeting_id])
+      expect(offered_ids).not_to include(review_id)
+      expect(TimesheetEntry.unscoped.where(id: [meeting_id, review_id])).not_to exist
+    end
+
+    def owner_search_offered_ids(workspace, term)
+      described_class.new(workspace[:client], ActionController::Parameters.new(search_term: term),
+                          acting_user: workspace[:user]).process[:new_line_item_entries].pluck(:timesheet_entry_id)
+    end
   end
 end
