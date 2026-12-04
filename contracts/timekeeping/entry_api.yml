@@ -40,6 +40,8 @@ headers:
   idempotency_replay: "Idempotency-Replay: only"
   # Optional, every entry write route. See rules.named_fingerprint.
   idempotency_fingerprint: "Idempotency-Fingerprint: <64 lowercase hex characters>"
+  # Optional, replay-only PATCH only. See rules.named_fingerprint.
+  idempotency_answer_fields: "Idempotency-Answer-Fields: <comma-separated subset of source, source_metadata>"
   # Response only, on every entry write route. See rules.replayed_answer.
   idempotency_replayed: "Idempotency-Replayed: true"
 
@@ -136,7 +138,8 @@ rules:
     A PATCH carrying Idempotency-Replay: only is answered the same way, from
     the receipt stored for the same company, acting user, entry and
     Idempotency-Key, and matches it as any retry does, by the named
-    fingerprint or the body (rules.named_fingerprint); a receipt for other
+    fingerprint or the body, or by the body rebuilt with the fields it names
+    in Idempotency-Answer-Fields (rules.named_fingerprint); a receipt for other
     request values answers idempotency_key_reused. With no receipt it answers
     not_found and changes nothing; it never updates an entry. The caller sends
     If-Match: replay-only, so a provider that does not read the header on
@@ -157,8 +160,18 @@ rules:
     built from, the same fingerprint its local owner stores, so a receipt
     either owner stored answers a retry of the same request after a handoff
     even when the built body differs. A retry matches a receipt whose
-    fingerprint equals the value it names or the SHA-256 of its body; any
-    other fingerprint answers idempotency_key_reused. A value that is not 64
+    fingerprint equals the value it names or the SHA-256 of its body. A
+    replay-only PATCH carrying Idempotency-Answer-Fields also matches a
+    receipt whose fingerprint equals the SHA-256 of its body with each field
+    the header names (source, source_metadata or both) replaced by that
+    field's value in the receipt's stored answer, key order kept; every
+    other value is compared as sent. The monolith gateway names the source
+    fields it read from the entry as it is now, so a receipt stored under the
+    body before this header existed still answers after those fields change.
+    A stored answer that does not hold a named field gives no match. Any
+    other route ignores that header, and a value naming any other field is
+    refused as a bad request (400) and changes nothing. Any other
+    fingerprint answers idempotency_key_reused. A value that is not 64
     lowercase hexadecimal characters is refused as a bad request (400) and
     changes nothing. A write without the header is fingerprinted by its body.
   credential_in_body: >-

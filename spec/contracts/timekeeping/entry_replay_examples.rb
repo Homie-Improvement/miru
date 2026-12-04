@@ -141,6 +141,67 @@ RSpec.shared_examples "timekeeping entry replay contract" do
     expect(replay_update_stored_state(entry_id)).to eq(after_first)
   end
 
+  # A first update fingerprinted by its body alone, as every receipt stored
+  # before Idempotency-Fingerprint is. The metadata holds every source key in
+  # the order the monolith gateway sends them, so a provider that stores the
+  # metadata with another key order fails the rebuilt match below.
+  def replay_answer_fields_first_body
+    { "note" => "Edited from CLI", "source" => "cli",
+      "source_metadata" => { "tool" => "cli-tool", "skill" => "miru-cli", "mcp_server" => "miru" } }
+  end
+
+  # The first body as a retry rebuilds it after the entry's source fields
+  # changed: the gateway reads them from the entry as it is now.
+  def replay_answer_fields_retry_body(note: "Edited from CLI")
+    { "note" => note, "source" => "automation", "source_metadata" => { "tool" => "runner" } }
+  end
+
+  def replay_answer_fields_header
+    { TimekeepingRules::AnswerFields::HEADER => "source,source_metadata" }
+  end
+
+  it "replays a stored update answer for a replay-only PATCH whose named answer fields come from that answer" do
+    entry_id = timekeeping_arrange.entry(company: replay_company, user: replay_owner, project: replay_project)
+    key = new_key
+    first = replay_update(entry_id, replay_owner_token, key:, body: replay_answer_fields_first_body)
+    after_first = replay_update_stored_state(entry_id)
+
+    replay = replay_only_update(entry_id, replay_owner_token, key:, body: replay_answer_fields_retry_body,
+                                                                extra_headers: replay_answer_fields_header)
+
+    expect(first.status).to eq(200)
+    expect([replay.status, replay.body]).to eq([first.status, first.body])
+    expect(replay_update_stored_state(entry_id)).to eq(after_first)
+  end
+
+  it "refuses a replay-only PATCH with changed source fields and no answer fields header as key reused" do
+    entry_id = timekeeping_arrange.entry(company: replay_company, user: replay_owner, project: replay_project)
+    key = new_key
+    replay_update(entry_id, replay_owner_token, key:, body: replay_answer_fields_first_body)
+    after_first = replay_update_stored_state(entry_id)
+
+    response = replay_only_update(entry_id, replay_owner_token, key:, body: replay_answer_fields_retry_body)
+
+    key_reused = timekeeping_contract_error(:idempotency, "key_reused")
+    expect([response.status, response.body]).to eq([key_reused.fetch("status"), key_reused.fetch("body")])
+    expect(replay_update_stored_state(entry_id)).to eq(after_first)
+  end
+
+  it "refuses a replay-only PATCH naming answer fields whose supplied note differs as key reused" do
+    entry_id = timekeeping_arrange.entry(company: replay_company, user: replay_owner, project: replay_project)
+    key = new_key
+    replay_update(entry_id, replay_owner_token, key:, body: replay_answer_fields_first_body)
+    after_first = replay_update_stored_state(entry_id)
+
+    response = replay_only_update(entry_id, replay_owner_token, key:,
+                                                                body: replay_answer_fields_retry_body(note: "Another edit"),
+                                                                extra_headers: replay_answer_fields_header)
+
+    key_reused = timekeeping_contract_error(:idempotency, "key_reused")
+    expect([response.status, response.body]).to eq([key_reused.fetch("status"), key_reused.fetch("body")])
+    expect(replay_update_stored_state(entry_id)).to eq(after_first)
+  end
+
   it "refuses a PATCH whose If-Match is replay-only, without the replay header, as version_conflict" do
     entry_id = timekeeping_arrange.entry(company: replay_company, user: replay_owner, project: replay_project)
     seeded = replay_update_stored_state(entry_id)

@@ -120,6 +120,10 @@ module TimekeepingContract
         credentials.any? { |credential| serialized.include?(credential) }
       end,
       receipt_key: IdempotencyReceipts::SCOPED_RECEIPT_KEY,
+      # Whether an entry write's Idempotency-Fingerprint is read. False acts
+      # as a provider released before that header, which stores every
+      # receipt under the body and matches a retry by its body.
+      named_fingerprint: true,
       reject_reused_key: true,
       store_unchanged: IdempotencyReceipts::STORE_CONTRACT_UNCHANGED
     }.freeze
@@ -318,13 +322,16 @@ module TimekeepingContract
         return Wire.error(@entry_contract, "credential_in_body") if @policies[:credential_in_body].call(body:, credentials: held)
         return respond(400, "reason" => "bad_request") if malformed_duration?(body)
 
+        answer_fields = replay_answer_fields(route, headers)
+        return respond(400, "reason" => "bad_request") if answer_fields.nil?
+
         # The generation is checked after the receipt, as Timekeeping::EntryWriter
         # does, so a retry of a committed write replays even after the
         # generation has moved.
         evaluated = false
         answer = @receipts.answer(company_scope: company_id, actor: ["user", acting["id"]],
                                   operation: "#{route} #{params["entry_id"]}", key: headers["Idempotency-Key"], body:,
-                                  fingerprint: headers[TimekeepingRules::RequestFingerprint::HEADER]) do
+                                  fingerprint: named_fingerprint(headers), answer_fields:) do
           evaluated = true
           next Wire.error(@entry_contract, "not_found") if replay_only?(route, headers)
           next Wire.error(@entry_contract, "stale_generation") unless generation_current?(headers["Ownership-Generation"])
@@ -344,6 +351,21 @@ module TimekeepingContract
       # As Timekeeping::V1::EntriesController does (entry_api.yml rules.replayed_answer).
       def mark_replayed(answer)
         Response.new(status: answer.status, body: answer.body, headers: { "Idempotency-Replayed" => "true" })
+      end
+
+      def named_fingerprint(headers)
+        headers[TimekeepingRules::RequestFingerprint::HEADER] if @policies[:named_fingerprint]
+      end
+
+      # The source fields a replay-only update names to take from the stored
+      # answer, as Timekeeping::EntryCommand.parse_answer_fields reads them:
+      # none on any other request, and nil for a value naming anything else,
+      # which is refused as a bad request (entry_api.yml headers.idempotency_answer_fields).
+      def replay_answer_fields(route, headers)
+        value = headers[TimekeepingRules::AnswerFields::HEADER]
+        return [] if value.nil? || route != "update" || !replay_only?(route, headers)
+
+        TimekeepingRules::AnswerFields.parse(value)
       end
 
       # A replay-only PATCH, DELETE or bulk delete is answered only from a
