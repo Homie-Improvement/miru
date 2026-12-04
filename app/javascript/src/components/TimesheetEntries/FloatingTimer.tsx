@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import axios, { desktopCurrentTimerApi } from "apis/api";
-import { newIdempotencyKey } from "apis/idempotency";
-import { saveTimerEntry } from "./saveTimerEntry";
+import { saveSignature, useSaveKeys } from "apis/saveKeys";
+import { saveTimerEntry, type TimerEntryPayload } from "./saveTimerEntry";
 import { Card, CardContent } from "../ui/card";
 import { Button } from "../ui/button";
 import { Label } from "../ui/label";
@@ -96,6 +96,7 @@ const FloatingTimer: React.FC<FloatingTimerProps> = ({
 }) => {
   const { user, company } = useUserContext();
   const queryClient = useQueryClient();
+  const saveKeys = useSaveKeys();
   const isInline = placement === "inline";
 
   const [isMinimized, setIsMinimized] = useState(false);
@@ -405,19 +406,30 @@ const FloatingTimer: React.FC<FloatingTimerProps> = ({
       p => p.id === timer.projectId
     )?.billable;
 
-    saveTimerMutation.mutate({
-      entry: {
-        project_id: timer.projectId,
-        timesheet_entry: {
-          work_date: new Date().toISOString().split("T")[0],
-          duration: Math.floor(timer.elapsedTime / 1000 / 60), // Convert to minutes
-          note: timer.description,
-          bill_status: isBillable ? "unbilled" : "non_billable",
-        },
+    const entry: TimerEntryPayload = {
+      project_id: timer.projectId,
+      timesheet_entry: {
+        work_date: new Date().toISOString().split("T")[0],
+        duration: Math.floor(timer.elapsedTime / 1000 / 60), // Convert to minutes
+        note: timer.description,
+        bill_status: isBillable ? "unbilled" : "non_billable",
       },
-      userId: user?.id,
-      idempotencyKey: newIdempotencyKey(),
-    });
+    };
+    // Each timer is its own save, so two timers with the same values never
+    // share a key. A click after a failed save of this timer reuses its key.
+    const draftId = `timer:${timer.id}`;
+
+    saveTimerMutation.mutate(
+      {
+        entry,
+        userId: user?.id,
+        idempotencyKey: saveKeys.keyFor(
+          draftId,
+          saveSignature({ entry, userId: user?.id })
+        ),
+      },
+      { onSuccess: () => saveKeys.settle(draftId) }
+    );
   };
 
   const handleProjectChange = (projectName: string) => {

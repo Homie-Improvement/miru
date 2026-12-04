@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 
 import { timesheetEntryApi } from "apis/api";
-import { newIdempotencyKey } from "apis/idempotency";
+import { sendWithHeldKey, useSaveKeys } from "apis/saveKeys";
 import { useUserContext } from "context/UserContext";
 import dayjs from "dayjs";
 import {
@@ -48,6 +48,7 @@ const AddEntry: React.FC<Iprops> = ({
   refreshVisibleEntries,
   removeLocalStorageItems,
 }) => {
+  const saveKeys = useSaveKeys();
   const initialNote = getValueFromLocalStorage("note") || "";
   const initialDuration = getValueFromLocalStorage("duration") || "";
   const initialClient = getValueFromLocalStorage("client") || "";
@@ -206,14 +207,12 @@ const AddEntry: React.FC<Iprops> = ({
     const savedTaskType = taskType;
 
     removeLocalStorageItems();
-    const tse = getPayload();
-    const res = await timesheetEntryApi.create(
-      {
-        project_id: projectId,
-        timesheet_entry: tse,
-      },
-      newIdempotencyKey(),
-      selectedEmployeeId
+    const payload = { project_id: projectId, timesheet_entry: getPayload() };
+    const res = await sendWithHeldKey(
+      saveKeys,
+      "create",
+      { payload, userId: selectedEmployeeId },
+      key => timesheetEntryApi.create(payload, key, selectedEmployeeId)
     );
 
     if (res.status === 200) {
@@ -243,14 +242,12 @@ const AddEntry: React.FC<Iprops> = ({
   const handleEdit = async () => {
     try {
       setSubmitting(true);
-      const tse = getPayload();
-      const updateRes = await timesheetEntryApi.update(
-        editEntryId,
-        {
-          project_id: projectId,
-          timesheet_entry: tse,
-        },
-        newIdempotencyKey()
+      const payload = { project_id: projectId, timesheet_entry: getPayload() };
+      const updateRes = await sendWithHeldKey(
+        saveKeys,
+        `update:${editEntryId}`,
+        payload,
+        key => timesheetEntryApi.update(editEntryId, payload, key)
       );
 
       if (updateRes.status >= 200 && updateRes.status < 300) {
@@ -327,22 +324,25 @@ const AddEntry: React.FC<Iprops> = ({
 
     try {
       setSubmitting(true);
-      const res = await timesheetEntryApi.create(
-        {
-          project_id: latestTrackedEntry.project_id,
-          timesheet_entry: {
-            work_date: dayjs(selectedFullDate).format("YYYY-MM-DD"),
-            duration: latestTrackedEntry.duration,
-            note: latestTrackedEntry.note,
-            task_type: latestTrackedEntry.task_type || "development",
-            bill_status:
-              latestTrackedEntry.bill_status === "billed"
-                ? "unbilled"
-                : latestTrackedEntry.bill_status,
-          },
+      const payload = {
+        project_id: latestTrackedEntry.project_id,
+        timesheet_entry: {
+          work_date: dayjs(selectedFullDate).format("YYYY-MM-DD"),
+          duration: latestTrackedEntry.duration,
+          note: latestTrackedEntry.note,
+          task_type: latestTrackedEntry.task_type || "development",
+          bill_status:
+            latestTrackedEntry.bill_status === "billed"
+              ? "unbilled"
+              : latestTrackedEntry.bill_status,
         },
-        newIdempotencyKey(),
-        selectedEmployeeId
+      };
+
+      const res = await sendWithHeldKey(
+        saveKeys,
+        "duplicate-last-entry",
+        { payload, userId: selectedEmployeeId },
+        key => timesheetEntryApi.create(payload, key, selectedEmployeeId)
       );
 
       if (res.status === 200) {

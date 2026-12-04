@@ -218,4 +218,26 @@ describe("FloatingTimer Save under the app's mutation retry", () => {
     expect(sends[2].key).toEqual(expect.any(String));
     expect(sends[2].key).not.toBe(sends[0].key);
   });
+
+  it("sends Save clicked again after a failed save under the failed save's key", async () => {
+    const sends: SaveSend[] = [];
+    // The click and its one automatic retry both fail.
+    api.defaults.adapter = saveRecordingAdapter(2, sends);
+    seedTimer(stoppedTimer());
+    await renderTimer(0);
+
+    vi.setSystemTime(CLICK_TIME);
+    await click(i18n.t("timer.stop"));
+    await click(i18n.t("timeTracking.saveEntry"));
+    await advance(PAST_RETRY_DELAY_MS);
+    expect(sends).toHaveLength(2);
+
+    vi.setSystemTime(CLICK_TIME);
+    await click(i18n.t("timeTracking.saveEntry"));
+    await advance(PAST_RETRY_DELAY_MS);
+
+    expect(sends).toHaveLength(3);
+    expect(sends[2].body).toEqual(sends[0].body);
+    expect(sends[2].key).toBe(sends[0].key);
+  });
 });

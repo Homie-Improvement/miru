@@ -1,4 +1,5 @@
 import {
+  AxiosError,
   AxiosHeaders,
   type AxiosAdapter,
   type InternalAxiosRequestConfig,
@@ -6,6 +7,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import api from "apis/api";
+import { createSaveKeys } from "apis/saveKeys";
 import { createEntriesWithOwnKeys } from "../createEntriesWithOwnKeys";
 
 vi.mock("StyledComponents", () => ({
@@ -42,5 +44,63 @@ describe("createEntriesWithOwnKeys for the copy-week action", () => {
 
     expect(keys).toHaveLength(3);
     expect(new Set(keys).size).toBe(3);
+  });
+
+  it("resends a partly failed batch under each row's first key and stores each row once", async () => {
+    const sends: { key: unknown; body: string }[] = [];
+    const storedBodies = new Map<unknown, string>();
+    let failRowTwo = true;
+    // Commits every new key once, as the server's receipts do, and loses the
+    // answer of the first send of row two.
+    const receiptAdapter: AxiosAdapter = (
+      config: InternalAxiosRequestConfig
+    ) => {
+      const key = AxiosHeaders.from(config.headers).get("Idempotency-Key");
+      const body = String(config.data);
+      sends.push({ key, body });
+      if (!storedBodies.has(key)) storedBodies.set(key, body);
+
+      if (failRowTwo && body.includes('"n":2')) {
+        failRowTwo = false;
+        const response = {
+          config,
+          status: 503,
+          statusText: "",
+          headers: {},
+          data: {},
+        };
+
+        return Promise.reject(
+          new AxiosError(
+            "Service Unavailable",
+            AxiosError.ERR_BAD_RESPONSE,
+            config,
+            null,
+            response
+          )
+        );
+      }
+
+      return Promise.resolve({
+        config,
+        status: 200,
+        statusText: "",
+        headers: {},
+        data: {},
+      });
+    };
+    api.defaults.adapter = receiptAdapter;
+    const saveKeys = createSaveKeys();
+    const rows = [{ n: 1 }, { n: 2 }];
+
+    await expect(
+      createEntriesWithOwnKeys(rows, 4, saveKeys, "copy-week")
+    ).rejects.toThrow();
+    await createEntriesWithOwnKeys(rows, 4, saveKeys, "copy-week");
+
+    expect(sends).toHaveLength(4);
+    expect(sends[2].key).toBe(sends[0].key);
+    expect(sends[3].key).toBe(sends[1].key);
+    expect(storedBodies.size).toBe(2);
   });
 });

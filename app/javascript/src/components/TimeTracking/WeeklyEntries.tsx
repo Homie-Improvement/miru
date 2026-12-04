@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { Briefcase, Warning } from "phosphor-react";
 import { timesheetEntryApi } from "apis/api";
-import { newIdempotencyKey } from "apis/idempotency";
+import { sendWithHeldKey, useSaveKeys } from "apis/saveKeys";
 import { Toastr } from "StyledComponents";
 import { Card, CardContent } from "../ui/card";
 import { Alert, AlertDescription } from "../ui/alert";
@@ -49,6 +49,7 @@ const WeeklyEntries: React.FC<Props> = ({
   selectedEmployeeId,
   parseWeeklyViewData,
 }) => {
+  const saveKeys = useSaveKeys();
   const [client, setClient] = useState(clientName || "");
   const [project, setProject] = useState(projectName || "");
   const [projectSelected, setProjectSelected] = useState(!!projectId);
@@ -115,9 +116,9 @@ const WeeklyEntries: React.FC<Props> = ({
         return;
       }
 
-      const res = await timesheetEntryApi.updateBulk(
-        { ids, project_id: currentProjectId },
-        newIdempotencyKey()
+      const payload = { ids, project_id: currentProjectId };
+      const res = await sendWithHeldKey(saveKeys, "bulk-update", payload, key =>
+        timesheetEntryApi.updateBulk(payload, key)
       );
 
       if (res.status === 200) {

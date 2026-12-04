@@ -16,7 +16,7 @@ import { Badge } from "../../ui/badge";
 import { Separator } from "../../ui/separator";
 import { cn } from "../../../lib/utils";
 import { timesheetEntryApi } from "apis/api";
-import { newIdempotencyKey } from "apis/idempotency";
+import { sendWithHeldKey, useSaveKeys } from "apis/saveKeys";
 
 const WeeklyEntriesCard = ({
   client,
@@ -33,6 +33,7 @@ const WeeklyEntriesCard = ({
   selectedEmployeeId,
   isProjectBillable,
 }: Iprops) => {
+  const saveKeys = useSaveKeys();
   const [selectedInputBox, setSelectedInputBox] = useState<number>(-1);
   const [note, setNote] = useState<string>("");
   const [duration, setDuration] = useState<string>("00:00");
@@ -84,10 +85,11 @@ const WeeklyEntriesCard = ({
         return;
       }
       payload["work_date"] = dayInfo[selectedInputBox]["fullDate"];
-      const res = await timesheetEntryApi.create(
-        payload,
-        newIdempotencyKey(),
-        selectedEmployeeId
+      const res = await sendWithHeldKey(
+        saveKeys,
+        `create:${payload["work_date"]}`,
+        { payload, userId: selectedEmployeeId },
+        key => timesheetEntryApi.create(payload, key, selectedEmployeeId)
       );
       handleUpdateRow(res.data.entry);
       setDataChanged(false);
@@ -124,10 +126,11 @@ const WeeklyEntriesCard = ({
 
         return;
       }
-      const res = await timesheetEntryApi.update(
-        timesheetEntryId,
+      const res = await sendWithHeldKey(
+        saveKeys,
+        `update:${timesheetEntryId}`,
         payload,
-        newIdempotencyKey()
+        key => timesheetEntryApi.update(timesheetEntryId, payload, key)
       );
       const updatedEntry = res.data.entry;
       handleUpdateRow(updatedEntry);
