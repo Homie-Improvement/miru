@@ -192,13 +192,7 @@ module Timekeeping
         unresolved = unresolved_refusal(request)
         return unresolved if unresolved
 
-        entries = lock_entries(request.company_id, request.entry_ids)
-        checkpoint.call(:rows_locked)
-        kept_ids = entries.filter_map { |entry| entry.id if entry.discarded_at.nil? }
-        decision = TimekeepingRules::ReservationDecision.call(
-          current: decision_reservations(request.company_id, kept_ids, request.invoice_id), desired: request.entry_ids,
-          disposition: request.disposition, invoice_status: WIRE_INVOICE_STATUS
-        )
+        entries, decision = locked_decision(request)
         return conflict_refusal(decision[:conflicts]) unless decision[:conflicts].empty?
 
         operation = InvoiceOperation.create!(
@@ -216,6 +210,17 @@ module Timekeeping
       # entry under the path company. The row locks make it wait on a
       # concurrent prepare of the same entries.
       def admit(request, _generation)
+        _entries, decision = locked_decision(request)
+        return conflict_refusal(decision[:conflicts]) unless decision[:conflicts].empty?
+
+        admitted = request.entry_ids.map { |entry_id| { "entry_id" => entry_id, "company_id" => request.company_id } }
+        WriteOutcome.success(200, "entries" => admitted)
+      end
+
+      # Locks the request's entries in id order, then decides the request's
+      # desired set against their reservations. Returns the locked entries and
+      # the decision; discarded entries take no part, so they are not_found.
+      def locked_decision(request)
         entries = lock_entries(request.company_id, request.entry_ids)
         checkpoint.call(:rows_locked)
         kept_ids = entries.filter_map { |entry| entry.id if entry.discarded_at.nil? }
@@ -223,10 +228,7 @@ module Timekeeping
           current: decision_reservations(request.company_id, kept_ids, request.invoice_id), desired: request.entry_ids,
           disposition: request.disposition, invoice_status: WIRE_INVOICE_STATUS
         )
-        return conflict_refusal(decision[:conflicts]) unless decision[:conflicts].empty?
-
-        admitted = request.entry_ids.map { |entry_id| { "entry_id" => entry_id, "company_id" => request.company_id } }
-        WriteOutcome.success(200, "entries" => admitted)
+        [entries, decision]
       end
 
       # The desired entries this invoice already holds only as a retained
