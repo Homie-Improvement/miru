@@ -244,8 +244,8 @@ RSpec.describe RestartVerdict do
       image = "sha256:#{'a' * 64}"
       old_tk = [RestartVerdict::Container.new(id: "tk-old-web", image:)]
       new_tk = [RestartVerdict::Container.new(id: "tk-new-web", image:)]
-      tk_version = { "timekeeping" => { "revision" => "r", "image" => image } }
-      empty_fixed = RestartVerdict::Deployment.new(launcher: "100", containers: [], version: { "monolith" => { "revision" => "r" } })
+      tk_version = { "revision" => "r", "image" => image }
+      empty_fixed = RestartVerdict::Deployment.new(launcher: "100", containers: [], version: { "revision" => "r" })
       restart = RestartVerdict::Restart.new(
         app: :timekeeping, fixed_app: :monolith,
         fixed_before: empty_fixed, fixed_after: empty_fixed,
@@ -257,7 +257,7 @@ RSpec.describe RestartVerdict do
       failures = RestartVerdict.failures(restart)
 
       expect(failures).not_to be_empty
-      expect(failures.join("\n")).to include("monolith")
+      expect(failures).to all(start_with("monolith:"))
     end
   end
 end
