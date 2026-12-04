@@ -58,6 +58,7 @@ en:
     entry_ownership_moving: Time entries are paused for a moment while timesheet data moves. Please try again shortly.
     entry_version_conflict: This entry changed while you were editing it. Please reload and try again.
     entry_write_rejected: This time entry could not be saved. Please check it and try again.
+    matches_earlier_save: This time entry matches an earlier save whose answer was lost, and that save is already stored, so nothing new was saved. To save another entry with the same values, send it again.
     ownership_moving: Billing is paused for a moment while timesheet data moves. Please try again shortly.
     prepare_retryable: These time entries could not be reserved right now. Please try again shortly.
     reconciliation_required: These time entries are settled by an earlier save that does not match this one, so nothing was changed. Please reload the invoice and check it before you save again.

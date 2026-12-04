@@ -30,10 +30,22 @@ module MCP
         end
       end
 
+      IDEMPOTENCY_KEY_HEADER = "HTTP_IDEMPOTENCY_KEY"
+      # A tool's idempotency key comes from the model client's arguments, so
+      # only a plain token of visible ASCII characters is forwarded. Anything
+      # else, such as a value carrying a line break, could smuggle another
+      # header into the request.
+      FORWARDABLE_IDEMPOTENCY_KEY = /\A[\x21-\x7E]{1,255}\z/
+
       class << self
-        def request(method:, path:, authorization:, params: nil, body: nil)
+        # idempotency_key is sent as the request's Idempotency-Key header when
+        # it is a forwardable token, so a tool call re-sent with the same key
+        # is replayed by the app; any other value is dropped and the request
+        # goes out with no key.
+        # :reek:LongParameterList
+        def request(method:, path:, authorization:, params: nil, body: nil, idempotency_key: nil)
           full_path = build_path(path:, params:)
-          request_options = request_headers(authorization:)
+          request_options = request_headers(authorization:, idempotency_key:)
           request_options["miru.event_source"] = "mcp"
           request_options[:input] = JSON.generate(body) if body.present?
 
@@ -60,14 +72,22 @@ module MCP
           end
 
           # Callers cannot add headers: the Host always comes from the configured base URL,
-          # never from the request that triggered the tool call.
-          def request_headers(authorization:)
-            {
+          # never from the request that triggered the tool call. The one header a caller
+          # supplies a value for is Idempotency-Key, and only as a checked token.
+          def request_headers(authorization:, idempotency_key:)
+            headers = {
               "HTTP_AUTHORIZATION" => authorization.to_s,
               "HTTP_ACCEPT" => "application/json",
               "CONTENT_TYPE" => "application/json",
               "HTTP_HOST" => configured_host
             }
+            return headers unless forwardable_idempotency_key?(idempotency_key)
+
+            headers.merge(IDEMPOTENCY_KEY_HEADER => idempotency_key)
+          end
+
+          def forwardable_idempotency_key?(idempotency_key)
+            idempotency_key.is_a?(String) && FORWARDABLE_IDEMPOTENCY_KEY.match?(idempotency_key)
           end
 
           # AppBaseUrl.current is already validated as an absolute URL with a host.

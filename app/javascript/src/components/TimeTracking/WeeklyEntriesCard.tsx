@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 
 import { timesheetEntryApi } from "apis/api";
-import { newIdempotencyKey } from "apis/idempotency";
+import { sendWithHeldKey, useSaveKeys } from "apis/saveKeys";
 import { minFromHHMM, minToHHMM, validateTimesheetEntry } from "helpers";
 import { PencilSimple } from "phosphor-react";
 import { TimeInput } from "../ui/time-input";
@@ -30,6 +30,7 @@ const WeeklyEntriesCard = ({
   selectedEmployeeId,
   isProjectBillable,
 }: Iprops) => {
+  const saveKeys = useSaveKeys();
   const [selectedInputBox, setSelectedInputBox] = useState<number>(-1);
   const [note, setNote] = useState<string>("");
   const [duration, setDuration] = useState<string>("00:00");
@@ -85,10 +86,11 @@ const WeeklyEntriesCard = ({
         return;
       }
       payload["work_date"] = dayInfo[selectedInputBox]["fullDate"];
-      const res = await timesheetEntryApi.create(
-        payload,
-        newIdempotencyKey(),
-        selectedEmployeeId
+      const res = await sendWithHeldKey(
+        saveKeys,
+        `create:${payload["work_date"]}`,
+        { payload, userId: selectedEmployeeId },
+        key => timesheetEntryApi.create(payload, key, selectedEmployeeId)
       );
       if (res.status === 200) {
         setEntryList(prevState => {
@@ -126,10 +128,11 @@ const WeeklyEntriesCard = ({
         return;
       }
 
-      const res = await timesheetEntryApi.update(
-        timesheetEntryId,
+      const res = await sendWithHeldKey(
+        saveKeys,
+        `update:${timesheetEntryId}`,
         payload,
-        newIdempotencyKey()
+        key => timesheetEntryApi.update(timesheetEntryId, payload, key)
       );
       if (res.status === 200) {
         setEntryList(prevState => {

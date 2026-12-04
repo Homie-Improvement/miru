@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 
 import { timesheetEntryApi } from "apis/api";
-import { newIdempotencyKey } from "apis/idempotency";
+import { sendWithHeldKey, useSaveKeys } from "apis/saveKeys";
 import { Toastr } from "StyledComponents";
 
 import WeeklyEntriesCard from "./WeeklyEntriesCard";
@@ -24,6 +24,7 @@ const WeeklyEntries = ({
   setIsWeeklyEditing,
   selectedEmployeeId,
 }: Props) => {
+  const saveKeys = useSaveKeys();
   const [client, setClient] = useState("");
   const [project, setProject] = useState("");
   const [projectSelected, setProjectSelected] = useState(false);
@@ -53,12 +54,9 @@ const WeeklyEntries = ({
   const handleEditEntries = async () => {
     try {
       const ids = getIds();
-      const res = await timesheetEntryApi.updateBulk(
-        {
-          project_id: setProjectId(),
-          ids,
-        },
-        newIdempotencyKey()
+      const payload = { project_id: setProjectId(), ids };
+      const res = await sendWithHeldKey(saveKeys, "bulk-update", payload, key =>
+        timesheetEntryApi.updateBulk(payload, key)
       );
       if (res.status === 200) {
         setEntryList(prevState => {

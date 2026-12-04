@@ -225,8 +225,9 @@ Recommended defaults for agents:
 
 Enforcement note:
 
-- `dry_run` and `idempotency_key` are client-side safety conventions in this release.
+- `dry_run` is a client-side safety convention in this release.
 - Miru server supports both fields for write flows, and idempotency caching is applied when `idempotency_key` is provided.
+- The MCP proxy also sends a tool call's `idempotency_key` to the Miru API as the request's `Idempotency-Key` header when it is 1 to 255 visible ASCII characters; any other value is not sent. A time entry write retried with the same key then replays its first answer instead of writing again.
 
 ## Testing And Verification
 

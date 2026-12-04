@@ -14,9 +14,14 @@ module Timekeeping
   # answer body may describe other users' data and is never passed on.
   #
   # It never retries. A call whose answer was lost may still have committed in
-  # Timekeeping; a resend under the same client Idempotency-Key, or with none
-  # under the same request id, carries the same forwarded key, so Timekeeping
-  # replays its answer instead of writing twice.
+  # Timekeeping; a resend under the same client Idempotency-Key carries the
+  # same forwarded key, so Timekeeping replays its answer instead of writing
+  # twice. A create sent without a key reaches here under the key
+  # Timekeeping::PendingCreateKeys gives it, which a try that did not succeed
+  # keeps for the next try, so its resend under a new request id after a
+  # failed answer is replayed too. Any other write without a key is seeded by its
+  # request id (WriteContext#key_seed), so only a resend under the same
+  # request id is replayed.
   # A committed destroy or bulk delete hides its entries from the lookup before
   # the write, so its resend goes through replay_destroy_entry or
   # replay_bulk_delete, which only ever read the stored answer.
@@ -330,19 +335,11 @@ module Timekeeping
     private
 
       def request_key(context, operation, entry_id = nil)
-        self.class.idempotency_key(request_id: key_seed(context), operation:, entry_id:)
-      end
-
-      # The request's own Idempotency-Key when it sent one, so a client's retry
-      # under a new request id forwards the same key and is replayed; otherwise
-      # the request id. The key is still derived per operation and entry, so
-      # one client key never names two different forwarded writes.
-      def key_seed(context)
-        context.idempotency_key || context.request_id
+        self.class.idempotency_key(request_id: context.key_seed, operation:, entry_id:)
       end
 
       def bulk_key(context, operation, entry_ids)
-        self.class.bulk_idempotency_key(request_id: key_seed(context), operation:, entry_ids:)
+        self.class.bulk_idempotency_key(request_id: context.key_seed, operation:, entry_ids:)
       end
 
       # Returns the answered Hash of a successful call.
