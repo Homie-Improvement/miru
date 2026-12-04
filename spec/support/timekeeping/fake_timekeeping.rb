@@ -124,7 +124,7 @@ module TimekeepingContract
     ENTRY_WRITE_ROUTES = %w[create update destroy bulk_move bulk_delete].freeze
     # The entry routes that honour Idempotency-Replay: only, as
     # Timekeeping::EntryCommand::REPLAY_ROUTES does.
-    REPLAY_ROUTES = %w[destroy bulk_delete].freeze
+    REPLAY_ROUTES = %w[update destroy bulk_delete].freeze
 
     attr_reader :generation, :outbox, :requests
 
@@ -319,7 +319,8 @@ module TimekeepingContract
         # generation has moved.
         evaluated = false
         answer = @receipts.answer(company_scope: company_id, actor: ["user", acting["id"]],
-                                  operation: "#{route} #{params["entry_id"]}", key: headers["Idempotency-Key"], body:) do
+                                  operation: "#{route} #{params["entry_id"]}", key: headers["Idempotency-Key"], body:,
+                                  fingerprint: headers[TimekeepingRules::RequestFingerprint::HEADER]) do
           evaluated = true
           next Wire.error(@entry_contract, "not_found") if replay_only?(route, headers)
           next Wire.error(@entry_contract, "stale_generation") unless generation_current?(headers["Ownership-Generation"])
@@ -341,8 +342,8 @@ module TimekeepingContract
         Response.new(status: answer.status, body: answer.body, headers: { "Idempotency-Replayed" => "true" })
       end
 
-      # A replay-only DELETE or bulk delete is answered only from a stored
-      # receipt; with none it is not_found and nothing is written
+      # A replay-only PATCH, DELETE or bulk delete is answered only from a
+      # stored receipt; with none it is not_found and nothing is written
       # (entry_api.yml rules.replay_only).
       def replay_only?(route, headers)
         REPLAY_ROUTES.include?(route) && headers["Idempotency-Replay"] == "only"

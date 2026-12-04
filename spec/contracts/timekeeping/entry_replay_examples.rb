@@ -2,10 +2,10 @@
 
 require_relative "contract_example_helpers"
 
-# Replay-only deletes (contracts/timekeeping/entry_api.yml rules.replay_only):
-# a DELETE or bulk delete carrying Idempotency-Replay: only is answered from
-# the caller's own stored receipt, read before the generation check, and
-# otherwise answers not_found without discarding anything. Needs the timekeeping_client and
+# Replay-only writes (contracts/timekeeping/entry_api.yml rules.replay_only):
+# a PATCH, DELETE or bulk delete carrying Idempotency-Replay: only is answered
+# from the caller's own stored receipt, read before the generation check, and
+# otherwise answers not_found without changing anything. Needs the timekeeping_client and
 # timekeeping_arrange lets. Kept apart from the idempotency group because the
 # local owner, which also runs that group, does not serve replay-only deletes.
 RSpec.shared_examples "timekeeping entry replay contract" do
@@ -64,6 +64,93 @@ RSpec.shared_examples "timekeeping entry replay contract" do
 
   def replay_bulk_entries
     Array.new(2) { timekeeping_arrange.entry(company: replay_company, user: replay_owner, project: replay_project) }
+  end
+
+  def replay_update_path(entry_id)
+    timekeeping_path(:entry_api, :update, company_id: replay_company, entry_id:)
+  end
+
+  def replay_update(entry_id, token, key:, body:, extra_headers: {})
+    timekeeping_request("PATCH", replay_update_path(entry_id), headers: user_headers(token, key:).merge(extra_headers),
+                                                               body:)
+  end
+
+  # If-Match: replay-only is never a version, so a provider that does not read
+  # Idempotency-Replay on PATCH refuses the call instead of updating
+  # (entry_api.yml rules.replay_only).
+  def replay_only_update(entry_id, token, key:, body:, extra_headers: {})
+    replay_update(entry_id, token, key:, body:,
+                                   extra_headers: extra_headers.merge("Idempotency-Replay" => "only",
+                                                                      "If-Match" => "replay-only"))
+  end
+
+  def replay_update_stored_state(entry_id)
+    replay_stored_state(entry_id).merge(receipts: timekeeping_arrange.stored_receipts(company: replay_company))
+  end
+
+  it "returns the first update's answer for a replay-only PATCH with the same key and body, writing nothing" do
+    entry_id = timekeeping_arrange.entry(company: replay_company, user: replay_owner, project: replay_project)
+    key = new_key
+    body = { "note" => "Billed on first attempt", "bill_status" => "billed" }
+    first = replay_update(entry_id, replay_owner_token, key:, body:)
+    after_first = replay_update_stored_state(entry_id)
+
+    replay = replay_only_update(entry_id, replay_owner_token, key:, body:)
+
+    expect(first.status).to eq(200)
+    expect([replay.status, replay.body]).to eq([first.status, first.body])
+    expect(replay_update_stored_state(entry_id)).to eq(after_first)
+  end
+
+  it "answers a replay-only PATCH with no stored answer as not_found and keeps the entry as it was" do
+    entry_id = timekeeping_arrange.entry(company: replay_company, user: replay_owner, project: replay_project)
+    seeded = replay_update_stored_state(entry_id)
+
+    response = replay_only_update(entry_id, replay_owner_token, key: new_key, body: { "note" => "Never written" })
+
+    expect([response.status, response.body]).to eq([replay_not_found.fetch("status"), replay_not_found.fetch("body")])
+    expect(replay_update_stored_state(entry_id)).to eq(seeded)
+  end
+
+  it "replays a stored update answer for a replay-only PATCH naming the same fingerprint over another body" do
+    entry_id = timekeeping_arrange.entry(company: replay_company, user: replay_owner, project: replay_project)
+    key = new_key
+    named = { TimekeepingRules::RequestFingerprint::HEADER => TimekeepingRules::RequestFingerprint.digest("first") }
+    first = replay_update(entry_id, replay_owner_token, key:, extra_headers: named,
+                                                          body: { "note" => "First", "source" => "manual",
+                                                                  "source_metadata" => {} })
+    after_first = replay_update_stored_state(entry_id)
+
+    replay = replay_only_update(entry_id, replay_owner_token, key:, extra_headers: named, body: { "note" => "First" })
+
+    expect(first.status).to eq(200)
+    expect([replay.status, replay.body]).to eq([first.status, first.body])
+    expect(replay_update_stored_state(entry_id)).to eq(after_first)
+  end
+
+  it "refuses a replay-only PATCH with another fingerprint and body under a committed key as key reused" do
+    entry_id = timekeeping_arrange.entry(company: replay_company, user: replay_owner, project: replay_project)
+    key = new_key
+    replay_update(entry_id, replay_owner_token, key:, body: { "note" => "First" })
+    after_first = replay_update_stored_state(entry_id)
+
+    response = replay_only_update(entry_id, replay_owner_token, key:, body: { "note" => "Other" })
+
+    key_reused = timekeeping_contract_error(:idempotency, "key_reused")
+    expect([response.status, response.body]).to eq([key_reused.fetch("status"), key_reused.fetch("body")])
+    expect(replay_update_stored_state(entry_id)).to eq(after_first)
+  end
+
+  it "refuses a PATCH whose If-Match is replay-only, without the replay header, as version_conflict" do
+    entry_id = timekeeping_arrange.entry(company: replay_company, user: replay_owner, project: replay_project)
+    seeded = replay_update_stored_state(entry_id)
+
+    response = replay_update(entry_id, replay_owner_token, key: new_key, body: { "note" => "Never written" },
+                                                           extra_headers: { "If-Match" => "replay-only" })
+
+    conflict = timekeeping_contract_error(:entry_api, "version_conflict")
+    expect([response.status, response.body]).to eq([conflict.fetch("status"), conflict.fetch("body")])
+    expect(replay_update_stored_state(entry_id)).to eq(seeded)
   end
 
   it "returns the first bulk delete's answer for a replay-only bulk delete with the same key and ids, writing nothing" do

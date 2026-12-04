@@ -26,6 +26,48 @@ RSpec.describe TimekeepingContract::FakeTimekeeping do
   describe "the replay-only delete contract" do
     it_behaves_like "timekeeping entry replay contract"
   end
+
+  context "more tests 4" do
+    include TimekeepingContractExampleHelpers
+
+    it "answers a replay-only PATCH from another actor or another company under a committed update's key as not_found and changes nothing" do
+      company = timekeeping_arrange.company
+      project = timekeeping_arrange.project(company:)
+      owner = timekeeping_arrange.user(company:, role: "owner")
+      entry_id = timekeeping_arrange.entry(company:, user: owner, project:)
+      key = new_key
+      body = { "note" => "Billed by the owner", "bill_status" => "billed" }
+      update_path = ->(path_company) { timekeeping_path(:entry_api, :update, company_id: path_company, entry_id:) }
+      replay_only = { "Idempotency-Replay" => "only", "If-Match" => "replay-only" }
+
+      first = timekeeping_request("PATCH", update_path.call(company),
+                                  headers: user_headers(timekeeping_arrange.token_for(owner), key:), body:)
+      expect(first.status).to eq(200)
+      after_first = { entry: timekeeping_arrange.stored_entry(entry_id), outbox_size: timekeeping_arrange.outbox_size }
+      not_found = timekeeping_contract_error(:entry_api, "not_found")
+
+      # A receipt is scoped to the company, acting user, entry and key, so another user of the same
+      # company who sends the same key and body gets no stored answer and no write.
+      colleague = timekeeping_arrange.user(company:, role: "owner")
+      colleague_replay = timekeeping_request(
+        "PATCH", update_path.call(company),
+        headers: user_headers(timekeeping_arrange.token_for(colleague), key:).merge(replay_only), body:
+      )
+      expect([colleague_replay.status, colleague_replay.body]).to eq([not_found.fetch("status"), not_found.fetch("body")])
+
+      other_company = timekeeping_arrange.company
+      outsider = timekeeping_arrange.user(company: other_company, role: "owner")
+      outsider_replay = timekeeping_request(
+        "PATCH", update_path.call(other_company),
+        headers: user_headers(timekeeping_arrange.token_for(outsider), key:).merge(replay_only), body:
+      )
+      expect([outsider_replay.status, outsider_replay.body]).to eq([not_found.fetch("status"), not_found.fetch("body")])
+      expect(outsider_replay.body.to_s).not_to include("Billed by the owner")
+
+      expect({ entry: timekeeping_arrange.stored_entry(entry_id), outbox_size: timekeeping_arrange.outbox_size })
+        .to eq(after_first)
+    end
+  end
 end
 
 RSpec.describe TimekeepingContract::FakeTimekeeping, "in token mode" do
