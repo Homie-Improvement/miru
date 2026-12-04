@@ -13,11 +13,11 @@ require_relative "../../../../spec/support/timekeeping/contract"
 RSpec.describe "Shared reservation request helpers: route list" do
   include_context "timekeeping entry writes"
 
-  it "reservation_routes lists the five contract routes in contract order, each once" do
+  it "reservation_routes lists the six contract routes in contract order, each once" do
     routes = reservation_routes
 
     expect(routes).to eq(TimekeepingContract.load(:reservations).fetch("routes").keys)
-    expect(routes).to eq(%w[prepare commit abort mark_billed detach_entries])
+    expect(routes).to eq(%w[prepare commit abort admit mark_billed detach_entries])
     expect(routes.uniq.size).to eq(routes.size)
   end
 

@@ -36,6 +36,11 @@ module Timekeeping
   #    version + 1, one audit row and, under the outbox lock, one snapshot.
   # 6. Store the operation state, and for commit and abort the receipt.
   #
+  # An admit checks the entries a sent invoice gains and writes nothing. It is
+  # checked against the invoice's owner as a prepare is, skips steps 1 and 3
+  # (it has no operation_id and nothing stored to replay), is refused as
+  # stale_generation while fenced, and stops after step 4.
+  #
   # checkpoint is called with the name of each step as it finishes, so a spec
   # can hold a transaction at a known point or fail it after a given write.
   class ReservationOperations
@@ -56,14 +61,19 @@ module Timekeeping
     ABORTED = "aborted"
 
     # One request, its values already checked by the caller: company_id and
-    # invoice_id are Integers, operation_id is a UUID string, actor_name is
-    # the verified service name, disposition is "active" or "retained" and
-    # entry_ids are Integers (both used by prepare only), and generation is
-    # the body's value as sent. route is :prepare, :commit or :abort.
+    # invoice_id are Integers, operation_id is a UUID string (nil for admit),
+    # actor_name is the verified service name, disposition is "active" or
+    # "retained" and entry_ids are Integers (both used by prepare and admit
+    # only; admit's disposition is always "active"), and generation is the
+    # body's value as sent. route is :prepare, :commit, :abort or :admit.
     Request = Data.define(:route, :company_id, :actor_name, :invoice_id, :operation_id, :generation, :disposition,
                           :entry_ids)
 
-    ROUTES = { prepare: :prepare, commit: :commit, abort: :abort_operation }.freeze
+    ROUTES = { prepare: :prepare, commit: :commit, abort: :abort_operation, admit: :admit }.freeze
+    # The routes that only check and store nothing. They carry no
+    # operation_id, so they take no operation key and have no stored answer to
+    # replay.
+    UNKEYED_ROUTES = %i[admit].freeze
     # The only routes applied during a handoff's settle step: they finish
     # operations already registered, and never start new ones.
     SETTLING_ROUTES = %i[commit abort].freeze
@@ -77,7 +87,7 @@ module Timekeeping
 
     # The routes that name an invoice before any operation for it is stored.
     # Commit and abort act only on an operation the path company prepared.
-    OWNER_CHECKED_ROUTES = %i[prepare].freeze
+    OWNER_CHECKED_ROUTES = %i[prepare admit].freeze
 
     # invoice_owned answers call(company_id:, invoice_id:) with whether the
     # invoice is the company's, raising ReferenceClient::Unavailable when that
@@ -124,13 +134,13 @@ module Timekeeping
       end
 
       def run(request)
-        WriteSteps.lock_key(request.company_id, ACTOR_TYPE, request.actor_name, request.operation_id)
-        WriteSteps.lock_key(request.company_id, INVOICE_LOCK, request.invoice_id)
+        keyed = !UNKEYED_ROUTES.include?(request.route)
+        lock_operation(request) if keyed
         admission = Admission.locked_state
         refusal = settling_refusal(request, admission)
         return refusal if refusal
 
-        stored = stored_answer(request)
+        stored = keyed && stored_answer(request)
         checkpoint.call(:operation_checked)
         return stored if stored
 
@@ -141,6 +151,11 @@ module Timekeeping
         return WriteOutcome.refusal(:stale_generation) unless WriteSteps.generation_matches?(request.generation, generation)
 
         send(ROUTES.fetch(request.route), request, generation)
+      end
+
+      def lock_operation(request)
+        WriteSteps.lock_key(request.company_id, ACTOR_TYPE, request.actor_name, request.operation_id)
+        WriteSteps.lock_key(request.company_id, INVOICE_LOCK, request.invoice_id)
       end
 
       # nil while admitted, or for a fenced request the settle step still
@@ -194,6 +209,24 @@ module Timekeeping
         reserve_provisionally(operation, decision[:reserve] + retained_by_this(operation, request.entry_ids))
         record_locked_flips(request, entries, generation)
         prepare_answer(operation)
+      end
+
+      # Prepare's entry locks and decision, without its writes, for the
+      # entries a sent invoice gains: answers the conflicts, or each requested
+      # entry under the path company. The row locks make it wait on a
+      # concurrent prepare of the same entries.
+      def admit(request, _generation)
+        entries = lock_entries(request.company_id, request.entry_ids)
+        checkpoint.call(:rows_locked)
+        kept_ids = entries.filter_map { |entry| entry.id if entry.discarded_at.nil? }
+        decision = TimekeepingRules::ReservationDecision.call(
+          current: decision_reservations(request.company_id, kept_ids, request.invoice_id), desired: request.entry_ids,
+          disposition: request.disposition, invoice_status: WIRE_INVOICE_STATUS
+        )
+        return conflict_refusal(decision[:conflicts]) unless decision[:conflicts].empty?
+
+        admitted = request.entry_ids.map { |entry_id| { "entry_id" => entry_id, "company_id" => request.company_id } }
+        WriteOutcome.success(200, "entries" => admitted)
       end
 
       # The desired entries this invoice already holds only as a retained
