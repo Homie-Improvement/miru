@@ -8,14 +8,15 @@ module MCP
           private
 
             # :reek:LongParameterList
-            def proxy_request(method:, path:, server_context:, params: nil, body: nil, idempotency_key: nil)
+            # write_options carries the idempotency_key of a write; reads send none.
+            def proxy_request(method:, path:, server_context:, params: nil, body: nil, **write_options)
               MCP::Miru::ApiProxy.request(
                 method: method,
                 path: path,
                 params: params,
                 body: body,
                 authorization: authorization_from(server_context),
-                idempotency_key: idempotency_key
+                **write_options
               )
             end
 
