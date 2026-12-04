@@ -65,7 +65,11 @@ RSpec.describe "Characterization: entry lookups and PDF totals", type: :model, c
         InvoiceLineItem.find(line.id).send(:associated_timesheet_entry_ids)
       end
 
-      service = GenerateInvoice::NewLineItemsService.new(first[:client], {})
+      # In the timekeeping state the picker reads the owner with a token for
+      # the acting user, which needs an owner or admin of the company.
+      create(:employment, company: first[:company], user: first[:user])
+      first[:user].add_role :admin, first[:company]
+      service = GenerateInvoice::NewLineItemsService.new(first[:client], {}, acting_user: first[:user])
       x2_ids_for_first = TimesheetEntry.where(id: service.send(:filtered_ids), project_id: first[:project].id).ids
 
       expect(x1_ids).to match_array(x2_ids_for_first)

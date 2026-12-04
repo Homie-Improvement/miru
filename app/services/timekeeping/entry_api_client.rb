@@ -38,17 +38,16 @@ module Timekeeping
     # token, which Timekeeping refuses for writes; with it off, it is the
     # default write token.
     def list_entries(company_id:, user_id:, from:, to:, acting_user_id: user_id)
-      raise Error, "#{BASE_URL_ENV} is not set" if @base_url.blank?
+      fetch_list(company_id:, acting_user_id:,
+                 query: { user_id:, from: from.to_date.iso8601, to: to.to_date.iso8601 })
+    end
 
-      company = Company.find(company_id)
-      token = UserToken.mint(user: company.users.find(acting_user_id), company:, purpose: token_purpose)
-      response = get(list_uri(company_id:, user_id:, from:, to:), token)
-      raise Error, "Timekeeping entry list answered #{response.code}" unless response.is_a?(Net::HTTPOK)
-
-      JSON.parse(response.body).fetch("entries")
-    rescue SystemCallError, IOError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError, Net::ProtocolError,
-           JSON::ParserError, KeyError => error
-      raise Error, "Timekeeping entry list failed: #{error.class}"
+    # Returns every entry Hash the acting user may see in the company, in one
+    # request with no filters. One answer is one consistent read: separate
+    # per-project reads could show an entry moved between projects twice, or
+    # not at all. The caller narrows the rows to the projects it needs.
+    def list_company_entries(company_id:, acting_user_id:)
+      fetch_list(company_id:, acting_user_id:, query: {})
     end
 
     # Returns the entry Hash of the show route, read for the acting user with
@@ -90,9 +89,23 @@ module Timekeeping
         ENV[READ_TOKENS_ENV] == "true" ? :read : :write
       end
 
-      def list_uri(company_id:, user_id:, from:, to:)
+      def fetch_list(company_id:, acting_user_id:, query:)
+        raise Error, "#{BASE_URL_ENV} is not set" if @base_url.blank?
+
+        company = Company.find(company_id)
+        token = UserToken.mint(user: company.users.find(acting_user_id), company:, purpose: token_purpose)
+        response = get(list_uri(company_id:, query:), token)
+        raise Error, "Timekeeping entry list answered #{response.code}" unless response.is_a?(Net::HTTPOK)
+
+        JSON.parse(response.body).fetch("entries")
+      rescue SystemCallError, IOError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError, Net::ProtocolError,
+             JSON::ParserError, KeyError => error
+        raise Error, "Timekeeping entry list failed: #{error.class}"
+      end
+
+      def list_uri(company_id:, query:)
         uri = URI.join(@base_url, format(INDEX_PATH, company_id:))
-        uri.query = URI.encode_www_form(user_id:, from: from.to_date.iso8601, to: to.to_date.iso8601)
+        uri.query = URI.encode_www_form(query) unless query.empty?
         uri
       end
 
