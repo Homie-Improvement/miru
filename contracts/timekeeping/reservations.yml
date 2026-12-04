@@ -22,6 +22,15 @@ routes:
     path: /v1/companies/{company_id}/reservations/abort
     request_fields: [invoice_id, operation_id, generation]
     response_fields: [dropped]
+  # The prepare check for the entries a sent invoice gains. It stores
+  # nothing, so it carries no operation_id and a retry needs no key; the
+  # caller's grant is the prepare operation's.
+  admit:
+    method: POST
+    path: /v1/companies/{company_id}/reservations/admit
+    request_fields: [invoice_id, generation, entries]
+    response_fields: [entries]
+    response_entry_fields: [entry_id, company_id]
   mark_billed:
     method: POST
     path: /v1/companies/{company_id}/invoices/{invoice_id}/mark-billed
@@ -49,6 +58,7 @@ rules:
   abort_scope: Abort drops only this operation's provisional reservations.
   company_mismatch: An entry outside the path company is a not_found conflict; any other foreign id answers not_found.
   stale_generation: A stale generation answers stale_generation and changes nothing.
+  admit_writes_nothing: Admit applies prepare's conflict rules to its entries and stores no reservation, operation or receipt.
 
 errors:
   conflict:
@@ -73,7 +83,7 @@ errors:
   forbidden:
     status: 403
     body: { reason: forbidden }
-  # prepare, mark_billed and detach_entries: the monolith could not say
+  # prepare, admit, mark_billed and detach_entries: the monolith could not say
   # whether the requesting company owns the invoice or the agent, so nothing
   # is stored and the caller may retry.
   reference_unavailable:

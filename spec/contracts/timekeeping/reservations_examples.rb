@@ -2,7 +2,7 @@
 
 require_relative "contract_example_helpers"
 
-# Prepare, commit and abort, with the mark-billed and detach-entries service
+# Prepare, commit, abort and admit, with the mark-billed and detach-entries service
 # commands (contracts/timekeeping/reservations.yml), including every section
 # 9.3 failure-table row of docs/architecture/timekeeping-soa.md marked
 # "Contract" that describes Timekeeping. Needs the timekeeping_client and
@@ -32,6 +32,12 @@ RSpec.shared_examples "timekeeping reservations contract" do
     body = { "invoice_id" => invoice_id, "operation_id" => operation_id, "disposition" => disposition, "entries" => entries }
     body["generation"] = generation if generation
     reservation_command(:prepare, company, credential, body)
+  end
+
+  def admit(invoice_id, entries, credential: service, generation: nil)
+    body = { "invoice_id" => invoice_id, "entries" => entries }
+    body["generation"] = generation if generation
+    reservation_command(:admit, company, credential, body)
   end
 
   def finish(route, invoice_id, operation_id, credential: service)
@@ -156,6 +162,82 @@ RSpec.shared_examples "timekeeping reservations contract" do
       expect(replay.body.fetch("state")).to eq("aborted")
       expect(timekeeping_arrange.reservations_for(y)).to eq([])
       expect(timekeeping_arrange.entry_locked(y)).to be(false)
+    end
+  end
+
+  describe "admit checks a sent invoice's new entries and stores nothing" do
+    # Everything admit must leave as it found it: each entry's locked flag and
+    # reservations, the outbox and the company's receipts.
+    def stored_state(*entry_ids)
+      [reservation_state(*entry_ids), timekeeping_arrange.outbox_size, timekeeping_arrange.stored_receipts(company:)]
+    end
+
+    it "admits a free entry of the path company and names that company for it" do
+      before = stored_state(x, y)
+
+      response = admit(invoice_a, [x, y])
+
+      expect(response.status).to eq(200)
+      expect(response.body).to eq(
+        "entries" => [{ "entry_id" => x, "company_id" => company }, { "entry_id" => y, "company_id" => company }]
+      )
+      expect(stored_state(x, y)).to eq(before)
+    end
+
+    it "answers an entry another invoice holds committed as an on_another_invoice conflict" do
+      commit_invoice(invoice_a, [x])
+      before = stored_state(x, y)
+
+      response = admit(invoice_b, [y, x])
+
+      expect(response.status).to eq(409)
+      expect(response.body).to eq("reason" => conflict_error.fetch("reason"), "conflicts" => [{ "entry_id" => x, "reason" => "on_another_invoice" }])
+      expect(stored_state(x, y)).to eq(before)
+    end
+
+    it "answers an entry of another company, or a missing one, as a not_found conflict" do
+      before = stored_state(x, foreign_entry)
+
+      response = admit(invoice_a, [x, foreign_entry, TimekeepingContractExampleHelpers::MISSING_ID])
+
+      expect(response.status).to eq(409)
+      expect(response.body.fetch("conflicts")).to eq(
+        [{ "entry_id" => foreign_entry, "reason" => "not_found" },
+         { "entry_id" => TimekeepingContractExampleHelpers::MISSING_ID, "reason" => "not_found" }]
+      )
+      expect(stored_state(x, foreign_entry)).to eq(before)
+    end
+
+    it "answers a stale generation with stale_generation and changes nothing" do
+      before = stored_state(x)
+
+      response = admit(invoice_a, [x], generation: timekeeping_arrange.current_generation - 1)
+
+      expect(response.status).to eq(409)
+      expect(response.body).to eq(timekeeping_contract_error(:reservations, "stale_generation").fetch("body"))
+      expect(stored_state(x)).to eq(before)
+    end
+
+    it "gives the same answer when sent twice and stores no operation that would hold back a prepare" do
+      before = stored_state(x)
+
+      first = admit(invoice_a, [x])
+      second = admit(invoice_a, [x])
+
+      expect([second.status, second.body]).to eq([first.status, first.body])
+      expect(first.status).to eq(200)
+      expect(stored_state(x)).to eq(before)
+      # A stored prepared operation for the invoice would answer unresolved_operation here.
+      expect(prepare(invoice_a, [x]).status).to eq(200)
+    end
+
+    it "is allowed for a service granted only the prepare operation" do
+      prepare_only = timekeeping_arrange.service_identity(company:, name: "invoice-boundary", operations: ["prepare"])
+
+      response = admit(invoice_a, [x], credential: prepare_only)
+
+      expect(response.status).to eq(200)
+      expect(response.body).to eq("entries" => [{ "entry_id" => x, "company_id" => company }])
     end
   end
 
@@ -348,6 +430,7 @@ RSpec.shared_examples "timekeeping reservations contract" do
       operation_id = new_key
       case route
       when "prepare" then prepare(invoice_a, [x], operation_id:, credential:)
+      when "admit" then admit(invoice_a, [x], credential:)
       when "commit", "abort" then finish(route, invoice_a, operation_id, credential:)
       when "mark_billed" then reservation_command(:mark_billed, company, credential, { "operation_id" => operation_id }, invoice_id: invoice_a)
       when "detach_entries" then reservation_command(:detach_entries, company, credential, { "operation_id" => operation_id }, agent_id: 77)
