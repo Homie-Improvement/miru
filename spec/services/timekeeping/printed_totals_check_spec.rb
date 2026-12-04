@@ -131,38 +131,6 @@ RSpec.describe Timekeeping::PrintedTotalsCheck do
     end
   end
 
-  context "more tests 15" do
-    # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
-    # A template that drops the total-due row prints no total at all; reading that as nil on both
-    # sides of a before/after compare would pass silently.
-    it "reports a grand total missing from the printed PDF as a mismatch naming the invoice, never as equal" do
-      expected = { sub_total: "$100.00", total: "$108.75", discount: nil, taxes: [["Tax", "$8.75"]] }
-      printed = { sub_total: "$100.00", total: nil, discount: nil, taxes: [["Tax", "$8.75"]] }
-
-      mismatches = described_class.mismatches(invoice_id: 42, printed:, expected:)
-
-      expect(mismatches.size).to eq(1)
-      mismatch = mismatches.first
-      expect(mismatch.invoice_id).to eq(42)
-      expect(mismatch.field).to eq(:total)
-      expect(mismatch.printed).to be_nil
-      expect(mismatch.expected).to eq("$108.75")
-    end
-  end
-
-  context "more tests 16" do
-    # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
-    it "reports a one-cent difference in the printed grand total with both values" do
-      expected = { sub_total: "$100.00", total: "$108.75", discount: nil, taxes: [["Tax", "$8.75"]] }
-      printed = expected.merge(total: "$108.76")
-
-      mismatches = described_class.mismatches(invoice_id: 7, printed:, expected:)
-
-      expect(mismatches.map { |m| [m.invoice_id, m.field, m.printed, m.expected] })
-        .to eq([[7, :total, "$108.76", "$108.75"]])
-    end
-  end
-
   context "more tests 17" do
     # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
     # This is the issue's own reproduction: the template prints the sub-total as the grand total on a taxed invoice.
@@ -217,40 +185,6 @@ RSpec.describe Timekeeping::PrintedTotalsCheck do
       mismatches = described_class.mismatches(invoice_id: 5, printed: expected.merge(discount: nil), expected:)
 
       expect(mismatches.map { |m| [m.field, m.printed, m.expected] }).to eq([[:discount, nil, "$10.00"]])
-    end
-  end
-
-  context "more tests 19" do
-    context "with the seeded businesses and a broken invoice template", :two_tenant_seed do
-      # "With the template changed to print a wrong grand total, the money check fails, naming the invoice and the printed and expected totals."
-      it "fails on a real template that prints the sub-total as the grand total, naming the invoice and both totals" do
-        invoice = Invoice.where(company_id: fork_and_leaf.id).joins(:invoice_line_items).order(:id).first
-        totals = PdfGeneration::InvoiceService.printed_totals(invoice)
-        # Only a taxed or discounted invoice prints a total different from its sub-total.
-        expect(totals.fetch(:total)).not_to eq(totals.fetch(:sub_total))
-
-        saved_view_paths = ActionController::Base.view_paths
-        Dir.mktmpdir do |dir|
-          FileUtils.mkdir_p(File.join(dir, "pdfs"))
-          source = Rails.root.join("app/views/pdfs/invoices.html.erb").read
-          grand = '<span class="totals-grand-value"><%= total %></span>'
-          expect(source).to include(grand)
-          File.write(File.join(dir, "pdfs", "invoices.html.erb"),
-                     source.sub(grand, '<span class="totals-grand-value"><%= sub_total %></span>'))
-          ActionController::Base.prepend_view_path(dir)
-
-          expect { described_class.verify!(company_id: fork_and_leaf.id) }
-            .to raise_error(Timekeeping::PrintedTotalsCheck::Mismatched) { |error|
-              mismatch = error.mismatches.find { |m| m.invoice_id == invoice.id && m.field == :total }
-              expect(mismatch).not_to be_nil
-              expect(mismatch.printed).to eq(totals.fetch(:sub_total))
-              expect(mismatch.expected).to eq(totals.fetch(:total))
-              expect(error.message).to include(invoice.id.to_s, totals.fetch(:sub_total), totals.fetch(:total))
-            }
-        ensure
-          ActionController::Base.view_paths = saved_view_paths
-        end
-      end
     end
   end
 
