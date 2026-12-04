@@ -617,6 +617,32 @@ RSpec.describe TimekeepingDemo::RuntimePlan do
     build.call({}).each { |spec| expect(spec.env.keys & described_class::PDF_BROWSER_KEYS).to eq([]) }
   end
 
+  it "passes the caller's web server process and thread counts to every monolith process and to no Timekeeping process" do
+    web_server_env = { "WEB_CONCURRENCY" => "2", "RAILS_MAX_THREADS" => "5" }
+    build = lambda do |extra|
+      described_class.build(
+        root: Rails.root.to_s,
+        procfile: File.read(Rails.root.join("Procfile.timekeeping")),
+        caller_env: {
+          "PATH" => ENV.fetch("PATH", "/usr/bin"),
+          "DB_USER" => "monolith_user",
+          "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_user@127.0.0.1:5432/timekeeping_development"
+        }.merge(extra),
+        credentials: TimekeepingDemo::Credentials.generate,
+        ports: { monolith: 3000, timekeeping: 3100 },
+        images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
+      )
+    end
+
+    plan = build.call(web_server_env)
+    monolith, timekeeping = (plan.prepares + plan.processes).partition { |spec| spec.app == :monolith }
+    expect(monolith).not_to be_empty
+    expect(timekeeping).not_to be_empty
+    monolith.each { |spec| expect(spec.env).to include(web_server_env) }
+    timekeeping.each { |spec| expect(spec.env.keys & web_server_env.keys).to eq([]) }
+    build.call({}).processes.each { |spec| expect(spec.env.keys & web_server_env.keys).to eq([]) }
+  end
+
   it "keeps a caller environment holding both credentials and test hooks from crossing between the applications" do
     procfile = Rails.root.join("Procfile.timekeeping").read
     credentials = TimekeepingDemo::Credentials.generate

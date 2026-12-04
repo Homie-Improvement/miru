@@ -49,6 +49,10 @@ module TimekeepingDemo
     # start fails a send or download with a 500. The browser path keys are not
     # passed: they name host paths, and the monolith image ships its own Chrome.
     PDF_BROWSER_KEYS = %w[CI FERRUM_PROCESS_TIMEOUT].freeze
+    # The monolith web server's process and thread counts
+    # (config/puma_timekeeping_demo.rb), so a caller can run the demo monolith
+    # at the settings render.yaml ships. Timekeeping never reads them.
+    WEB_SERVER_KEYS = %w[WEB_CONCURRENCY RAILS_MAX_THREADS].freeze
 
     # directory: relative to the checkout root.
     # copied: caller keys passed on only when the caller sets them.
@@ -70,7 +74,7 @@ module TimekeepingDemo
     APPLICATIONS = {
       monolith: {
         directory: ".",
-        copied: ["DB_HOST", "DB_POOL", *PDF_BROWSER_KEYS],
+        copied: ["DB_HOST", "DB_POOL", *PDF_BROWSER_KEYS, *WEB_SERVER_KEYS],
         always_set: [MONOLITH_DATABASE_URL, MONOLITH_DATABASE_USER, "DB_PASS"],
         blanked: [TIMEKEEPING_DATABASE_URL, *LIBPQ_BLANKED_KEYS],
         no_service_files: LIBPQ_SERVICE_FILE_KEYS,

@@ -16,3 +16,21 @@ environment ENV.fetch("RAILS_ENV", "development")
 
 # A pid file of its own, so a regular development server never blocks this one.
 pidfile "tmp/pids/timekeeping-demo-monolith.pid"
+
+# Several worker processes, as config/puma.rb runs them, so the demo can run
+# the monolith at the process count render.yaml ships (WEB_CONCURRENCY).
+workers_count = ENV.fetch("WEB_CONCURRENCY", 1).to_i
+if workers_count > 1
+  workers workers_count
+  preload_app!
+
+  before_fork do
+    # Each worker opens its own connections; one inherited from the parent
+    # would be shared across processes.
+    ActiveRecord::Base.connection_pool.disconnect! if defined?(ActiveRecord)
+  end
+
+  on_worker_boot do
+    ActiveRecord::Base.establish_connection if defined?(ActiveRecord)
+  end
+end

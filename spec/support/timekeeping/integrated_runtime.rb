@@ -493,7 +493,11 @@ RSpec.configure do |config|
     # :independent_launchers starts one launcher per application
     # (spec/support/timekeeping/integrated_runtime_independent.rb).
     runtime_class = example.metadata[:independent_launchers] ? IndependentRuntime : IntegratedRuntime
-    @integrated_runtime = runtime_class.start(root: Rails.root.to_s, env: ENV.to_h, owner_state:)
+    # :monolith_env sets keys for this example's launch only, such as the web
+    # server settings TimekeepingDemo::RuntimePlan::WEB_SERVER_KEYS forwards to
+    # the monolith.
+    runtime_env = ENV.to_h.merge(example.metadata.fetch(:monolith_env, {}))
+    @integrated_runtime = runtime_class.start(root: Rails.root.to_s, env: runtime_env, owner_state:)
     example.metadata[:integrated_runtime_resets_allowed] = true
   end
 
