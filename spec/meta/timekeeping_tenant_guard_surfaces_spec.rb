@@ -350,6 +350,8 @@ RSpec.describe "Timekeeping tenant guard surfaces and cases" do
         %i[reservations abort operation_id] => body_operation,
         %i[reservations abort idempotency_key] => body_operation,
         %i[reservations mark_billed invoice_id] => [:path, 5],
+        %i[reservations admit invoice_id] => [:body, "invoice_id"],
+        %i[reservations admit entry_id] => [:body, "entries", 0],
         %i[entry_snapshots deliver entry_id] => [:body, "snapshots", 1, "entry", "id"]
       }
     end

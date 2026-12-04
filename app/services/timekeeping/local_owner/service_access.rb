@@ -12,10 +12,13 @@ module Timekeeping
     # missing id, so a caller cannot tell whether another company exists.
     module ServiceAccess
       # The operation each route runs, as a signed service token spells it.
+      # Admit is prepare's check with no write, so the prepare grant covers it
+      # and no new name joins the background allowlist.
       ROUTE_OPERATIONS = {
         prepare: "reservations.prepare",
         commit: "reservations.commit",
         abort: "reservations.abort",
+        admit: "reservations.prepare",
         mark_billed: "invoices.mark_billed",
         detach_entries: ServiceToken::DETACH_ENTRIES
       }.freeze

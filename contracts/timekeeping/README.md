@@ -3,7 +3,7 @@
 These files are the single written form of the three Timekeeping contracts that `docs/architecture/timekeeping-soa.md` section 12.3 fixes before any lane builds against them:
 
 - `entry_api.yml`: the user-delegated entry API (section 5.2).
-- `reservations.yml`: prepare, commit and abort, the `mark-billed` and `detach-entries` service commands, and the save-reconciliation table for a replayed invoice save (sections 5.3, 7.2, 9.2 and 9.3).
+- `reservations.yml`: prepare, commit and abort, the read-only admit check for entries a sent invoice gains, the `mark-billed` and `detach-entries` service commands, and the save-reconciliation table for a replayed invoice save (sections 5.3, 7.2, 9.2 and 9.3).
 - `entry_snapshots.yml`: the entry snapshot event the relay delivers to the projection endpoint (section 5.4).
 - `idempotency.yml`: the idempotency rules shared by all three (section 5.1).
 - `reference.yml`: the company reference read the monolith serves to Timekeeping's background writes (section 3.4). `spec/requests/internal/v1/companies/references_spec.rb` checks the monolith's endpoint against it.

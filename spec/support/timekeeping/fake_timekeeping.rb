@@ -72,9 +72,15 @@ module TimekeepingContract
       "prepare" => "reservations.prepare",
       "commit" => "reservations.commit",
       "abort" => "reservations.abort",
+      "admit" => "reservations.prepare",
       "mark_billed" => "invoices.mark_billed",
       "detach_entries" => "agents.detach_entries"
     }.freeze
+
+    # The route whose grant a route takes, for a service arranged with route
+    # names as its operations. Admit runs prepare's check and stores nothing,
+    # so a service that may prepare may admit.
+    SERVICE_ROUTE_GRANTS = { "admit" => "prepare" }.freeze
 
     def self.first_match(table, facts)
       table.find { |condition, _result| condition.call(facts) }.last
@@ -111,6 +117,9 @@ module TimekeepingContract
       refused_invoice_receipt: false,
       # The section 7.2 prepare decision table the fake answers from.
       prepare_table: ReservationRules::PREPARE_TABLE,
+      # The same table as admit reads it, kept apart so the mutation spec can
+      # break admit's check without breaking prepare's.
+      admit_table: ReservationRules::PREPARE_TABLE,
       snapshot_entry: ->(entry, credentials:) { entry },
       # Whether an entry write carries a credential Timekeeping holds anywhere
       # in its body. Such a write is refused, so the snapshot it would publish
@@ -651,6 +660,7 @@ module TimekeepingContract
         case route
         when "prepare" then prepare(company_id, actor, body)
         when "commit", "abort" then finish(route, company_id, actor, body)
+        when "admit" then admit(company_id, body)
         when "mark_billed" then mark_billed(company_id, actor, params, body)
         when "detach_entries" then detach_entries(company_id, actor, params, body)
         end
@@ -658,7 +668,11 @@ module TimekeepingContract
 
       # Returns [actor] or [nil, error response].
       def authorize_service(credential, company_id, route)
-        service, operation = @services[credential] ? [@services[credential], route] : signed_service(credential, route)
+        service, operation = if @services[credential]
+          [@services[credential], SERVICE_ROUTE_GRANTS.fetch(route, route)]
+        else
+          signed_service(credential, route)
+        end
         kind = (:service if service) || (:user if user_token?(credential))
         decision = @policies[:service_access].call(kind:, service:, company_id:, operation:)
         return [nil, Wire.error(@reservation_contract, decision.to_s)] unless decision == :ok
@@ -708,14 +722,12 @@ module TimekeepingContract
                                                            "retryable" => unresolved_error.fetch("retryable"))
         end
 
-        entry_ids = Array(body["entries"]).map { |id| integer(id) }
+        entry_ids = requested_entry_ids(body)
         # Prepare answers from the swappable prepare_table policy, so the
         # mutation spec can break one row of it; commit's release still comes
         # from TimekeepingRules::ReservationDecision.
-        outcomes = entry_ids.uniq.map { |entry_id| [entry_id, prepare_outcome(entry_id, company_id, body["invoice_id"])] }
-        conflicts = outcomes.filter_map do |entry_id, outcome|
-          { entry_id:, reason: outcome } if ReservationRules.refusal?(outcome)
-        end
+        outcomes = entry_outcomes(entry_ids, company_id, body["invoice_id"], table: @policies[:prepare_table])
+        conflicts = conflicts_in(outcomes)
         free = outcomes.filter_map { |entry_id, outcome| entry_id if outcome == :add_provisional }
         operation_id = body["operation_id"]
         # Reservations carry the operation's full identity, so another actor's
@@ -726,10 +738,7 @@ module TimekeepingContract
           refused = @policies[:refused_prepare].call(free_entry_ids: free, conflicting_entry_ids: conflicts.pluck(:entry_id))
           reserve_provisionally(refused[:reserve], company_id, body, operation_key)
           release(refused[:release])
-          conflict_error = @reservation_contract.dig("errors", "conflict")
-          return respond(conflict_error.fetch("status"),
-                         "reason" => conflict_error.fetch("reason"),
-                         "conflicts" => conflicts.map { |conflict| { "entry_id" => conflict[:entry_id], "reason" => conflict[:reason].to_s } })
+          return conflict_response(conflicts)
         end
 
         reserve_provisionally(free, company_id, body, operation_key)
@@ -741,7 +750,39 @@ module TimekeepingContract
         prepare_answer(stored)
       end
 
-      def prepare_outcome(entry_id, company_id, invoice_id)
+      # Prepare's check for the entries a sent invoice gains, answered from the
+      # swappable admit_table policy. It stores nothing: no operation, no
+      # reservation, no locked change and no receipt.
+      def admit(company_id, body)
+        return Wire.error(@reservation_contract, "not_found") unless invoice_owned?(company_id, body["invoice_id"])
+
+        entry_ids = requested_entry_ids(body)
+        conflicts = conflicts_in(entry_outcomes(entry_ids, company_id, body["invoice_id"], table: @policies[:admit_table]))
+        return conflict_response(conflicts) unless conflicts.empty?
+
+        respond(200, "entries" => entry_ids.uniq.map { |entry_id| { "entry_id" => entry_id, "company_id" => company_id } })
+      end
+
+      def requested_entry_ids(body)
+        Array(body["entries"]).map { |id| integer(id) }
+      end
+
+      def entry_outcomes(entry_ids, company_id, invoice_id, table:)
+        entry_ids.uniq.map { |entry_id| [entry_id, prepare_outcome(entry_id, company_id, invoice_id, table:)] }
+      end
+
+      def conflicts_in(outcomes)
+        outcomes.filter_map { |entry_id, outcome| { entry_id:, reason: outcome } if ReservationRules.refusal?(outcome) }
+      end
+
+      def conflict_response(conflicts)
+        conflict_error = @reservation_contract.dig("errors", "conflict")
+        respond(conflict_error.fetch("status"),
+                "reason" => conflict_error.fetch("reason"),
+                "conflicts" => conflicts.map { |conflict| { "entry_id" => conflict[:entry_id], "reason" => conflict[:reason].to_s } })
+      end
+
+      def prepare_outcome(entry_id, company_id, invoice_id, table:)
         current = @reservations.select { |reservation| reservation[:entry_id] == entry_id }
         facts = {
           in_company: !visible_entry(entry_id, company_id).nil?,
@@ -749,7 +790,7 @@ module TimekeepingContract
           provisional: current.find { |reservation| reservation[:state] == "provisional" },
           invoice_id:
         }
-        ReservationRules.prepare_outcome(facts, table: @policies[:prepare_table])
+        ReservationRules.prepare_outcome(facts, table:)
       end
 
       # Each entry's reservations in the form ReservationDecision reads, seen

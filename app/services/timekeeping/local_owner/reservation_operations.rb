@@ -46,6 +46,14 @@ module Timekeeping
     # (an unpublishable entry) raises inside the savepoint and is answered
     # after the rollback. checkpoint is called with names from
     # LocalOwner::STEPS as each step finishes.
+    #
+    # Admit is prepare's check for the entries a sent invoice gains, and it
+    # writes nothing. It answers not_found only for an invoice another company
+    # holds (InvoiceOwnership.not_held_by_another?), because a new invoice's
+    # save admits its entries before the invoice row commits. It carries no
+    # operation_id, so it takes neither step 1's
+    # locks nor step 3's replay; it checks the generation, locks and decides as
+    # prepare does, and stops before step 6.
     class ReservationOperations
       ACTOR_TYPE = "service"
       # The reservation wire carries no invoice status, so the desired set
@@ -60,11 +68,19 @@ module Timekeeping
       ROW_LOCK = "FOR UPDATE"
       UUID = /\A\h{8}-\h{4}-\h{4}-\h{4}-\h{12}\z/
 
-      ROUTES = { prepare: :prepare, commit: :commit, abort: :abort_operation }.freeze
+      ROUTES = { prepare: :prepare, commit: :commit, abort: :abort_operation, admit: :admit }.freeze
 
-      # The routes that name an invoice before any operation for it is stored.
-      # Commit and abort act only on an operation the path company prepared.
-      OWNER_CHECKED_ROUTES = %i[prepare].freeze
+      # The InvoiceOwnership check each route that names an invoice before any
+      # operation for it is stored runs first. Commit and abort act only on an
+      # operation the path company prepared.
+      INVOICE_CHECKS = { prepare: :owned?, admit: :not_held_by_another? }.freeze
+
+      # The routes whose body names an entry set.
+      ENTRY_SET_ROUTES = %i[prepare admit].freeze
+
+      # The routes that store nothing, so they have no operation key to lock
+      # or answer to replay.
+      UNKEYED_ROUTES = %i[admit].freeze
 
       # What commit and abort answer for an operation that is already
       # terminal: the first of them won, so this one changes nothing.
@@ -74,8 +90,10 @@ module Timekeeping
       }.freeze
 
       # One request, its values checked: invoice_id is an Integer,
-      # operation_id a UUID string, and for prepare disposition is one of
-      # DISPOSITIONS and entry_ids are Integers.
+      # operation_id a UUID string (nil for admit), and for prepare and admit
+      # disposition is one of DISPOSITIONS and entry_ids are Integers. Admit's
+      # disposition is always ACTIVE, because it checks entries a sent invoice
+      # gains as active lines.
       Request = Data.define(:route, :company_id, :actor_name, :invoice_id, :operation_id, :disposition, :entry_ids)
 
       # The two tables have no model the monolith shares. ServiceCommands
@@ -109,7 +127,7 @@ module Timekeeping
 
         @request = build_request
         return Outcome.refusal(:invalid_request) unless request
-        return Outcome.refusal(:not_found) unless invoice_owned?
+        return Outcome.refusal(:not_found) unless invoice_allowed?
 
         attempt
       rescue ReceiptTaken
@@ -124,8 +142,9 @@ module Timekeeping
 
         attr_reader :route, :company_id, :generation, :actor, :params, :checkpoint, :request
 
-        def invoice_owned?
-          !OWNER_CHECKED_ROUTES.include?(route) || InvoiceOwnership.owned?(company_id:, invoice_id: request.invoice_id)
+        def invoice_allowed?
+          check = INVOICE_CHECKS[route]
+          check.nil? || InvoiceOwnership.public_send(check, company_id:, invoice_id: request.invoice_id)
         end
 
         # Each attempt runs in its own savepoint, so a refusal raised after a
@@ -140,18 +159,26 @@ module Timekeeping
         end
 
         def write
-          lock_operation_key
-          checkpoint.call(:operation_key_locked)
-          Invoices::OperationLock.acquire!(ApplicationRecord.connection, company_id:, invoice_id: request.invoice_id)
+          lock_operation if keyed?
           write_generation = generation_to_write(WriteSteps.locked_ownership_nowait)
           return Outcome.refusal(:stale_generation) unless write_generation
 
           checkpoint.call(:generation_checked)
-          stored = stored_answer
+          stored = keyed? ? stored_answer : nil
           checkpoint.call(:operation_checked)
           return stored if stored
 
           send(ROUTES.fetch(route), write_generation)
+        end
+
+        def keyed?
+          !UNKEYED_ROUTES.include?(route)
+        end
+
+        def lock_operation
+          lock_operation_key
+          checkpoint.call(:operation_key_locked)
+          Invoices::OperationLock.acquire!(ApplicationRecord.connection, company_id:, invoice_id: request.invoice_id)
         end
 
         # The generation this request writes at, or nil when it is stale.
@@ -171,23 +198,25 @@ module Timekeeping
         # elsewhere in params changes nothing.
         def build_request
           invoice_id = WriteSteps.id_value(params["invoice_id"])
-          operation_id = params["operation_id"]
-          return unless invoice_id && operation_id.is_a?(String) && UUID.match?(operation_id)
+          operation_id = keyed? ? params["operation_id"] : nil
+          return unless invoice_id && (!keyed? || (operation_id.is_a?(String) && UUID.match?(operation_id)))
 
-          disposition, entry_ids = route == :prepare ? prepare_values : [nil, nil]
-          return if route == :prepare && entry_ids.nil?
+          disposition = route == :admit ? ACTIVE : params["disposition"]
+          entry_ids = ENTRY_SET_ROUTES.include?(route) ? entry_ids_value(disposition) : nil
+          return if ENTRY_SET_ROUTES.include?(route) && entry_ids.nil?
 
+          disposition = nil unless ENTRY_SET_ROUTES.include?(route)
           Request.new(route:, company_id:, actor_name: actor.name, invoice_id:, operation_id:, disposition:, entry_ids:)
         end
 
-        # [disposition, entry_ids], with entry_ids nil when either is invalid.
-        def prepare_values
-          disposition = params["disposition"]
+        # The body's entry ids, or nil when they or the disposition are
+        # invalid.
+        def entry_ids_value(disposition)
           raw_ids = params["entry_ids"]
-          return [disposition, nil] unless DISPOSITIONS.include?(disposition) && raw_ids.is_a?(Array)
+          return unless DISPOSITIONS.include?(disposition) && raw_ids.is_a?(Array)
 
           entry_ids = raw_ids.map { |id| WriteSteps.id_value(id) }
-          [disposition, entry_ids.all? ? entry_ids : nil]
+          entry_ids if entry_ids.all?
         end
 
         # Only writers with the same company, service and operation_id wait on
@@ -222,6 +251,18 @@ module Timekeeping
 
           checkpoint.call(:rules_checked)
           store_prepare(entries, decision[:reserve], stored_generation)
+        end
+
+        # Prepare's lock and decision, without its writes: answers the
+        # conflicts, or each requested entry under the path company.
+        def admit(_stored_generation)
+          entries = lock_entries(request.entry_ids)
+          checkpoint.call(:rows_locked)
+          decision = prepare_decision(entries)
+          return conflict_refusal(decision[:conflicts]) unless decision[:conflicts].empty?
+
+          checkpoint.call(:rules_checked)
+          Outcome.success(200, "entries" => entry_answers(request.entry_ids.uniq))
         end
 
         def prepare_decision(entries)
@@ -415,8 +456,12 @@ module Timekeeping
         end
 
         def prepare_answer(operation)
-          entries = operation.desired_entry_ids.map { |entry_id| { "entry_id" => entry_id, "company_id" => company_id } }
-          Outcome.success(200, "operation_id" => operation.operation_id, "state" => operation.state, "entries" => entries)
+          Outcome.success(200, "operation_id" => operation.operation_id, "state" => operation.state,
+                               "entries" => entry_answers(operation.desired_entry_ids))
+        end
+
+        def entry_answers(entry_ids)
+          entry_ids.map { |entry_id| { "entry_id" => entry_id, "company_id" => company_id } }
         end
 
         # Another operation still prepared for this invoice must be committed
