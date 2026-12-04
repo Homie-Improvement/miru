@@ -284,231 +284,231 @@ RSpec.describe "Api::V1::TimesheetEntry gateway forwarded token", type: :request
   end
 
   context "more tests 36", type: :request do
-  it "after cutover a billed entry update sent without an Idempotency-Key is refused with 403 and asks Timekeeping for no stored receipt" do
-    entry_id = fake.add_entry(company_id: company.id, user_id: admin.id, project_id: project.id,
-                              work_date: Date.current.iso8601, note: "Original", bill_status: "unbilled").fetch("id")
-    key = "billed-retry-keyless-#{SecureRandom.hex(4)}"
-    params = { project_id: project.id,
-               timesheet_entry: { duration: 30, work_date: Date.current, note: "Billed once", bill_status: :billed } }
+    it "after cutover a billed entry update sent without an Idempotency-Key is refused with 403 and asks Timekeeping for no stored receipt" do
+      entry_id = fake.add_entry(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                work_date: Date.current.iso8601, note: "Original", bill_status: "unbilled").fetch("id")
+      key = "billed-retry-keyless-#{SecureRandom.hex(4)}"
+      params = { project_id: project.id,
+                 timesheet_entry: { duration: 30, work_date: Date.current, note: "Billed once", bill_status: :billed } }
 
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: auth_headers(admin).merge("Idempotency-Key" => key)
-    expect(response).to have_http_status(:ok)
-    first_body = response.body
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: auth_headers(admin).merge("Idempotency-Key" => key)
+      expect(response).to have_http_status(:ok)
+      first_body = response.body
 
-    # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: auth_headers(admin).merge("Idempotency-Key" => key)
-    expect(response).to have_http_status(:ok)
-    expect(response.body).to eq(first_body)
+      # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: auth_headers(admin).merge("Idempotency-Key" => key)
+      expect(response).to have_http_status(:ok)
+      expect(response.body).to eq(first_body)
 
-    stored_after_first = fake.stored_entry(entry_id)
-    requests_before = fake.requests.size
+      stored_after_first = fake.stored_entry(entry_id)
+      requests_before = fake.requests.size
 
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: auth_headers(admin)
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: auth_headers(admin)
 
-    # Without the client's own key there is no retry to recognise, so the edit policy decides and no receipt is read.
-    expect(response).to have_http_status(:forbidden)
-    replay_probes = fake.requests.drop(requests_before).select do |request|
-      TimesheetEntryGatewayReplayProbes.replay_only?(request)
+      # Without the client's own key there is no retry to recognise, so the edit policy decides and no receipt is read.
+      expect(response).to have_http_status(:forbidden)
+      replay_probes = fake.requests.drop(requests_before).select do |request|
+        TimesheetEntryGatewayReplayProbes.replay_only?(request)
+      end
+      expect(replay_probes).to be_empty
+      expect(fake.stored_entry(entry_id)).to eq(stored_after_first)
     end
-    expect(replay_probes).to be_empty
-    expect(fake.stored_entry(entry_id)).to eq(stored_after_first)
-  end
   end
 
   context "more tests 39", type: :request do
-  it "after cutover replays a billed update only to the actor who committed it, never to a colleague or another company's admin reusing the key" do
-    private_note = "Billed-note-#{SecureRandom.hex(6)}"
-    entry_id = fake.add_entry(company_id: company.id, user_id: admin.id, project_id: project.id,
-                              work_date: Date.current.iso8601, note: "Before billing").fetch("id")
-    key = "tenant-billed-replay-#{SecureRandom.hex(4)}"
-    params = { project_id: project.id,
-               timesheet_entry: { duration: 45, work_date: Date.current, note: private_note, bill_status: :billed } }
+    it "after cutover replays a billed update only to the actor who committed it, never to a colleague or another company's admin reusing the key" do
+      private_note = "Billed-note-#{SecureRandom.hex(6)}"
+      entry_id = fake.add_entry(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                work_date: Date.current.iso8601, note: "Before billing").fetch("id")
+      key = "tenant-billed-replay-#{SecureRandom.hex(4)}"
+      params = { project_id: project.id,
+                 timesheet_entry: { duration: 45, work_date: Date.current, note: private_note, bill_status: :billed } }
 
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params:,
-                                                                headers: auth_headers(admin).merge("Idempotency-Key" => key)
-    expect(response).to have_http_status(:ok)
-    first_status = response.status
-    first_body = response.body
-    stored_after_first = fake.stored_entry(entry_id)
-    receipts_after_first = fake.stored_receipts(company_id: company.id)
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:,
+                                                                  headers: auth_headers(admin).merge("Idempotency-Key" => key)
+      expect(response).to have_http_status(:ok)
+      first_status = response.status
+      first_body = response.body
+      stored_after_first = fake.stored_entry(entry_id)
+      receipts_after_first = fake.stored_receipts(company_id: company.id)
 
-    # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params:,
-                                                                headers: auth_headers(admin).merge("Idempotency-Key" => key)
-    expect(response.status).to eq(first_status)
-    expect(response.body).to eq(first_body)
+      # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:,
+                                                                  headers: auth_headers(admin).merge("Idempotency-Key" => key)
+      expect(response.status).to eq(first_status)
+      expect(response.body).to eq(first_body)
 
-    # The stored answer is scoped to the company and actor that committed it: a colleague who sends
-    # the same key and body is answered by the normal path, never from the admin's receipt.
-    sign_in colleague
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params:,
-                                                                headers: auth_headers(colleague).merge("Idempotency-Key" => key)
-    expect(response).not_to have_http_status(:ok)
-    expect(response.body).not_to include(private_note)
+      # The stored answer is scoped to the company and actor that committed it: a colleague who sends
+      # the same key and body is answered by the normal path, never from the admin's receipt.
+      sign_in colleague
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:,
+                                                                  headers: auth_headers(colleague).merge("Idempotency-Key" => key)
+      expect(response).not_to have_http_status(:ok)
+      expect(response.body).not_to include(private_note)
 
-    # A second admin of the same company may read the entry, so the gateway asks Timekeeping for a
-    # stored answer; the receipt's actor scope is what keeps the first admin's answer from it.
-    peer_admin = create(:user, current_workspace_id: company.id)
-    create(:employment, company:, user: peer_admin)
-    peer_admin.add_role :admin, company
-    fake.register_user(id: peer_admin.id, company_id: company.id, role: "admin")
-    sign_in peer_admin
-    requests_before_peer = fake.requests.size
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params:,
-                                                                headers: auth_headers(peer_admin).merge("Idempotency-Key" => key)
-    peer_probes = fake.requests.drop(requests_before_peer).select do |request|
-      TimesheetEntryGatewayReplayProbes.replay_only?(request)
+      # A second admin of the same company may read the entry, so the gateway asks Timekeeping for a
+      # stored answer; the receipt's actor scope is what keeps the first admin's answer from it.
+      peer_admin = create(:user, current_workspace_id: company.id)
+      create(:employment, company:, user: peer_admin)
+      peer_admin.add_role :admin, company
+      fake.register_user(id: peer_admin.id, company_id: company.id, role: "admin")
+      sign_in peer_admin
+      requests_before_peer = fake.requests.size
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:,
+                                                                  headers: auth_headers(peer_admin).merge("Idempotency-Key" => key)
+      peer_probes = fake.requests.drop(requests_before_peer).select do |request|
+        TimesheetEntryGatewayReplayProbes.replay_only?(request)
+      end
+      expect(peer_probes.size).to eq(1)
+      expect(response).not_to have_http_status(:ok)
+      expect(response.body).not_to include(private_note)
+
+      other_company = create(:company)
+      outsider = create(:user, current_workspace_id: other_company.id)
+      create(:employment, company: other_company, user: outsider)
+      outsider.add_role :admin, other_company
+      fake.register_company(id: other_company.id, edit_days: other_company.timesheet_edit_days)
+      fake.register_user(id: outsider.id, company_id: other_company.id, role: "admin")
+      sign_in outsider
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:,
+                                                                  headers: auth_headers(outsider).merge("Idempotency-Key" => key)
+      expect(response).not_to have_http_status(:ok)
+      expect(response.body).not_to include(private_note)
+
+      expect(fake.stored_entry(entry_id)).to eq(stored_after_first)
+      expect(fake.stored_receipts(company_id: company.id)).to eq(receipts_after_first)
+      expect(fake.stored_receipts(company_id: other_company.id)).to eq(0)
     end
-    expect(peer_probes.size).to eq(1)
-    expect(response).not_to have_http_status(:ok)
-    expect(response.body).not_to include(private_note)
-
-    other_company = create(:company)
-    outsider = create(:user, current_workspace_id: other_company.id)
-    create(:employment, company: other_company, user: outsider)
-    outsider.add_role :admin, other_company
-    fake.register_company(id: other_company.id, edit_days: other_company.timesheet_edit_days)
-    fake.register_user(id: outsider.id, company_id: other_company.id, role: "admin")
-    sign_in outsider
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params:,
-                                                                headers: auth_headers(outsider).merge("Idempotency-Key" => key)
-    expect(response).not_to have_http_status(:ok)
-    expect(response.body).not_to include(private_note)
-
-    expect(fake.stored_entry(entry_id)).to eq(stored_after_first)
-    expect(fake.stored_receipts(company_id: company.id)).to eq(receipts_after_first)
-    expect(fake.stored_receipts(company_id: other_company.id)).to eq(0)
-  end
   end
 
   context "more tests 40", type: :request do
-  it "answers a billed update retried with the same Idempotency-Key from its first answer before cutover, after cutover and after rollback" do
-    ownership_row = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
-    phases = {
-      "before cutover" => lambda do
-        ownership_row.update_columns(owner: "monolith", monolith_store: "legacy", generation: 1, handoff_step: nil)
-        fake.generation = 1
-        create(:timesheet_entry, user: admin, project:, work_date: Date.current, bill_status: :unbilled).id
-      end,
-      "after cutover" => lambda do
-        ownership_row.update_columns(owner: "timekeeping", generation: 2, handoff_step: nil)
-        fake.generation = 2
-        fake.add_entry(company_id: company.id, user_id: admin.id, project_id: project.id,
-                       work_date: Date.current.iso8601, duration: 30.0, note: "Open", bill_status: "unbilled").fetch("id")
-      end,
-      "after rollback" => lambda do
-        ownership_row.update_columns(owner: "monolith", monolith_store: "prepared", generation: 3, handoff_step: nil)
-        fake.generation = 3
-        Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
-                                        work_date: Date.current, duration: 30.0, note: "Open",
-                                        bill_status: "unbilled").id
+    it "answers a billed update retried with the same Idempotency-Key from its first answer before cutover, after cutover and after rollback" do
+      ownership_row = TimekeepingOwnership.find(TimekeepingOwnership::SINGLETON_ID)
+      phases = {
+        "before cutover" => lambda do
+          ownership_row.update_columns(owner: "monolith", monolith_store: "legacy", generation: 1, handoff_step: nil)
+          fake.generation = 1
+          create(:timesheet_entry, user: admin, project:, work_date: Date.current, bill_status: :unbilled).id
+        end,
+        "after cutover" => lambda do
+          ownership_row.update_columns(owner: "timekeeping", generation: 2, handoff_step: nil)
+          fake.generation = 2
+          fake.add_entry(company_id: company.id, user_id: admin.id, project_id: project.id,
+                         work_date: Date.current.iso8601, duration: 30.0, note: "Open", bill_status: "unbilled").fetch("id")
+        end,
+        "after rollback" => lambda do
+          ownership_row.update_columns(owner: "monolith", monolith_store: "prepared", generation: 3, handoff_step: nil)
+          fake.generation = 3
+          Timekeeping::LocalEntry.create!(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                          work_date: Date.current, duration: 30.0, note: "Open",
+                                          bill_status: "unbilled").id
+        end
+      }
+      forwarded_writes = lambda do
+        fake.requests.count do |request|
+          %w[POST PATCH DELETE].include?(request[:method]) && !TimesheetEntryGatewayReplayProbes.replay_only?(request)
+        end
       end
-    }
-    forwarded_writes = lambda do
-      fake.requests.count do |request|
-        %w[POST PATCH DELETE].include?(request[:method]) && !TimesheetEntryGatewayReplayProbes.replay_only?(request)
+      legacy_rows = -> { TimesheetEntry.unscoped.where(company_id: company.id).order(:id).map(&:attributes) }
+
+      phases.each do |phase, arrange_entry|
+        entry_id = arrange_entry.call
+        headers = auth_headers(admin).merge("Idempotency-Key" => "billed-retry-#{phase.tr(" ", "-")}-#{SecureRandom.hex(4)}")
+        params = { project_id: project.id,
+                   timesheet_entry: { duration: 30, work_date: Date.current, note: "Billed #{phase}", bill_status: :billed } }
+        legacy_before_first = legacy_rows.call
+
+        send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: headers
+        expect(response).to have_http_status(:ok), phase
+        first_status = response.status
+        first_body = response.body
+        counts_after_first = timekeeping_row_counts
+        legacy_after_first = legacy_rows.call
+        fake_receipts_after_first = fake.stored_receipts(company_id: company.id)
+        fake_entry_after_first = fake.stored_entry(entry_id) if phase == "after cutover"
+        writes_after_first = forwarded_writes.call
+        # Only the legacy store writes legacy rows; the other owners keep them as they were.
+        expect(legacy_after_first).to eq(legacy_before_first), phase unless phase == "before cutover"
+
+        # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
+        # "A check runs the commit-then-retry pair before cutover, after cutover and after rollback, expects the same answers, and runs in CI."
+        send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: headers
+
+        expect(response.status).to eq(first_status), phase
+        expect(response.body).to eq(first_body), phase
+        expect(timekeeping_row_counts).to eq(counts_after_first), phase
+        expect(legacy_rows.call).to eq(legacy_after_first), phase
+        expect(fake.stored_receipts(company_id: company.id)).to eq(fake_receipts_after_first), phase
+        expect(fake.stored_entry(entry_id)).to eq(fake_entry_after_first), phase if phase == "after cutover"
+        expect(forwarded_writes.call).to eq(writes_after_first), phase
       end
     end
-    legacy_rows = -> { TimesheetEntry.unscoped.where(company_id: company.id).order(:id).map(&:attributes) }
-
-    phases.each do |phase, arrange_entry|
-      entry_id = arrange_entry.call
-      headers = auth_headers(admin).merge("Idempotency-Key" => "billed-retry-#{phase.tr(" ", "-")}-#{SecureRandom.hex(4)}")
-      params = { project_id: project.id,
-                 timesheet_entry: { duration: 30, work_date: Date.current, note: "Billed #{phase}", bill_status: :billed } }
-      legacy_before_first = legacy_rows.call
-
-      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: headers
-      expect(response).to have_http_status(:ok), phase
-      first_status = response.status
-      first_body = response.body
-      counts_after_first = timekeeping_row_counts
-      legacy_after_first = legacy_rows.call
-      fake_receipts_after_first = fake.stored_receipts(company_id: company.id)
-      fake_entry_after_first = fake.stored_entry(entry_id) if phase == "after cutover"
-      writes_after_first = forwarded_writes.call
-      # Only the legacy store writes legacy rows; the other owners keep them as they were.
-      expect(legacy_after_first).to eq(legacy_before_first), phase unless phase == "before cutover"
-
-      # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
-      # "A check runs the commit-then-retry pair before cutover, after cutover and after rollback, expects the same answers, and runs in CI."
-      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: headers
-
-      expect(response.status).to eq(first_status), phase
-      expect(response.body).to eq(first_body), phase
-      expect(timekeeping_row_counts).to eq(counts_after_first), phase
-      expect(legacy_rows.call).to eq(legacy_after_first), phase
-      expect(fake.stored_receipts(company_id: company.id)).to eq(fake_receipts_after_first), phase
-      expect(fake.stored_entry(entry_id)).to eq(fake_entry_after_first), phase if phase == "after cutover"
-      expect(forwarded_writes.call).to eq(writes_after_first), phase
-    end
-  end
   end
 
   context "more tests 41", type: :request do
-  it "after cutover a billed update retried with the same key after its project was archived returns the first answer" do
-    entry_id = fake.add_entry(company_id: company.id, user_id: admin.id, project_id: project.id,
-                              work_date: Date.current.iso8601, duration: 30.0, note: "Open",
-                              bill_status: "unbilled").fetch("id")
-    headers = auth_headers(admin).merge("Idempotency-Key" => "billed-retry-archived-#{SecureRandom.hex(4)}")
-    params = { project_id: project.id,
-               timesheet_entry: { duration: 30, work_date: Date.current, note: "Billed then archived",
-                                  bill_status: :billed } }
+    it "after cutover a billed update retried with the same key after its project was archived returns the first answer" do
+      entry_id = fake.add_entry(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                work_date: Date.current.iso8601, duration: 30.0, note: "Open",
+                                bill_status: "unbilled").fetch("id")
+      headers = auth_headers(admin).merge("Idempotency-Key" => "billed-retry-archived-#{SecureRandom.hex(4)}")
+      params = { project_id: project.id,
+                 timesheet_entry: { duration: 30, work_date: Date.current, note: "Billed then archived",
+                                    bill_status: :billed } }
 
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: headers
-    expect(response).to have_http_status(:ok)
-    first_body = response.body
-    stored_after_first = fake.stored_entry(entry_id)
-    receipts_after_first = fake.stored_receipts(company_id: company.id)
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: headers
+      expect(response).to have_http_status(:ok)
+      first_body = response.body
+      stored_after_first = fake.stored_entry(entry_id)
+      receipts_after_first = fake.stored_receipts(company_id: company.id)
 
-    project.discard
+      project.discard
 
-    # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: headers
+      # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: headers
 
-    expect(response).to have_http_status(:ok)
-    expect(response.body).to eq(first_body)
-    expect(fake.stored_entry(entry_id)).to eq(stored_after_first)
-    expect(fake.stored_receipts(company_id: company.id)).to eq(receipts_after_first)
-  end
+      expect(response).to have_http_status(:ok)
+      expect(response.body).to eq(first_body)
+      expect(fake.stored_entry(entry_id)).to eq(stored_after_first)
+      expect(fake.stored_receipts(company_id: company.id)).to eq(receipts_after_first)
+    end
   end
 
   context "more tests 42", type: :request do
-  it "after cutover a same-key retry with a changed note is refused while the identical retry replays the billed answer and nothing is written twice" do
-    entry_id = fake.add_entry(company_id: company.id, user_id: admin.id, project_id: project.id,
-                              work_date: Date.current.iso8601, duration: 30.0, note: "Before",
-                              bill_status: "unbilled").fetch("id")
-    headers = auth_headers(admin).merge("Idempotency-Key" => "after-cutover-billed-#{SecureRandom.hex(4)}")
-    params = { project_id: project.id,
-               timesheet_entry: { duration: 30, work_date: Date.current, note: "Billed once", bill_status: :billed } }
-    real_patches = lambda do
-      fake.requests.count do |request|
-        request[:method] == "PATCH" && !TimesheetEntryGatewayReplayProbes.replay_only?(request)
+    it "after cutover a same-key retry with a changed note is refused while the identical retry replays the billed answer and nothing is written twice" do
+      entry_id = fake.add_entry(company_id: company.id, user_id: admin.id, project_id: project.id,
+                                work_date: Date.current.iso8601, duration: 30.0, note: "Before",
+                                bill_status: "unbilled").fetch("id")
+      headers = auth_headers(admin).merge("Idempotency-Key" => "after-cutover-billed-#{SecureRandom.hex(4)}")
+      params = { project_id: project.id,
+                 timesheet_entry: { duration: 30, work_date: Date.current, note: "Billed once", bill_status: :billed } }
+      real_patches = lambda do
+        fake.requests.count do |request|
+          request[:method] == "PATCH" && !TimesheetEntryGatewayReplayProbes.replay_only?(request)
+        end
       end
+
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: headers
+      expect(response).to have_http_status(:ok)
+      first_body = response.body
+      stored_after_first = fake.stored_entry(entry_id)
+      receipts_after_first = fake.stored_receipts(company_id: company.id)
+
+      # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: headers
+      expect(response).to have_http_status(:ok)
+      expect(response.body).to eq(first_body)
+
+      # A retry that reuses the key with other values is not an identical retry, so it gets no stored
+      # answer and the edit policy refuses the billed entry, as it does without this change.
+      changed = params.deep_merge(timesheet_entry: { note: "Sneaked edit" })
+      send_request :patch, api_v1_timesheet_entry_path(entry_id), params: changed, headers: headers
+      expect(response).to have_http_status(:forbidden)
+      expect(response.body).not_to include("Billed once")
+
+      expect(fake.stored_entry(entry_id)).to eq(stored_after_first)
+      expect(fake.stored_receipts(company_id: company.id)).to eq(receipts_after_first)
+      expect(real_patches.call).to eq(1)
     end
-
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: headers
-    expect(response).to have_http_status(:ok)
-    first_body = response.body
-    stored_after_first = fake.stored_entry(entry_id)
-    receipts_after_first = fake.stored_receipts(company_id: company.id)
-
-    # "After cutover, an identical retry with the same `Idempotency-Key` returns the first answer (same status and body) and stores nothing new, for any update whose first attempt committed, including one that made the entry non-editable."
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params:, headers: headers
-    expect(response).to have_http_status(:ok)
-    expect(response.body).to eq(first_body)
-
-    # A retry that reuses the key with other values is not an identical retry, so it gets no stored
-    # answer and the edit policy refuses the billed entry, as it does without this change.
-    changed = params.deep_merge(timesheet_entry: { note: "Sneaked edit" })
-    send_request :patch, api_v1_timesheet_entry_path(entry_id), params: changed, headers: headers
-    expect(response).to have_http_status(:forbidden)
-    expect(response.body).not_to include("Billed once")
-
-    expect(fake.stored_entry(entry_id)).to eq(stored_after_first)
-    expect(fake.stored_receipts(company_id: company.id)).to eq(receipts_after_first)
-    expect(real_patches.call).to eq(1)
-  end
   end
 end
 
