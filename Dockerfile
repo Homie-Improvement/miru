@@ -13,9 +13,9 @@ FROM ruby:$RUBY_VERSION-slim AS base
 # Rails app lives here
 WORKDIR /rails
 
-# Update gems and bundler
+# Update RubyGems and install the Bundler version named by BUNDLED WITH in Gemfile.lock
 RUN gem update --system --no-document && \
-    gem install -N bundler
+    gem install -N bundler -v 4.0.3
 
 # Install base packages needed to install nodejs and chrome
 RUN apt-get update -qq && \
@@ -58,7 +58,7 @@ ENV BUNDLE_DEPLOYMENT="" \
 
 # Install all gems including development
 COPY Gemfile Gemfile.lock ./
-COPY gems/timekeeping_handoff gems/timekeeping_handoff
+COPY gems gems
 RUN --mount=type=cache,id=bundle-cache,target=/usr/local/bundle/cache \
     bundle install --jobs 4 --retry 3
 
@@ -89,7 +89,7 @@ ENV PATH="/usr/local/node/bin:$PATH" \
 
 # Install application gems
 COPY Gemfile Gemfile.lock ./
-COPY gems/timekeeping_handoff gems/timekeeping_handoff
+COPY gems gems
 RUN --mount=type=cache,id=bundle-cache,target=/usr/local/bundle/cache \
     bundle install --jobs 4 --retry 3 && \
     rm -rf ~/.bundle/ /root/.cache/gem "${BUNDLE_PATH}"/ruby/*/cache "${BUNDLE_PATH}"/ruby/*/bundler/gems/*/.git && \
