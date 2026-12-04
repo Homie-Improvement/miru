@@ -921,4 +921,30 @@ RSpec.describe "CI spec coverage in validations.yml" do
       expect(money_guard_step_problems(workflow)).to eq(["runs only under a step condition"])
     end
   end
+
+  context "more tests 4" do
+    # "The timekeeping-runtime-live job in .github/workflows/validations.yml builds both images and runs the AC4 proof
+    # row on the container runtime, and it is green."
+    it "timekeeping-runtime-live builds both images before any spec and gates on the AC4 proof row, running the restart spec only through it" do
+      live_job = workflow.fetch("jobs").fetch("timekeeping-runtime-live")
+      runs = live_job.fetch("steps").map { |step| step["run"].to_s }
+
+      build_index = runs.index { |run| run.match?(%r{bin/timekeeping-demo\s+build\s*\z}) }
+      proof_steps = live_job.fetch("steps").select { |step| step["run"].to_s.match?(%r{bin/timekeeping-demo\s+proof\s+AC4\s*\z}) }
+      first_spec_index = runs.index { |run| run.match?(/\brspec\b/) || run.include?("timekeeping-demo proof") }
+
+      expect(build_index).not_to be_nil, "no step runs bin/timekeeping-demo build"
+      expect(build_index).to be < first_spec_index
+      expect(proof_steps.size).to eq(1)
+      expect(proof_steps.first.fetch("continue-on-error", false)).to be(false)
+      expect(live_job.fetch("continue-on-error", false)).to be(false)
+      expect(runs.grep(%r{independent_restart_spec\.rb})).to eq([])
+
+      # "Keep `permissions: contents: read`, `runs-on: ubuntu-24.04` and `timeout-minutes: 75`."
+      expect(live_job.fetch("permissions")).to eq("contents" => "read")
+      expect(live_job.fetch("runs-on")).to eq("ubuntu-24.04")
+      expect(live_job.fetch("timeout-minutes")).to eq(75)
+      expect(live_job.fetch("env").fetch("TIMEKEEPING_LIVE")).to eq("1")
+    end
+  end
 end
