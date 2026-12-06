@@ -397,21 +397,26 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
            )).to be_nil
   end
 
+  # The demo processes Procfile.timekeeping builds, with extra_env added to the caller's environment.
+  def reference_listener_processes(extra_env = {}, credentials: TimekeepingDemo::Credentials.generate)
+    described_class.build(
+      root: Rails.root.to_s,
+      procfile: Rails.root.join("Procfile.timekeeping").read,
+      caller_env: {
+        "PATH" => ENV.fetch("PATH", "/usr/bin"),
+        "DB_USER" => "monolith_demo_user",
+        "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_demo_user@127.0.0.1:5432/timekeeping_demo"
+      }.merge(extra_env),
+      credentials:,
+      ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
+      images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
+    ).processes
+  end
+
   context "reference listener" do
     it "binds the reference listener to loopback and points every Timekeeping process's reference URL at it, with snapshots on the web port and no service token in any argument" do
       credentials = TimekeepingDemo::Credentials.generate
-      processes = described_class.build(
-        root: Rails.root.to_s,
-        procfile: Rails.root.join("Procfile.timekeeping").read,
-        caller_env: {
-          "PATH" => ENV.fetch("PATH", "/usr/bin"),
-          "DB_USER" => "monolith_demo_user",
-          "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_demo_user@127.0.0.1:5432/timekeeping_demo"
-        },
-        credentials:,
-        ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
-        images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
-      ).processes
+      processes = reference_listener_processes(credentials:)
 
       listener = processes.find { |spec| spec.name == "monolith_reference" }
       expect(listener).not_to be_nil
@@ -435,22 +440,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
   context "web capacity keys" do
     # "At the shipped settings (`WEB_CONCURRENCY=2`, `RAILS_MAX_THREADS=5`), 20 and 32 writers in flight at once, each making 10 creates, all get 2xx answers, and the entries stored equal the 2xx answers."
     it "passes the caller's WEB_CONCURRENCY and RAILS_MAX_THREADS to every monolith process and to no Timekeeping process" do
-      build_with = lambda do |extra_env|
-        described_class.build(
-          root: Rails.root.to_s,
-          procfile: Rails.root.join("Procfile.timekeeping").read,
-          caller_env: {
-            "PATH" => ENV.fetch("PATH", "/usr/bin"),
-            "DB_USER" => "monolith_demo_user",
-            "TIMEKEEPING_DATABASE_URL" => "postgres://timekeeping_demo_user@127.0.0.1:5432/timekeeping_demo"
-          }.merge(extra_env),
-          credentials: TimekeepingDemo::Credentials.generate,
-          ports: { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 },
-          images: { monolith: "sha256:#{'a' * 64}", timekeeping: "sha256:#{'b' * 64}" }
-        ).processes
-      end
-
-      shipped = build_with.call("WEB_CONCURRENCY" => "2", "RAILS_MAX_THREADS" => "5")
+      shipped = reference_listener_processes({ "WEB_CONCURRENCY" => "2", "RAILS_MAX_THREADS" => "5" })
       monolith = shipped.select { |spec| spec.app == :monolith }
       expect(monolith.map(&:name)).to include("monolith_web", "monolith_reference")
       monolith.each do |spec|
@@ -460,7 +450,7 @@ RSpec.describe TimekeepingDemo::RuntimePlan, "demo Puma config and blank monolit
         expect(spec.env.keys & %w[WEB_CONCURRENCY RAILS_MAX_THREADS]).to be_empty
       end
 
-      build_with.call({}).each do |spec|
+      reference_listener_processes.each do |spec|
         expect(spec.env.keys & %w[WEB_CONCURRENCY RAILS_MAX_THREADS]).to be_empty
       end
     end
