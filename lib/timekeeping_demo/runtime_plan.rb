@@ -49,6 +49,16 @@ module TimekeepingDemo
     # start fails a send or download with a 500. The browser path keys are not
     # passed: they name host paths, and the monolith image ships its own Chrome.
     PDF_BROWSER_KEYS = %w[CI FERRUM_PROCESS_TIMEOUT].freeze
+    # How many web processes and threads per process the monolith runs
+    # (config/puma_timekeeping_demo.rb). A caller passes the shipped values
+    # (render.yaml) to run the demo at the capacity production has.
+    WEB_CAPACITY_KEYS = %w[WEB_CONCURRENCY RAILS_MAX_THREADS].freeze
+    # The Procfile placeholder for each port the caller chooses.
+    PORT_PLACEHOLDERS = {
+      monolith: "MONOLITH_PORT",
+      timekeeping: "TIMEKEEPING_PORT",
+      monolith_reference: "MONOLITH_REFERENCE_PORT"
+    }.freeze
 
     # directory: relative to the checkout root.
     # copied: caller keys passed on only when the caller sets them.
@@ -70,7 +80,7 @@ module TimekeepingDemo
     APPLICATIONS = {
       monolith: {
         directory: ".",
-        copied: ["DB_HOST", "DB_POOL", *PDF_BROWSER_KEYS],
+        copied: ["DB_HOST", "DB_POOL", *PDF_BROWSER_KEYS, *WEB_CAPACITY_KEYS],
         always_set: [MONOLITH_DATABASE_URL, MONOLITH_DATABASE_USER, "DB_PASS"],
         blanked: [TIMEKEEPING_DATABASE_URL, *LIBPQ_BLANKED_KEYS],
         no_service_files: LIBPQ_SERVICE_FILE_KEYS,
@@ -126,8 +136,7 @@ module TimekeepingDemo
     # application each one names.
     def build(root:, procfile:, caller_env:, credentials:, ports:, images:, mounts: [])
       ensure_separate_database_users!(caller_env)
-      placeholders = { "MONOLITH_PORT" => ports.fetch(:monolith).to_s,
-                       "TIMEKEEPING_PORT" => ports.fetch(:timekeeping).to_s }
+      placeholders = PORT_PLACEHOLDERS.to_h { |port, key| [key, ports.fetch(port).to_s] }
       commands = procfile_entries(procfile).map do |name, command|
         [name, application_of(name), arguments(command, placeholders)]
       end
@@ -230,7 +239,10 @@ module TimekeepingDemo
       when :timekeeping
         credential_env.merge(
           TIMEKEEPING_DATABASE_URL => caller_env.fetch(TIMEKEEPING_DATABASE_URL),
-          "MONOLITH_REFERENCE_URL" => monolith_url,
+          # Reference reads go to the monolith's own reference listener, so a
+          # write that holds a web thread while it waits on Timekeeping never
+          # stops the reference read that write needs.
+          "MONOLITH_REFERENCE_URL" => "http://#{LOOPBACK}:#{ports.fetch(:monolith_reference)}",
           "MONOLITH_SNAPSHOT_URL" => monolith_url
         )
       end

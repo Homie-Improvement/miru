@@ -5,7 +5,13 @@
 #
 # A process name starts with the application it belongs to (monolith_ or
 # timekeeping_). Commands are split into arguments and never run through a
-# shell; ${MONOLITH_PORT} and ${TIMEKEEPING_PORT} are the only placeholders.
+# shell; ${MONOLITH_PORT}, ${MONOLITH_REFERENCE_PORT} and ${TIMEKEEPING_PORT}
+# are the only placeholders.
+#
+# monolith_reference serves only Timekeeping's reference read, on its own
+# threads and port. Timekeeping reads reference facts while the monolith web
+# thread that forwarded the write waits for its answer, so that read must
+# never need a web thread.
 #
 # Only the dedicated workers run: each application's relay worker and the
 # monolith's invoice-operation worker. No default worker is started, because the
@@ -18,6 +24,7 @@
 # the tmp directory it shares with the host, so the file goes with a killed
 # container and never stops the next server from booting.
 monolith_web: bundle exec puma -C config/puma_timekeeping_demo.rb -b tcp://127.0.0.1:${MONOLITH_PORT} config.ru
+monolith_reference: bundle exec puma -C config/puma_timekeeping_reference.rb -b tcp://127.0.0.1:${MONOLITH_REFERENCE_PORT} config/timekeeping_reference.ru
 monolith_relay: bin/timekeeping-demo-queue config/solid_queue_timekeeping_demo_relay.yml
 monolith_invoice_operations: bin/timekeeping-demo-queue config/solid_queue_timekeeping_demo_invoice_operations.yml
 timekeeping_web: bin/rails server --binding 127.0.0.1 --port ${TIMEKEEPING_PORT} --pid /tmp/timekeeping-demo.pid

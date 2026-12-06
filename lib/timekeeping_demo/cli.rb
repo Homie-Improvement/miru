@@ -42,8 +42,9 @@ module TimekeepingDemo
     # by the host user, who can then delete what a container leaves there,
     # such as the relay pause file.
     HOST_DIRECTORIES = { timekeeping: ["timekeeping/tmp"] }.freeze
-    DEFAULT_PORTS = { monolith: 3000, timekeeping: 3100 }.freeze
-    PORT_KEYS = { monolith: "MONOLITH_PORT", timekeeping: "TIMEKEEPING_PORT" }.freeze
+    # 3001 is config/puma.rb's SSL_PORT, so the reference listener takes 3002.
+    DEFAULT_PORTS = { monolith: 3000, timekeeping: 3100, monolith_reference: 3002 }.freeze
+    PORT_KEYS = RuntimePlan::PORT_PLACEHOLDERS
     USAGE = "usage: bin/timekeeping-demo up [monolith|timekeeping]|regression|proof"
     TEST_DATABASE_SUFFIX = "_test"
     RAILS_ENV_KEY = "RAILS_ENV"

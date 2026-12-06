@@ -33,7 +33,7 @@ RSpec.describe IntegratedRuntime do
 
     spawn_env, argv, options = described_class.launch(
       root: Rails.root.to_s, env: ENV.to_h.merge(stale.to_env), credentials: harness,
-      ports: { monolith: 4101, timekeeping: 4102 }
+      ports: { monolith: 4101, timekeeping: 4102, monolith_reference: 4103 }
     )
 
     # "The harness passes credentials only in the `Process.spawn` env hash, never in the test process ENV or argv."
@@ -302,7 +302,30 @@ RSpec.describe IntegratedRuntime do
 
   def integrated_runtime_teardown_fixture(root)
     credentials = TimekeepingDemo::Credentials.generate
-    described_class.new(root:, env: {}, credentials:, ports: { monolith: 40_011, timekeeping: 40_012 })
+    described_class.new(root:, env: {}, credentials:, ports: { monolith: 40_011, timekeeping: 40_012, monolith_reference: 40_013 })
+  end
+
+  # Timekeeping refuses every write until its reference read answers, so a
+  # boot that returned before the reference listener was up would hand the
+  # specs a runtime that answers every write 503.
+  it "waits for the monolith, the reference listener on its own port, and Timekeeping before it reports ready" do
+    runtime = integrated_runtime_teardown_fixture(Dir.pwd)
+    polled = []
+    # Not listening yet, then up but not answering, then booted behind its gate.
+    listener_answers = [nil, Net::HTTPServiceUnavailable.new("1.1", "503", "Service Unavailable"),
+                        Net::HTTPUnauthorized.new("1.1", "401", "Unauthorized")]
+    allow(runtime).to receive_messages(reap_launcher: false, sleep: nil)
+    allow(runtime).to receive(:get) do |uri|
+      polled << uri.to_s
+      uri.port == 40_013 ? listener_answers.shift : Net::HTTPOK.new("1.1", "200", "OK")
+    end
+
+    runtime.send(:wait_until_ready)
+
+    expect(runtime.reference_url).to eq("http://127.0.0.1:40013")
+    expect(polled.count("http://127.0.0.1:40013/internal/v1/companies/0/reference")).to eq(3)
+    expect(polled).to include("http://127.0.0.1:40011/health")
+    expect(runtime).to have_received(:sleep).twice
   end
 
   it "stop! kills a recorded app group whose launcher already exited, and a second stop! does nothing" do
@@ -462,7 +485,7 @@ RSpec.describe IntegratedRuntime do
       File.chmod(0o755, launcher_path)
       runtime = described_class.new(root:, env: { "PATH" => ENV.fetch("PATH") },
                                     credentials: TimekeepingDemo::Credentials.generate,
-                                    ports: { monolith: 40_021, timekeeping: 40_022 })
+                                    ports: { monolith: 40_021, timekeeping: 40_022, monolith_reference: 40_023 })
       allow(runtime).to receive(:wait_until_ready).and_raise(Interrupt)
       stub_const("TimekeepingDemo::Supervisor::STOP_GRACE_SECONDS", 1)
       stub_const("IntegratedRuntime::STOP_MARGIN_SECONDS", 1)
@@ -612,7 +635,7 @@ RSpec.describe IntegratedRuntime, "containers" do
     Dir.mktmpdir("integrated-runtime-container-teardown") do |root|
       write_containers_file(root, %w[timekeeping-demo-monolith_web])
       runtime = described_class.new(root:, env: {}, credentials: TimekeepingDemo::Credentials.generate,
-                                    ports: { monolith: 40_031, timekeeping: 40_032 })
+                                    ports: { monolith: 40_031, timekeeping: 40_032, monolith_reference: 40_033 })
       calls = []
       allow(described_class).to receive(:docker) do |_env, *args|
         calls << args.first

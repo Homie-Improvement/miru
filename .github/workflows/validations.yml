@@ -604,6 +604,16 @@ jobs:
       - name: Run the money guard
         run: bundle exec rspec spec/integration/timekeeping/money_guard_spec.rb
 
+      # More entry writes in flight than the monolith has web threads still
+      # all get 2xx answers, and the stored entries equal those answers. The
+      # spec fails unless the runtime runs at render.yaml's shipped capacity,
+      # so these two values must match the miru-shared group there.
+      - name: Run the writes-beyond-web-threads load check
+        env:
+          WEB_CONCURRENCY: "2"
+          RAILS_MAX_THREADS: "5"
+        run: bundle exec rspec spec/integration/timekeeping/writes_beyond_web_threads_spec.rb
+
   # No condition, so this job runs on every branch push, feature branches and
   # skip-CI messages included: it is short, and bundler-audit checks against
   # newly published advisories, which a skipped run would miss.
