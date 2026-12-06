@@ -1394,9 +1394,7 @@ RSpec.describe TimekeepingDemo::CLI do
     expect(status).to eq(0)
     expect(calls).to eq(ac4.runs)
   end
-end
 
-RSpec.describe TimekeepingDemo::CLI do
   # "The contract suite fails after either restart." is one of the cases that must turn the proof red.
   it "proof AC4 answers 1 when a contract suite fails after a restart" do
     runner = lambda do |run, env:, argv:|
@@ -1415,9 +1413,7 @@ RSpec.describe TimekeepingDemo::CLI do
 
     expect(status).to eq(1)
   end
-end
 
-RSpec.describe TimekeepingDemo::CLI do
   # "In the `timekeeping-runtime-live` job, build both images before the specs run"
   it "build builds both application images and prints each application's image ID" do
     builder = instance_double(TimekeepingDemo::ImageBuilder)
@@ -1438,9 +1434,7 @@ RSpec.describe TimekeepingDemo::CLI do
     expect(builder).to have_received(:build).with(:timekeeping).once
     expect(printed.string.lines.map(&:chomp)).to contain_exactly("monolith sha256:m", "timekeeping sha256:t")
   end
-end
 
-RSpec.describe TimekeepingDemo::CLI do
   # A failed image build must fail the CI step that runs it.
   it "build answers 1 when an application's image fails to build" do
     builder = instance_double(TimekeepingDemo::ImageBuilder)
@@ -1455,9 +1449,7 @@ RSpec.describe TimekeepingDemo::CLI do
 
     expect(status).to eq(1)
   end
-end
 
-RSpec.describe TimekeepingDemo::CLI do
   it "build with an extra argument answers 64 and builds nothing" do
     builder = instance_double(TimekeepingDemo::ImageBuilder)
     allow(builder).to receive(:build)
@@ -1470,9 +1462,7 @@ RSpec.describe TimekeepingDemo::CLI do
     expect(status).to eq(described_class::EX_USAGE)
     expect(builder).not_to have_received(:build)
   end
-end
 
-RSpec.describe TimekeepingDemo::CLI do
   # "The contract suite fails after either restart." is listed among the cases that must turn the proof red.
   it "R9: proof AC4 answers 1 when the contract suite fails after the monolith restart only" do
     labels = []
@@ -1496,9 +1486,7 @@ RSpec.describe TimekeepingDemo::CLI do
     expect(labels).to include("restart the monolith alone")
     expect(labels).not_to include("money guard")
   end
-end
 
-RSpec.describe TimekeepingDemo::CLI do
   # "The timekeeping-runtime-live job in .github/workflows/validations.yml builds both images and runs the AC4 proof row on the container runtime, and it is green."
   # One failed build part-way through must fail the step, not pass on the image that did build.
   it "R11: build answers 1 when the Timekeeping image build fails after the monolith built" do
