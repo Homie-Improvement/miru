@@ -12,7 +12,9 @@ RSpec.describe Timekeeping::EntryCommand do
     )
     reference_client = instance_double(Timekeeping::ReferenceClient, fetch: fetched)
     identity = Timekeeping::Identity.new(kind: :user, status: :verified, user_id: 7, company_id: 3, role: "owner")
-    body = { "project_id" => 11, "work_date" => "2026-03-02", "duration" => 30.0 }
+    # Facts that disagree with the fetched ones, so the test fails if the command takes facts from the caller.
+    body = { "project_id" => 11, "work_date" => "2026-03-02", "duration" => 30.0, "edit_days" => 99, "billable" => true,
+             "facts" => { "edit_days" => 99, "projects" => [{ "id" => 11, "company_id" => 3, "billable" => true }] } }
 
     command = described_class.build(
       route: :create, identity:, bearer: "caller-token", company_id: 3, entry_id: nil,
