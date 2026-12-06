@@ -107,6 +107,12 @@ module TimekeepingDemo
 
     module_function
 
+    # The row whose id is exactly id, or nil. The match is case-sensitive, so
+    # a mistyped id selects nothing rather than a row it was not meant to.
+    def find_row(id)
+      ROWS.find { |row| row.id == id }
+    end
+
     # Runs every row in order and answers EX_OK only when every row is green.
     # The runner is called as runner.call(run, env:, argv:), runs
     # `bundle exec *argv` in the run's application, and counts as passed only

@@ -23,10 +23,17 @@
 # other keeps running. Both launchers need the same credentials and ports.
 #
 #   bin/timekeeping-demo proof
+#   bin/timekeeping-demo proof AC4
 #
 # runs every acceptance row of section 13 as live specs, restarting each
 # application alone with the contract suite after each restart (AC4), and
-# exits 0 only when every row is green.
+# exits 0 only when every row is green. With a row id it runs only that row;
+# an unknown id is a usage error and runs nothing.
+#
+#   bin/timekeeping-demo build
+#
+# builds both applications' images, as `up` would, and prints each one's
+# image ID; it exits non-zero when either build fails.
 #
 # Rails is not loaded here, so the launcher's files are required directly, in
 # the order they depend on each other.
