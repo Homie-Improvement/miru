@@ -69,6 +69,22 @@ RSpec.describe Timekeeping::ReferenceListenerGate do
     end
   end
 
+  # The listener's rackup must put the gate in front of the app; without it the
+  # listener would answer every user and internal route.
+  it "is mounted by config/timekeeping_reference.ru in front of the app" do
+    listener = Rack::Builder.parse_file(Rails.root.join("config/timekeeping_reference.ru").to_s)
+    request = Rack::MockRequest.new(listener)
+    host = { "HTTP_HOST" => "www.example.com" }
+
+    user_route = request.get("/api/v1/timesheet_entry", host)
+    expect(user_route.status).to eq(404)
+    expect(JSON.parse(user_route.body)).to eq("reason" => "not_found")
+
+    reference = request.get("/internal/v1/companies/#{create(:company).id}/reference", host)
+    expect(reference.status).to eq(401)
+    expect(JSON.parse(reference.body)).to eq("reason" => "unauthorized")
+  end
+
   it "passes a GET of the company reference route on to the app it wraps" do
     seen_paths = []
     inner_app = lambda do |env|
